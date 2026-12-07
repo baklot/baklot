@@ -153,7 +153,7 @@ describe("controller", () => {
     await startStudioIntent(db, ADDRESS, { clock });
 
     const enqueued = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, GATE);
-    const instruments = STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.unitKind === "intent" && node.gate === "plan" && node.authority === "instrument").map((node) => node.instrument);
+    const instruments = STUDIO_DEPENDENCY_GRAPH().evidence.filter((node) => node.unitKind === "intent" && node.gate === "plan" && node.authority === "instrument").map((node) => node.instrument);
     const expected = studioGateBinding(await loadStudioBindingState(db, ADDRESS, RELEASE), INTENT_UNIT, "plan", "instrument", { cost: "free", instruments });
     if (!expected.ok) throw new Error(`plan binding unavailable: ${expected.reasons.join("; ")}`);
     const payload = enqueued.action.payload as Record<string, Json>;
@@ -275,7 +275,7 @@ describe("controller", () => {
     await startStudioIntent(db, ADDRESS, { clock });
 
     const withInputs = (type: string): boolean => {
-      const types = STUDIO_DEPENDENCY_GRAPH.artifactTypes as Readonly<Record<string, { readonly inputs: readonly unknown[] }>>;
+      const types = STUDIO_DEPENDENCY_GRAPH().artifactTypes as Readonly<Record<string, { readonly inputs: readonly unknown[] }>>;
       return types[type]!.inputs.length > 0;
     };
     const view = await readStudioWorkflow(db, ADDRESS, WORKFLOW);

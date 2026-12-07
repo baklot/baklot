@@ -4,7 +4,7 @@ import { STUDIO_DEPENDENCY_GRAPH } from "../../../packages/pipeline/src/hosted/s
 import { packEvidence } from "../../../packages/pipeline/src/hosted/studio/pack-link.ts";
 
 const packPlanInstruments = new Set(packEvidence!.nodes.filter(({ node }) => node.gate === "plan").map(({ node }) => node.instrument));
-const INSTRUMENTS = [...new Set(STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.gate === "plan" && packPlanInstruments.has(node.instrument)).map((node) => node.instrument))];
+const INSTRUMENTS = [...new Set(STUDIO_DEPENDENCY_GRAPH().evidence.filter((node) => node.gate === "plan" && packPlanInstruments.has(node.instrument)).map((node) => node.instrument))];
 const PLAN_INSTRUMENTS: ReadonlySet<string> = new Set(INSTRUMENTS);
 
 type ProofTool = StudioStageView["tools"][number];

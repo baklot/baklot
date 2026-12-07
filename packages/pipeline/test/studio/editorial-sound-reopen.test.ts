@@ -14,7 +14,7 @@ import { studioStageCall } from "../../src/hosted/studio/front-door.ts";
 import { readAgentWorkIndex } from "../../src/hosted/studio/agent-records.ts";
 import { readStudioCallBudget, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
 
-const options = { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
+const options = { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
 
 async function acceptedSound() {
   const db = await startedProduction();

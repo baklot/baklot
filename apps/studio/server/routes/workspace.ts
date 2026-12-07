@@ -70,7 +70,7 @@ export function studioWorkspaceRoutes(rt: StudioRuntime): StudioRouteModule {
           if (!isStudioCheckpoint(checkpoint)) throw new HttpError(404, "not_found");
           const access = await accessOf(rt, ctx, session);
           const agentGrants = await listAgentGrants({ db: rt.db }, access.address.accountId);
-          const options: StudioStageViewOptions = { reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants }, hasPasskey: true, timeZone: timeZoneOf(ctx) };
+          const options: StudioStageViewOptions = { reads: { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants }, hasPasskey: true, timeZone: timeZoneOf(ctx) };
           ctx.json(200, await readStudioCheckpoint(rt, access, checkpoint, options, (accountId) => listAgentGrants({ db: rt.db }, accountId)));
         });
       },

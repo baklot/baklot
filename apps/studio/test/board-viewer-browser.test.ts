@@ -168,7 +168,7 @@ test("the board, the starts line, the direction-book sketch and the source recor
     }
     // A cap raised in another tab after this page was read: the call it shows is refused as a price change (and one that carries
     // no price, only the page's digest, as a changed view), and no study starts.
-    const priceOptions = { reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
+    const priceOptions = { reads: { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
     const shown = await readStudioStageCallView(rt, address, person, "shot-plan", priceOptions);
     if (shown.startsDigest === undefined) throw new Error("the shot list shows no price");
     await rt.db.transaction(async (tx) => {
@@ -213,7 +213,7 @@ test("the board, the starts line, the direction-book sketch and the source recor
     expect(await page.locator(".made-sketch .frame img").getAttribute("data-anchor-artifact")).toBe("poc-study/2");
     // Sent back with a note after it was made, the study is rejected: its replacement is the look, not this sketch.
     const study = loadStudioStageRegistry().byId["proof-of-concept"];
-    const { binding } = await readStageBinding(rt.db, address, study, rt.release ?? STUDIO_GATE_RELEASE);
+    const { binding } = await readStageBinding(rt.db, address, study, rt.release ?? STUDIO_GATE_RELEASE());
     const sentAt = new Date().toISOString();
     await rt.db.transaction(async (tx) => {
       tx.create(studioStageNotePath(address, "proof-of-concept", "note_look"), { schemaVersion: 1, id: "note_look", productionId, stageId: "proof-of-concept", madeOn: { version: null, bindingDigest: binding.digest }, anchor: null, author: person, body: "Warmer light.", createdAt: sentAt });

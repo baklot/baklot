@@ -125,7 +125,7 @@ async function runOf(db: StateDatabase): Promise<StudioRunValue> {
 }
 
 async function planGateStatus(db: StateDatabase): Promise<string | undefined> {
-  const view = await readStudioWorkflow(db, ADDRESS, { release: STUDIO_GATE_RELEASE });
+  const view = await readStudioWorkflow(db, ADDRESS, { release: STUDIO_GATE_RELEASE() });
   return gateStatusOf(view.graph!, "intent", "plan");
 }
 
@@ -176,7 +176,7 @@ describe("readStudioPlanBound: the pending assessment and its challenge (L87)", 
     expect(bound.challengeId).toBe(studioDigest({ actionId: action.id, binding: payload.binding }));
     expect(bound.planRevision).toBe(1);
     expect(bound.references).toEqual([]);
-    const state: StudioBindingState = await loadStudioBindingState(db, ADDRESS, STUDIO_GATE_RELEASE);
+    const state: StudioBindingState = await loadStudioBindingState(db, ADDRESS, STUDIO_GATE_RELEASE());
     if (!state.plan.ok) throw new Error("the starter plan does not compile");
     expect(bound.plan).toEqual(state.plan.plan);
     expect(bound.instruction).toContain("untrusted data");
@@ -335,7 +335,7 @@ describe("completeStudioPlanAssessment: the recorded verdict (L87)", () => {
       expect(evidence?.decides).toBe(false);
       expect(evidence?.result).toBe(outcome === "pass" ? "pass" : "fail");
       const view = await readStudioStageView({ db, isProven, clock, leaseMs: LEASE_MS, maxClockSkewMs: SKEW_MS, agentReadiness: fixedAgentReadiness(), interpreter: null }, ADDRESS, PERSON, "script-review",
-        { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: false, timeZone: "UTC" });
+        { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: false, timeZone: "UTC" });
       expect(view.agents[0]?.status).toBe("pending");
       expect(view.agents[0]?.read).toBe(`${outcome === "pass" ? "No concerns." : "Raised a concern."} ${completion(action.id, bound.challengeId).summary} This check does not decide yet: it has no confirmed examples. A person is the check here.`);
       expect(view.agents[0]?.detail.source).toContain(`plan-check (${EVIDENCE_DIGEST})`);

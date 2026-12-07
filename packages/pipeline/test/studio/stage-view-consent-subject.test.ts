@@ -196,7 +196,7 @@ test("the replacement candidate's stage view digest is accepted by the real call
     const nextTake = await w.replace();
     await w.candidate(nextTake);
     const { media: _media, ...rt } = w.rt;
-    const options = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] } };
+    const options = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] } };
     const page = await readStudioStageView(rt, w.address, w.person, "cut", options);
     const call = await readStudioStageCallView(rt, w.address, w.person, "cut", options);
     expect(page.viewDigest).toBe(call.viewDigest);
@@ -284,7 +284,7 @@ test("the First cut player omits the withdrawn version and keeps the covered can
     expect(page.made.player.timelines.map((item) => item.version)).toEqual([2]);
     expect(page.made.player.current).toBe(2);
     expect(page.call).toMatchObject({ kind: "decide", accept: { enabled: true }, sendBack: { enabled: true } });
-    const options = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] } };
+    const options = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] } };
     const actual = await readStudioStageView(rt, w.address, w.person, "cut", options);
     const call = await readStudioStageCallView(rt, w.address, w.person, "cut", options);
     expect(actual.viewDigest).toBe(call.viewDigest);
@@ -314,7 +314,7 @@ test("a candidate using a withdrawn take is never shown, and recovery controls s
     expect(held.call).toMatchObject({ kind: "waiting", line, confirmMake: true, retry: true, renderRetry: true });
     expect(held.viewDigest).toBe(controls.viewDigest);
     const { media: _media, ...rt } = w.rt;
-    const options = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] } };
+    const options = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] } };
     const page = await readStudioStageView(rt, w.address, w.person, "cut", options);
     expect(page.status.line).toBe(line);
     expect(page.candidate).toBeNull();
@@ -381,7 +381,7 @@ test("Recording retains only its upload blocks and names the withdrawn speaker f
   const w = await scenario();
   try {
     const state = await loadStudioBindingState(w.db, w.address);
-    const context = { rt: w.rt, address: w.address, person: w.person, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, definition: loadStudioStageRegistry().byId.voice, artifacts: [], primary: null, effective: null, binding: state, placement: null, madeBy: null };
+    const context = { rt: w.rt, address: w.address, person: w.person, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, definition: loadStudioStageRegistry().byId.voice, artifacts: [], primary: null, effective: null, binding: state, placement: null, madeBy: null };
     const standingMade = await recordingStage.made(context);
     await w.withdraw();
     const heldMade = await recordingStage.made(context);
@@ -397,7 +397,7 @@ test("Recording retains only its upload blocks and names the withdrawn speaker f
     expect(JSON.stringify(held.made)).not.toContain("Who is heard");
     const member = (await w.hold({ ...input, viewer: { kind: "member", role: "delegate" } }, { artifactId: "recording-set", revision: set.revision.revision, digest: set.revision.digest })).view;
     expect(JSON.stringify(member)).not.toContain("Ana Ruiz");
-    const options = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] } };
+    const options = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] } };
     const page = await readStudioStageView(w.rt, w.address, w.person, "voice", options);
     const call = await readStudioStageCallView(w.rt, w.address, w.person, "voice", options);
     expect(page.viewDigest).toBe(call.viewDigest);

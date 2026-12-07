@@ -311,7 +311,7 @@ const isStaleRead = (error: unknown): boolean => error instanceof StudioStageCal
 export async function deliverReviewNotices(rt: ReviewNoticeRuntime, address: StudioAddress, send: ReviewNoticeSender, options: ReviewNoticeDelivery = {}): Promise<ReviewNoticeOutcome> {
   const clock = rt.clock ?? Date.now;
   const log = rt.log ?? ((line: string) => console.log(line));
-  const release = rt.release ?? STUDIO_GATE_RELEASE;
+  const release = rt.release ?? STUDIO_GATE_RELEASE();
   const skew = rt.maxClockSkewMs;
   /** The earliest time after which no request starts: the sweep's end, or the opener's wait. */
   const startLimit = options.untilMs === undefined ? options.startBy : options.startBy === undefined ? options.untilMs : Math.min(options.untilMs, options.startBy);

@@ -76,7 +76,7 @@ describe("renderer wait records", () => {
     delete(path: string) { writes++; tx.delete(path); },
    })),
   };
-  expect(await resumeStudioRendererWait(racing, address, entry, { release: STUDIO_GATE_RELEASE, expectedEpoch: null })).toBe("stopped");
+  expect(await resumeStudioRendererWait(racing, address, entry, { release: STUDIO_GATE_RELEASE(), expectedEpoch: null })).toBe("stopped");
   expect(intercepted).toBe(true);
   expect(await dropStudioRendererWait(racing, address, entry, null)).toBe(false);
   expect(await deferStudioRendererWait(racing, address, entry, 100, null)).toBe(false);
@@ -85,7 +85,7 @@ describe("renderer wait records", () => {
   await db.transaction(async (tx) => tx.set(studioResumeHoldPath(address), {
    ...hold, state: "released", wake: "pending", release: { previewDigest: entry.inputDigest, at, by: person },
   }));
-  expect(await resumeStudioRendererWait(racing, address, entry, { release: STUDIO_GATE_RELEASE, expectedEpoch: null })).toBe("stopped");
+  expect(await resumeStudioRendererWait(racing, address, entry, { release: STUDIO_GATE_RELEASE(), expectedEpoch: null })).toBe("stopped");
   expect(await dropStudioRendererWait(racing, address, entry, null)).toBe(false);
   expect(await deferStudioRendererWait(racing, address, entry, 100, null)).toBe(false);
   expect(writes).toBe(0);

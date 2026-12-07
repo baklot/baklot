@@ -59,7 +59,7 @@ export interface StudioVersionOffer {
 }
 
 /** Reads the production once and says whether the version is current for it. A competing write between the loader's two source reads throws the stage's `view_changed`. */
-export async function readStudioVersionOffer(db: StateDatabase, address: StudioAddress, number: number, release: StudioGateRelease = STUDIO_GATE_RELEASE): Promise<StudioVersionOffer> {
+export async function readStudioVersionOffer(db: StateDatabase, address: StudioAddress, number: number, release: StudioGateRelease = STUDIO_GATE_RELEASE()): Promise<StudioVersionOffer> {
   const loaded = await loadStageBindingSource(db, address, release);
   const production = await loaded.productionView();
   const record = production.review.versions.find((item) => item.version.version === number);

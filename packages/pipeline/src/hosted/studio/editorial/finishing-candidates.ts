@@ -46,7 +46,7 @@ const waitingLock = { ok: false, line: "This stage waits for the picture lock: t
 
 /** A lock is current only when its resolved digest still names the edit decision. */
 export async function finishingLock(rt: StudioRuntime, address: StudioAddress) {
-  const view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   const decision = view.state.artifacts.get("edit-decision");
   const lock = view.state.qualified?.get("locked")?.get("cut");
   return { view, decision: decision && lock && !("unavailable" in lock) && lock.artifactId === decision.artifactId && lock.digest === decision.digest ? decision : null };
@@ -84,7 +84,7 @@ async function missingTakeSource(rt: StudioRuntime, address: StudioAddress, stat
 }
 
 export async function canMakePicture(rt: StudioRuntime, address: StudioAddress): Promise<MakeResult> {
-  const { state } = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const { state } = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   const failed = await failedTakeProbe(rt, address, state);
   if (!failed && await missingTakeSource(rt, address, state)) {
     return { ok: false, line: studioMeasurementFailureLine("source_missing"), links: [], renderRetry: true };
@@ -165,7 +165,7 @@ export async function finishingStageAcceptances(rt: StudioRuntime, address: Stud
   const labels = stages.map((stage) => stage.label);
   const names = labels.length > 1 ? `${labels.slice(0, -1).join(", ")} and ${labels.at(-1)}` : labels[0] ?? "";
   for (const stage of stages) {
-    const binding = await readStageBinding(rt.db, address, stage, rt.release ?? STUDIO_GATE_RELEASE);
+    const binding = await readStageBinding(rt.db, address, stage, rt.release ?? STUDIO_GATE_RELEASE());
     if (stageCallState(await readStageCalls(rt.db, address, stage.id), binding.binding.digest)?.call !== "accept") {
       return { ok: false, line: `Accept ${names} first.`, links: [] };
     }
@@ -196,7 +196,7 @@ export async function canMakeFinal(rt: StudioRuntime, address: StudioAddress, op
 
 /** Only authored names and titles, never inferred names, are permitted on screen. */
 export async function finishingNames(rt: StudioRuntime, address: StudioAddress): Promise<string[]> {
-  const view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   const brief = validateBrief(view.state.artifacts.get("brief")?.content);
   const cast = validateCast(view.state.artifacts.get("cast")?.content);
   const arc = validateEpisodeArc(view.state.artifacts.get("episode-arc")?.content);

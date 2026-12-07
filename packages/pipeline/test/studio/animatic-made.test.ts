@@ -132,7 +132,7 @@ describe("a recorded animatic", () => {
 
     const state = await loadStudioBindingState(w.db, ADDRESS, w.rt.release!);
     for (const id of ["animatic-render-otio", "animatic-currency"] as const) {
-      const entry = STUDIO_INSTRUMENTS[id]!;
+      const entry = STUDIO_INSTRUMENTS()[id]!;
       if (entry.kind === "media") throw new Error(`${id} is a document instrument`);
       const verdict = entry.run(state, { isProven: () => false });
       expect([id, verdict.result, verdict.checks.filter((item) => item.result !== "pass").map((item) => item.check)]).toEqual([id, "pass", []]);

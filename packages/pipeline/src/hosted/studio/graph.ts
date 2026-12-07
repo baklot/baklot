@@ -39,7 +39,7 @@ import { studioProductionVoiceReads, studioScoreCueSpan } from "./production-aud
 import { studioLipSyncInputDigest } from "./production-lipsync-binding.ts";
 import type { WorkflowBinding } from "../workflow-graph.ts";
 
-const GRAPH: StudioDependencyGraph = STUDIO_DEPENDENCY_GRAPH;
+function GRAPH(): StudioDependencyGraph { return STUDIO_DEPENDENCY_GRAPH(); }
 
 /** The production's medium: the commission's, read into the binding state. A state with none is a picture production. */
 /**
@@ -57,13 +57,13 @@ function studioProductionMedium(state: StudioBindingState): StudioMedium {
 
 /** Evidence applicable to the production's medium; an absent restriction applies to both. */
 export function studioEvidenceNodes(state: StudioBindingState, medium: StudioMedium = studioProductionMedium(state)): readonly StudioEvidenceNode[] {
- return GRAPH.evidence.filter((node) => node.requiredForMedium === undefined || node.requiredForMedium.includes(medium));
+ return GRAPH().evidence.filter((node) => node.requiredForMedium === undefined || node.requiredForMedium.includes(medium));
 }
 
 /** The evidence the production's medium does not require: picture-only nodes for a sound-only production, listed and never counted as passed. */
 export function studioMediumExcludedNodes(state: StudioBindingState, medium: StudioMedium = studioProductionMedium(state)): readonly StudioEvidenceNode[] {
  if (medium === "picture") return [];
- return GRAPH.evidence.filter((node) => node.requiredForMedium !== undefined && !node.requiredForMedium.includes(medium));
+ return GRAPH().evidence.filter((node) => node.requiredForMedium !== undefined && !node.requiredForMedium.includes(medium));
 }
 
 type Params = Readonly<Record<string, string>>;
@@ -148,11 +148,11 @@ function patternRegExp(pattern: string, params: Params): { regex: RegExp; names:
 }
 
 function artifactTypeNode(type: string): StudioArtifactTypeNode | undefined {
- return Object.hasOwn(GRAPH.artifactTypes, type) ? GRAPH.artifactTypes[type] : undefined;
+ return Object.hasOwn(GRAPH().artifactTypes, type) ? GRAPH().artifactTypes[type] : undefined;
 }
 
 function projectionNode(key: string): StudioProjectionNode | undefined {
- return Object.hasOwn(GRAPH.projections, key) ? GRAPH.projections[key] : undefined;
+ return Object.hasOwn(GRAPH().projections, key) ? GRAPH().projections[key] : undefined;
 }
 
 /** The params a local artifact id binds for the given type, or null when the id matches none of the type's patterns. */
@@ -174,7 +174,7 @@ export function matchStudioArtifactId(type: string, artifactId: string): Record<
 
 /** The artifact type an id belongs to, with the params it binds. */
 function artifactTypeOf(artifactId: string): { type: string; node: StudioArtifactTypeNode; params: Record<string, string> } | undefined {
- for (const type of Object.keys(GRAPH.artifactTypes)) {
+ for (const type of Object.keys(GRAPH().artifactTypes)) {
   const node = artifactTypeNode(type);
   const params = matchStudioArtifactId(type, artifactId);
   if (node !== undefined && params !== null) return { type, node, params };
@@ -488,7 +488,7 @@ const FIXED_UNIT_ID: Partial<Record<UnitKind, string>> = {
  * Any unavailable unit makes the resolution unavailable, and each reason names the qualifier and the unit.
  */
 function resolveQualified(state: StudioBindingState, parsed: StudioSelector, qualifier: Qualifier, params: Params, text: string): Outcome {
- const resolving = Object.hasOwn(GRAPH.qualifiers, qualifier) ? GRAPH.qualifiers[qualifier]?.resolvedBy.find((entry) => entry.artifactType === parsed.type) : undefined;
+ const resolving = Object.hasOwn(GRAPH().qualifiers, qualifier) ? GRAPH().qualifiers[qualifier]?.resolvedBy.find((entry) => entry.artifactType === parsed.type) : undefined;
  if (resolving === undefined) return unavailable(`@${qualifier} of ${parsed.type}: no resolving gate`);
  const kind = resolving.unitKind as UnitKind;
  const named = FIRST_PLACEHOLDER.exec(parsed.pattern)?.[1];
@@ -639,7 +639,7 @@ export function studioGateBinding(state: StudioBindingState, unit: StudioUnitRef
  // Sound's greenlight is the plan decision. The shared evidence node also binds the picture board, which must not
  // enter the sound gate's currency: the recorded plan decision and the displayed decision then disagree.
  const audioGreenlight = studioProductionMedium(state) === "audio" && unit.kind === "intent" && gate === "greenlight";
- const audioDecision = audioGreenlight ? GRAPH.decisions.find((item) => item.stage === "plan" && item.subject === "production" && item.gate === gate) : undefined;
+ const audioDecision = audioGreenlight ? GRAPH().decisions.find((item) => item.stage === "plan" && item.subject === "production" && item.gate === gate) : undefined;
  if (audioGreenlight && audioDecision === undefined) return { ok: false, reasons: ["no plan decision node for the audio greenlight"] };
 
  const reasons = new Set<string>();
@@ -686,7 +686,7 @@ export function studioGateBinding(state: StudioBindingState, unit: StudioUnitRef
  * subject's unit kind. A human decision reads no release slot, so both slot digests are the digest of the empty list.
  */
 export function studioDecisionBinding(state: StudioBindingState, stage: string, subject: StudioSubject): StudioGateBindingResult {
- const node = GRAPH.decisions.find((item) => item.stage === stage && item.subject === subject.kind);
+ const node = GRAPH().decisions.find((item) => item.stage === stage && item.subject === subject.kind);
  if (node === undefined) return { ok: false, reasons: [`no decision node for stage ${stage} on ${subject.kind}`] };
  const params: Params = subject.kind === "shot" ? { shotId: subject.shotId } : {};
  const kind = subject.kind === "shot" ? "shot" : studioEvidenceNodes(state).find((item) => item.gate === node.gate)?.unitKind;

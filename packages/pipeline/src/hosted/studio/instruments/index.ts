@@ -52,8 +52,8 @@ export type StudioMediaInstrumentEntry = StudioInstrumentCommon & {
 export type StudioInstrumentEntry = StudioDocumentInstrumentEntry | StudioMediaInstrumentEntry;
 export type StudioInstrumentRegistry = Readonly<Record<string, StudioInstrumentEntry>>;
 
-/** The linked pack supplies the entries. An unlinked or invalid pack prevents the process from starting. */
-export const STUDIO_INSTRUMENTS: StudioInstrumentRegistry = loadStudioPack().code.instruments;
+/** Resolve the linked pack's instrument registry when it is needed. */
+export function STUDIO_INSTRUMENTS(): StudioInstrumentRegistry { return loadStudioPack().code.instruments; }
 
 /** The same selection governs the tools a stage shows and the checks its binding includes. */
 export function studioCheckOnStage(stage: StudioStageDefinition, nodes: readonly StudioEvidenceNode[], gate: string, instrument: string, check: string, stationOf: (station: string) => string | null = (station) => station): boolean {
@@ -61,10 +61,10 @@ export function studioCheckOnStage(stage: StudioStageDefinition, nodes: readonly
   && (selector.instrument === undefined || selector.instrument === instrument))) return true;
  const owners = nodes.filter((node) => node.instrument === instrument);
  if (owners.length === 0) return false;
- const placement = STUDIO_INSTRUMENTS[instrument]?.stages?.[check];
+ const placement = STUDIO_INSTRUMENTS()[instrument]?.stages?.[check];
  return placement === undefined ? owners.some((node) => stationOf(node.station) === stage.id) : placement.some((id) => stationOf(id) === stage.id);
 }
 
 export function studioInstrumentOnStage(stage: StudioStageDefinition, node: StudioEvidenceNode, stationOf: (station: string) => string | null = (station) => station): boolean {
- return stationOf(node.station) === stage.id || Object.values(STUDIO_INSTRUMENTS[node.instrument]?.stages ?? {}).some((stages) => stages.some((id) => stationOf(id) === stage.id));
+ return stationOf(node.station) === stage.id || Object.values(STUDIO_INSTRUMENTS()[node.instrument]?.stages ?? {}).some((stages) => stages.some((id) => stationOf(id) === stage.id));
 }

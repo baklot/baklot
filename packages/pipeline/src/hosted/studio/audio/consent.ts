@@ -468,7 +468,7 @@ export async function studioAudioReviewConsent(reader: Pick<StateTransaction, "g
 }
 
 const mediaTypes = artifactTypeSchema.options.filter((type) =>
- (STUDIO_DEPENDENCY_GRAPH.artifactTypes as Readonly<Record<string, StudioArtifactTypeNode>>)[type]?.form === "media");
+ (STUDIO_DEPENDENCY_GRAPH().artifactTypes as Readonly<Record<string, StudioArtifactTypeNode>>)[type]?.form === "media");
 
 /** Resolve all indexed historical media revisions carrying any of these bytes. */
 async function indexedMediaRefs(reader: Pick<StateTransaction, "get">, address: StudioAddress, digests: readonly string[]): Promise<ArtifactRef[] | null> {

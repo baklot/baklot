@@ -34,7 +34,7 @@ describe("sound intent policy", () => {
  });
 
  test("intent and production suppliers form a shot-free sound policy with the edit lock and the assembly gate", () => {
-  const produce = studioProducePolicyGates({ medium: "audio", release: STUDIO_GATE_RELEASE, confirmed: {} });
+  const produce = studioProducePolicyGates({ medium: "audio", release: STUDIO_GATE_RELEASE(), confirmed: {} });
   const parsed = validateStudioPolicySnapshot({ ...f3Policy(), gates: [...STUDIO_AUDIO_INTENT_GATE_RECORDS, ...produce] });
   if (!parsed.valid) throw new Error(JSON.stringify(parsed.failures));
   expect(parsed.value.gates.map(({ station, unitKind, gate }) => [station, unitKind, gate])).toEqual([

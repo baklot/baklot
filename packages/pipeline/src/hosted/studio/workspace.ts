@@ -226,7 +226,7 @@ export async function readStudioCheckpoint(rt: StudioRuntime, access: StudioAcce
   // here as it is everywhere else, and an acceptance or failure the frame conceals stays concealed.
   const [frame, workflow] = await Promise.all([
     readScopedStudioFrame(rt, access, options, ownerAgentGrants),
-    readStudioWorkflow(db, address, { release: rt.release ?? STUDIO_GATE_RELEASE }),
+    readStudioWorkflow(db, address, { release: rt.release ?? STUDIO_GATE_RELEASE() }),
   ]);
   const phases = new Set(CHECKPOINT_PHASES[checkpoint]);
   const stages = frame.phases.filter((phase) => phases.has(phase.id)).flatMap((phase) => phase.stages)

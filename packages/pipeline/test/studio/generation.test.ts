@@ -702,7 +702,7 @@ describe("recovery, retries and fences: a provider answer is never lost or resen
     await afterStudioAct({ db: w.db, release: releaseB, clock, leaseMs: LEASE_MS, maxClockSkewMs: 0, agentReadiness: fixedAgentReadiness(), interpreter: null, isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())) }, ADDRESS, { kind: "commission" });
     const after = await loadStudioGenerationContext(w.db, ADDRESS, releaseB);
     const freeNodes = studioEvidenceNodes(after.state).filter((node) => node.unitKind === INTENT_UNIT.kind && node.gate === "plan" && node.authority === "instrument"
-      && studioInstrumentCost({ node, state: after.state, unit: INTENT_UNIT, release: releaseB, registry: STUDIO_INSTRUMENTS }) === "free").map((node) => node.instrument);
+      && studioInstrumentCost({ node, state: after.state, unit: INTENT_UNIT, release: releaseB, registry: STUDIO_INSTRUMENTS() }) === "free").map((node) => node.instrument);
     const freeBinding = studioGateBinding(after.state, INTENT_UNIT, "plan", "instrument", { cost: "free", instruments: freeNodes });
     if (!freeBinding.ok) throw new Error("new free plan binding unavailable");
     expect(after.run.evidence.filter((item) => item.unitId === INTENT_UNIT.id && item.gate === "plan" && item.authority === "instrument" && item.cost === "free" && studioDigest(item.binding) === studioDigest(freeBinding.binding)).length).toBeGreaterThan(0);

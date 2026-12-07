@@ -270,7 +270,7 @@ describe("ordinary stage calls and immutable notes", () => {
  test("an open note holds acceptance until its author withdraws it, and no gate or review decision changes", async () => {
   const db = await startedProduction(); const rt = runtimeOver(db, null);
   const reviewBefore = await loadStudioReviewState(db, ADDRESS);
-  const engineBefore = await readStudioProductionView(db, ADDRESS, STUDIO_GATE_RELEASE);
+  const engineBefore = await readStudioProductionView(db, ADDRESS, STUDIO_GATE_RELEASE());
   const first = await briefView(db);
   const { noteId } = await pinStageNote(rt, ADDRESS, { expectedEpoch: null, person: OWNER, clientViewDigest: first.viewDigest, view: first, body: "Clarify the audience." });
   const stored = await db.get(studioStageNotePath(ADDRESS, "brief", noteId));
@@ -283,7 +283,7 @@ describe("ordinary stage calls and immutable notes", () => {
   const { callId } = await recordStageCall(rt, ADDRESS, { person: OWNER, call: "accept", clientViewDigest: withdrawn.viewDigest, view: withdrawn });
   expect(await db.get(studioStageCallPath(ADDRESS, "brief", callId))).toMatchObject({ call: "accept", noteIds: [] });
   expect(await loadStudioReviewState(db, ADDRESS)).toEqual(reviewBefore);
-  const engineAfter = await readStudioProductionView(db, ADDRESS, STUDIO_GATE_RELEASE);
+  const engineAfter = await readStudioProductionView(db, ADDRESS, STUDIO_GATE_RELEASE());
   expect(engineAfter.human).toEqual(engineBefore.human);
   expect(engineAfter.evaluation?.graph).toEqual(engineBefore.evaluation?.graph);
  });
@@ -378,7 +378,7 @@ describe("ordinary stage calls and immutable notes", () => {
 
  test("a mismatched release refuses an artifact-stage binding", async () => {
   const db = await startedProduction();
-  const release = { ...STUDIO_GATE_RELEASE, graphSha256: studioDigest("another graph") };
+  const release = { ...STUDIO_GATE_RELEASE(), graphSha256: studioDigest("another graph") };
   await expect(readStageBinding(db, ADDRESS, loadStudioStageRegistry().byId.brief, release)).rejects.toThrow("release names graph");
  });
 

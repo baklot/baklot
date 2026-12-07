@@ -642,7 +642,7 @@ export function studioMediaRuntimeOf(
  const db = studio.db;
  const clock = studio.clock ?? (() => deps.clock.now());
  const skew = studio.maxClockSkewMs;
- const release = studio.release ?? STUDIO_GATE_RELEASE;
+ const release = studio.release ?? STUDIO_GATE_RELEASE();
  const credentials = studioCredentialsForAction(deps, db, address, actionId, owner, { clock, maxClockSkewMs: skew });
  const pricing = deps.pricing ?? { trustedTariffKeys: {}, quoteMaxAgeMs: null };
  const tariffs = new TariffRepository(db, address.accountId, pricing.trustedTariffKeys, clock);
@@ -790,7 +790,7 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
  const clock = studio.clock ?? (() => deps.clock.now());
  const sweepId = workerId();
  const accountsPage = options.accountsPage ?? deps.studioAccountsPage;
- const releaseKey = studioDigest(studio.release ?? STUDIO_GATE_RELEASE);
+ const releaseKey = studioDigest(studio.release ?? STUDIO_GATE_RELEASE());
  const renderer = acceptStudioRenderer(options.renderer, options.log ?? console.log);
  const spoolLedger = options.directAudioSpool ?? studioDirectAudioSpool();
  return {
@@ -878,7 +878,7 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
   async resumeGates(address, gates, expectedEpoch, untilMs) {
    await resumeStudioInstrumentGates(db, address, gates, {
     isProven: studio.isProven, catalog: studio.catalog, measure: studio.measure, editJudge: studio.editJudge, clock, untilMs,
-    release: studio.release ?? STUDIO_GATE_RELEASE, leaseMs: studio.leaseMs, maxClockSkewMs: studio.maxClockSkewMs, expectedEpoch, ...studioLoopOptionsOf(studio, address),
+    release: studio.release ?? STUDIO_GATE_RELEASE(), leaseMs: studio.leaseMs, maxClockSkewMs: studio.maxClockSkewMs, expectedEpoch, ...studioLoopOptionsOf(studio, address),
    });
   },
   dispatchAgentWork: (address, expectedEpoch) => requestAgentWorkDispatch(studio, address, expectedEpoch),
@@ -888,7 +888,7 @@ export function studioWorkRuntime(deps: StudioServerDeps, studio: StudioRuntime,
   },
   ...(renderer === undefined ? {} : {
    resumeRendererWait: (address: StudioAddress, entry: StudioRendererWaitEntry, expectedEpoch?: string | null) =>
-    resumeStudioRendererWait(db, address, entry, { release: studio.release ?? STUDIO_GATE_RELEASE, clock, ...(expectedEpoch === undefined ? {} : { expectedEpoch }) }),
+    resumeStudioRendererWait(db, address, entry, { release: studio.release ?? STUDIO_GATE_RELEASE(), clock, ...(expectedEpoch === undefined ? {} : { expectedEpoch }) }),
   }),
   resumeStudyRequest: (address: StudioAddress, request: StudioStudyRequest, expectedEpoch: string | null, untilMs: number) =>
    resumeStudioStudyRequest(studio, address, request, expectedEpoch, untilMs),

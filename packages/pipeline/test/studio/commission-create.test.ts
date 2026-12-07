@@ -89,7 +89,7 @@ describe("commission creation", () => {
    const policy = await readStudioPolicy(store.db, address);
    const starter = studioStarterPolicy(productionId, OWNER, new Date(CLOCK).toISOString());
    const intent = value.medium === "audio" ? STUDIO_AUDIO_INTENT_GATE_RECORDS : starter.gates.filter((gate) => gate.station === "intent");
-   expect(policy.gates).toEqual([...intent, ...studioProducePolicyGates({ medium: value.medium, release: STUDIO_GATE_RELEASE, confirmed: {} })]);
+   expect(policy.gates).toEqual([...intent, ...studioProducePolicyGates({ medium: value.medium, release: STUDIO_GATE_RELEASE(), confirmed: {} })]);
    expect(policy.stillAttemptBudget).toBe(STUDIO_PRODUCE_STILL_ATTEMPT_BUDGET);
    expect(policy.animaticSound).toEqual({ music: null, effects: [], ambientBeds: [] });
    expect(policy).not.toHaveProperty("programLoudness");

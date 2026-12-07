@@ -326,7 +326,7 @@ export async function studioProposalView(
  address: StudioAddress,
  input: { readonly person: StudioPerson; readonly proposalId: string; readonly readingId?: string; readonly release?: StudioGateRelease | null },
 ): Promise<StudioProposalView> {
- const previewInput = { ...input, release: input.release ?? rt.release ?? STUDIO_GATE_RELEASE };
+ const previewInput = { ...input, release: input.release ?? rt.release ?? STUDIO_GATE_RELEASE() };
  for (let attempt = 0; attempt < 2; attempt++) {
   const record = await loadStudioProposal(rt.db, address, input.proposalId);
   if (record === null) throw new StudioViewRefused("not_found", "proposal not found");
@@ -461,7 +461,7 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
  };
  if (member !== undefined && handler.id === "greenlight") {
   return remember(await prepareStudioGreenlight(fencedDb, address, {
-   actor: input.person, release: rt.release ?? STUDIO_GATE_RELEASE, viewingDigest: shownDigest,
+   actor: input.person, release: rt.release ?? STUDIO_GATE_RELEASE(), viewingDigest: shownDigest,
    decision: input.call === "accept" ? { value: "approve" } : { value: "reject", ...(reason === null ? {} : { reason }) }, access: member
   }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), expectedEpoch: fenced.epoch }));
  }
@@ -592,7 +592,7 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
   const db: StateDatabase = memberRequestDatabase(rt.db, member);
   if (handler.id === "greenlight") {
    const decisions = await recordStudioGreenlight(db, address, { challengeId: input.challengeId, actor: input.person, response: input.response, access: member },
-    { verifier: options.verifier, release: rt.release ?? STUDIO_GATE_RELEASE, ...(rt.clock === undefined ? {} : { clock: rt.clock }), ...(prepareWrites === undefined ? {} : { prepareWrites }) });
+    { verifier: options.verifier, release: rt.release ?? STUDIO_GATE_RELEASE(), ...(rt.clock === undefined ? {} : { clock: rt.clock }), ...(prepareWrites === undefined ? {} : { prepareWrites }) });
    recorded = { decisionIds: decisions.map((decision) => decision.id) };
   } else {
    recorded = await handler.record({ ...rt, db }, address, { person: input.person, challengeId: input.challengeId, response: input.response }, recordOptions);

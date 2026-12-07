@@ -238,7 +238,7 @@ async function buildProduceBaseline(spec: ProduceSpec): Promise<ProduceFixture> 
 
  /** Every instrument and agent evidence node the graph names for one gate, judged on the live binding. */
  const gateEvidenceOf = (state: StudioBindingState, unitId: string, gate: EngineGate): WorkflowEvidence[] =>
-  STUDIO_DEPENDENCY_GRAPH.evidence
+  STUDIO_DEPENDENCY_GRAPH().evidence
    .filter((node) => node.unitKind === refOf(unitId).kind && node.gate === gate && node.authority !== "human")
    .map((node) => evidenceOf(state, unitId, gate, node.instrument, node.authority === "agent" ? "agent" : "instrument"));
 

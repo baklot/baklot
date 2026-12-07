@@ -133,7 +133,7 @@ function sweepOf(w: World): StudioWorkRuntime {
     deliverJournalAct: (target, token, epoch) => deliverStudioJournalAct(rt, target, token, epoch),
     async resumeGates(target, _gates, epoch, untilMs) {
       if (untilMs <= w.clock()) return;
-      await advanceStudio(w.db, target, { isProven: w.rt.isProven, catalog: w.rt.catalog, measure: w.rt.measure, clock: w.clock, release: w.rt.release ?? STUDIO_GATE_RELEASE, leaseMs: 60_000, maxClockSkewMs: 0, expectedEpoch: epoch });
+      await advanceStudio(w.db, target, { isProven: w.rt.isProven, catalog: w.rt.catalog, measure: w.rt.measure, clock: w.clock, release: w.rt.release ?? STUDIO_GATE_RELEASE(), leaseMs: 60_000, maxClockSkewMs: 0, expectedEpoch: epoch });
     },
     async reconcileUnknown() { return "held"; },
     async settle() { return 0; },

@@ -61,7 +61,7 @@ export async function studioRetryHeldStep(rt: StudioRuntime, address: StudioAddr
     throw error;
   });
   // The production the controller head names is read outside the transaction, which re-reads the head and refuses a moved one.
-  const read = await readStudioProductionRead(rt, address, { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] });
+  const read = await readStudioProductionRead(rt, address, { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] });
   const headBefore = read.view.head;
   if (headBefore === null || read.view.run === null) throw new StudioStageCallRefused("not_open", "Nothing is held here.");
   const held = studioLastAttempt(read.view.run, input.shotId, kind);

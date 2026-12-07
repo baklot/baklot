@@ -187,7 +187,7 @@ function gateViewOf(state: StudioBindingState, run: StudioRunValue, gate: Studio
   if (item.station !== "intent" || item.unitId !== INTENT_UNIT.id || item.gate !== gate) return false;
   const instrumentNodes = studioEvidenceNodes(state).filter((node) =>
    node.unitKind === INTENT_UNIT.kind && node.gate === gate && node.authority === "instrument");
-  const costOf = (node: StudioEvidenceNode) => studioInstrumentCost({ node, state, unit: INTENT_UNIT, release: state.release, registry: STUDIO_INSTRUMENTS });
+  const costOf = (node: StudioEvidenceNode) => studioInstrumentCost({ node, state, unit: INTENT_UNIT, release: state.release, registry: STUDIO_INSTRUMENTS() });
   if (item.authority === "instrument" && item.cost === undefined && instrumentNodes.some((node) => costOf(node) === "judged")) return false;
   const group = item.authority === "instrument" && item.cost !== undefined
    ? { cost: item.cost, instruments: instrumentNodes.filter((node) => costOf(node) === item.cost).map((node) => node.instrument) } : undefined;
@@ -210,7 +210,7 @@ function gateViewOf(state: StudioBindingState, run: StudioRunValue, gate: Studio
  if (missing.length > 0) return { ok: false, reasons: missing.map((authority) => `${gate} has no ${authority} evidence on its live binding`) };
  if (policy.authorities.includes("instrument")) for (const cost of ["free", "judged"] as const) {
   const group = applicable.filter((node) => node.authority === "instrument"
-   && studioInstrumentCost({ node, state, unit: INTENT_UNIT, release: state.release, registry: STUDIO_INSTRUMENTS }) === cost);
+   && studioInstrumentCost({ node, state, unit: INTENT_UNIT, release: state.release, registry: STUDIO_INSTRUMENTS() }) === cost);
   if (group.length > 0 && studioAuthorityDecides({ nodes: group, release: state.release, confirmed, catalog })
    && !current.some((item) => item.authority === "instrument" && (item.cost ?? "free") === cost && item.decides !== false && item.result === "pass" && item.instrumentAvailable)) {
    return { ok: false, reasons: [`${gate} has no ${cost} instrument evidence on its live binding`] };
@@ -454,7 +454,7 @@ export async function recordStudioGreenlight(db: StateDatabase, address: StudioA
     const instruments: Record<string, StudioGateRelease["instruments"][string]> = {};
     for (const item of standing) instruments[item.instrument] = options.release.instruments[item.instrument]!;
     const confirmed = await loadStudioCheckCalls(tx, { ...options.release, instruments }, catalog);
-    const nodes = STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[];
+    const nodes = STUDIO_DEPENDENCY_GRAPH().evidence as unknown as readonly StudioEvidenceNode[];
     for (const item of standing) {
      const node = nodes.find((candidate) => candidate.unitKind === INTENT_UNIT.kind && candidate.gate === item.gate
       && candidate.instrument === item.instrument && candidate.authority === item.authority);

@@ -37,11 +37,11 @@ test("front door, server MCP adapter and after-act each pass catalog and measure
  } };
  const deps = testDeps({ catalog, measure });
  const runtime = studioRuntimeOf(deps);
- const registry = STUDIO_INSTRUMENTS as Record<string, StudioInstrumentEntry>;
+ const registry = STUDIO_INSTRUMENTS() as Record<string, StudioInstrumentEntry>;
  const originalMeasure = registry["plan-preflight"]!;
  const originalCatalog = registry["plan-preflight-new-checks"]!;
  if (originalCatalog.kind === "media") throw new Error("expected a document check");
- const releaseEntry = STUDIO_GATE_RELEASE.instruments["plan-preflight"]!;
+ const releaseEntry = STUDIO_GATE_RELEASE().instruments["plan-preflight"]!;
  registry["plan-preflight"] = { kind: "media", name: "Fixture", labels: { shape: "Shape" }, judged: [],
   subject: () => ({ subjects: [{ medium: "document", files: [], input: null, documents: [] }] }),
   operation: (subject, run) => run.measure.measure({ operation: "fixture", subject, checks: run.checks, judge: run.judge }) };
@@ -99,13 +99,13 @@ test("front door, server MCP adapter and after-act each pass catalog and measure
    expect(result.result).toBe("pass");
   });
   const beforeReplay = measurements;
-  STUDIO_GATE_RELEASE.instruments["plan-preflight"] = { ...releaseEntry, implementationDigest: studioDigest("after-act-dispatch") };
+  STUDIO_GATE_RELEASE().instruments["plan-preflight"] = { ...releaseEntry, implementationDigest: studioDigest("after-act-dispatch") };
   await afterStudioAct(runtime, { accountId: ACCOUNT, productionId }, { kind: "commission" });
   expect(measurements).toBe(beforeReplay + 1);
   expect(observed.at(-1)).toBe(catalog);
  } finally {
   registry["plan-preflight"] = originalMeasure;
   registry["plan-preflight-new-checks"] = originalCatalog;
-  STUDIO_GATE_RELEASE.instruments["plan-preflight"] = releaseEntry;
+  STUDIO_GATE_RELEASE().instruments["plan-preflight"] = releaseEntry;
  }
 }, 300_000);

@@ -23,7 +23,7 @@ describe("preflight resource facts", () => {
     for (const medium of ["picture", "audio"] as const) {
       const facts = await studioCheckFacts(db, medium);
       expect(facts.find((fact) => fact.package)).toMatchObject({ productionMedium: medium, controlMedium: "document", standing: { decides: true } });
-      const missing = { ...STUDIO_GATE_RELEASE, instruments: { ...STUDIO_GATE_RELEASE.instruments, "package-inspection": { implementationDigest: null, controls: {} } } };
+      const missing = { ...STUDIO_GATE_RELEASE(), instruments: { ...STUDIO_GATE_RELEASE().instruments, "package-inspection": { implementationDigest: null, controls: {} } } };
       const changed = await studioCheckFacts(db, medium, missing);
       expect(changed.find((fact) => fact.package)?.standing).toEqual({ holds: "unarmed" });
     }

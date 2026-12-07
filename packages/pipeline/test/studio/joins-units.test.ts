@@ -88,7 +88,7 @@ describe("a generated bridge stays held", () => {
     const world = await lockedWorld();
     const actions = async () => (await world.db.listActions(hostedAccountKey(ADDRESS.accountId), ADDRESS.productionId)).length;
     const before = await actions();
-    const base = STUDIO_GATE_RELEASE.instruments["bridge-continuity-composite"]!;
+    const base = STUDIO_GATE_RELEASE().instruments["bridge-continuity-composite"]!;
     const withControls = { ...world.release, instruments: { ...world.release.instruments, "bridge-continuity-composite": { ...base, implementationDigest: base.implementationDigest ?? studioDigest({ armed: "the bridge" }), controls: { photoreal: studioDigest({ set: "photoreal" }), cel_animation: studioDigest({ set: "cel" }) } } } };
     const withoutControls = { ...world.release, instruments: { ...world.release.instruments, "bridge-continuity-composite": { ...base, controls: {} } } };
     const transition = { from: "SH02", to: "SH03", frames: 12, prompt: BRIDGE_PROMPT };

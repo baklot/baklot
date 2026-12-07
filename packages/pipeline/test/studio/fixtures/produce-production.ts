@@ -323,7 +323,7 @@ export function f3Release(): StudioGateRelease {
 
 /** The judging instruments of one gate of one unit kind, from the graph, optionally those that judge one control medium. */
 function judgingInstruments(unitKind: string, gate: string, medium?: ControlMedium): string[] {
-  return STUDIO_DEPENDENCY_GRAPH.evidence
+  return STUDIO_DEPENDENCY_GRAPH().evidence
     .filter((node) => {
       const media: readonly string[] = node.media;
       return node.unitKind === unitKind && node.gate === gate && node.authority !== "human" && (medium === undefined || media.includes(medium));
@@ -547,7 +547,7 @@ export async function seedF3(db: StateDatabase, options: { readonly clock: () =>
   const shotIds = options.custom?.shotIds ?? F3_SHOT_IDS;
   const cueIds = options.custom?.cueIds ?? F3_CUE_IDS;
   const soundId = options.custom?.soundId ?? "sound/bed-room/1";
-  const editorialChecks = STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.unitKind === "cut" && node.authority === "instrument" && node.decides === "required").map((node) => node.instrument);
+  const editorialChecks = STUDIO_DEPENDENCY_GRAPH().evidence.filter((node) => node.unitKind === "cut" && node.authority === "instrument" && node.decides === "required").map((node) => node.instrument);
   // `unarmed` (below) names further required instruments left without a confirmation: each decides on its committed controls alone (D3(c)), so a test can make its failing answer a deciding one.
   const unarmedRequired = [...PRE_D3C_RELEASED_DOCUMENT_CHECKS, "passage-join-instruments", ...(options.editorialPolicy ? editorialChecks : []), ...(options.unarmedInstruments ?? [])];
   const fixture = confirmedProduceRelease(gateReleaseFor(address.productionId), options.editorialPolicy || options.unarmedInstruments !== undefined

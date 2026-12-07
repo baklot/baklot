@@ -71,7 +71,7 @@ export type DocumentControlsOutcome = {
  * the file name the registry gives, and every control meets its expectation. A registered instrument with no file fails
  * as a file of its own. A control whose instrument throws is a miss, and the run continues.
  */
-export function runDocumentControls(files: readonly ControlFileInput[], deps: StudioInstrumentDeps, registry: StudioInstrumentRegistry = STUDIO_INSTRUMENTS): DocumentControlsOutcome {
+export function runDocumentControls(files: readonly ControlFileInput[], deps: StudioInstrumentDeps, registry: StudioInstrumentRegistry = STUDIO_INSTRUMENTS()): DocumentControlsOutcome {
  const outcomes: ControlFileOutcome[] = files.map((item) => runControlFile(item, deps, registry));
  const covered = new Set(outcomes.map((outcome) => outcome.instrument).filter((id): id is string => id !== null));
  for (const [id, entry] of Object.entries(registry)) {
@@ -93,7 +93,7 @@ function runControlFile(item: ControlFileInput, deps: StudioInstrumentDeps, regi
  const problems: string[] = [];
  const entry = Object.hasOwn(registry, manifest.instrument) ? registry[manifest.instrument] : undefined;
  if (entry === undefined) {
-  problems.push(`instrument ${manifest.instrument} is not in STUDIO_INSTRUMENTS`);
+  problems.push(`instrument ${manifest.instrument} is not in STUDIO_INSTRUMENTS()`);
  } else if (entry.kind === "media") {
   problems.push(`instrument ${manifest.instrument} is not a document instrument`);
  } else if (name !== entry.controlsFile) {

@@ -982,14 +982,14 @@ export async function studioStaleOf(db: StateDatabase, address: StudioAddress, b
    const legacyInstrument = item.authority === "instrument" && item.cost === undefined;
    if (legacyInstrument && studioEvidenceNodes(before).some((node) =>
     node.unitKind === INTENT_UNIT.kind && node.gate === record.gate && node.authority === "instrument"
-    && studioInstrumentCost({ node, state: before, unit: INTENT_UNIT, release: before.release, registry: STUDIO_INSTRUMENTS }) === "judged")) return false;
+    && studioInstrumentCost({ node, state: before, unit: INTENT_UNIT, release: before.release, registry: STUDIO_INSTRUMENTS() }) === "judged")) return false;
    const aggregate = legacyInstrument ? studioGateBinding(before, INTENT_UNIT, record.gate) : null;
    const useAggregate = aggregate !== null && aggregate.ok && sameBinding(item.binding, aggregate.binding);
    const groupOf = (state: StudioBindingState) => item.authority === "instrument" && item.cost !== undefined
     ? {
      cost: item.cost, instruments: studioEvidenceNodes(state)
       .filter((node) => node.unitKind === INTENT_UNIT.kind && node.gate === record.gate && node.authority === "instrument"
-       && studioInstrumentCost({ node, state, unit: INTENT_UNIT, release: state.release, registry: STUDIO_INSTRUMENTS }) === item.cost).map((node) => node.instrument)
+       && studioInstrumentCost({ node, state, unit: INTENT_UNIT, release: state.release, registry: STUDIO_INSTRUMENTS() }) === item.cost).map((node) => node.instrument)
     } : undefined;
    const was = studioGateBinding(before, INTENT_UNIT, record.gate, useAggregate ? undefined : item.authority, groupOf(before));
    const now = studioGateBinding(after, INTENT_UNIT, record.gate, useAggregate ? undefined : item.authority, groupOf(after));

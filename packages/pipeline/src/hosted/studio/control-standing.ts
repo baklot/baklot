@@ -60,7 +60,7 @@ export async function loadStudioCheckCalls(db: Pick<StateDatabase, "get">, relea
    Object.entries(entry.armed ?? {}).map(async ([medium]) => {
     const snapshot = await checkSnapshot(reader, instrument, medium as ControlMedium, release);
     if (snapshot !== null) calls.set(keyOf(instrument, medium as ControlMedium), snapshot);
-    const node = (STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[])
+    const node = (STUDIO_DEPENDENCY_GRAPH().evidence as unknown as readonly StudioEvidenceNode[])
      .find((item) => item.instrument === instrument && item.media.includes(medium as ControlMedium));
     if (node !== undefined && studioCheckArming({ node, medium: medium as ControlMedium, release, confirmed: calls, catalog }) === null) {
      console.warn(`confirmation_missing: ${instrument} (${medium})`);
@@ -82,7 +82,7 @@ export function studioCheckArming(input: {
  readonly catalog?: readonly StudioJudgeCatalogOffer[];
 }): StudioCheckArming | null {
  const { node, medium, release, confirmed, catalog = [] } = input;
- if (release.graphSha256 !== STUDIO_DEPENDENCY_GRAPH_SHA256 || !node.media.includes(medium)) return null;
+ if (release.graphSha256 !== STUDIO_DEPENDENCY_GRAPH_SHA256() || !node.media.includes(medium)) return null;
  const entry = release.instruments[node.instrument];
  const armed = entry?.armed?.[medium];
  const manifestDigest = entry?.controls[medium];
@@ -172,7 +172,7 @@ export function studioCheckStanding(input: {
  // D3(c): a required tool check decides without a confirmation once the release carries committed controls for the subject's
  // medium, which CI proved able to fail, and implements the instrument. A confirmation the release records takes over from it.
  const exempt = node.authority === "instrument" && node.decides === "required" && node.media.includes(medium)
-  && release.graphSha256 === STUDIO_DEPENDENCY_GRAPH_SHA256
+  && release.graphSha256 === STUDIO_DEPENDENCY_GRAPH_SHA256()
   && entry?.implementationDigest != null && entry.controls[medium] !== undefined && entry.armed?.[medium] === undefined;
  const arming = studioCheckArming({ node, medium, release, confirmed, catalog });
  if (!exempt && arming === null) {

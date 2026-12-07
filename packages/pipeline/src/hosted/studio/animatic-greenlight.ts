@@ -55,7 +55,7 @@ export async function animaticGreenlightDecisionId(db: StateDatabase, address: S
  * refuses the commit, and one committed before it is seen here. Throws `StudioGreenlightGone` when the greenlight does not stand.
  */
 export async function assertAnimaticSpendStillAuthorized(db: StateDatabase, address: StudioAddress, release: StudioGateRelease | null): Promise<void> {
-  const state = await loadStudioBindingState(db, address, release ?? STUDIO_GATE_RELEASE);
+  const state = await loadStudioBindingState(db, address, release ?? STUDIO_GATE_RELEASE());
   if (!await animaticSpendStillAuthorized(db, address, state)) throw new StudioGreenlightGone();
 }
 
@@ -64,7 +64,7 @@ export async function assertAnimaticSpendStillAuthorized(db: StateDatabase, addr
  * sources count against, and whose owner re-price (`animatic:<challengeId>`) replaces it. Null when none stands.
  */
 export async function animaticGreenlightChallengeId(db: StateDatabase, address: StudioAddress, release: StudioGateRelease | null): Promise<string | null> {
-  const id = await animaticGreenlightDecisionId(db, address, await loadStudioBindingState(db, address, release ?? STUDIO_GATE_RELEASE));
+  const id = await animaticGreenlightDecisionId(db, address, await loadStudioBindingState(db, address, release ?? STUDIO_GATE_RELEASE()));
   const budgetId = id === null ? null : await studioDecisionBudgetId(db, address, id);
   return budgetId === null ? null : budgetId.slice("decision:".length);
 }

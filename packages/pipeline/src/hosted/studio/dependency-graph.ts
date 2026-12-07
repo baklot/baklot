@@ -6,7 +6,7 @@
  */
 import { packEvidence } from "./pack-link.ts";
 import { StudioPackNotLinkedError } from "./pack/api.ts";
-import { composeStudioGraph, type StudioComposedGraph } from "./pack/graph-compose.ts";
+import { composeStudioGraph, type StudioComposedGraph, type StudioGraphComposition } from "./pack/graph-compose.ts";
 
 export type {
  StudioArtifactTypeNode,
@@ -22,9 +22,14 @@ export type {
 } from "./dependency-graph-base.ts";
 export { STUDIO_DEPENDENCY_GRAPH_BASE_SHA256, STUDIO_DEPENDENCY_GRAPH_SCHEMA_SHA256 } from "./dependency-graph-base.ts";
 
-if (packEvidence === null) throw new StudioPackNotLinkedError();
-const composed = composeStudioGraph(packEvidence);
+let composed: StudioGraphComposition | undefined;
 
-export const STUDIO_DEPENDENCY_GRAPH: StudioComposedGraph = composed.graph;
-/** The SHA-256 of the composed graph (see studioGraphSha256). A gate release pins the graph it was generated for by this. */
-export const STUDIO_DEPENDENCY_GRAPH_SHA256: string = composed.sha256;
+function studioComposedGraph(): StudioGraphComposition {
+ if (composed !== undefined) return composed;
+ if (packEvidence === null) throw new StudioPackNotLinkedError();
+ return composed = composeStudioGraph(packEvidence);
+}
+
+export function STUDIO_DEPENDENCY_GRAPH(): StudioComposedGraph { return studioComposedGraph().graph; }
+/** The SHA-256 of the graph a release pins. */
+export function STUDIO_DEPENDENCY_GRAPH_SHA256(): string { return studioComposedGraph().sha256; }

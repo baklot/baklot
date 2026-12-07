@@ -186,7 +186,7 @@ function currentMediaVersion(env: PreparedEnvironment, stageId: CreativeStation)
 }
 async function prepareEnvironment(rt: StudioRuntime, address: StudioAddress): Promise<PreparedEnvironment> {
   const registry = loadStudioStageRegistry();
-  const source = await loadStageBindingSource(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const source = await loadStageBindingSource(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   const [view, commission] = await Promise.all([source.productionView(), readStudioCommission(rt.db, address)]);
   const scope = studioAgentStageScope(source, view.state, commission);
   const definitions = registry.inPhaseOrder.map((stage) => effectiveStageDefinition(registry, stage.id, scope));
@@ -606,7 +606,7 @@ async function gateSourceRows(
   for (const node of nodes) for (const input of studioBoundInputs(view.state, node)) {
     if (compiledPlanWillChange && selection.gate === "plan" && selection.unit.kind === "intent" && input.selector === "production-plan") continue;
     const selector = parseStudioSelector(input.selector);
-    if (!selector.series && !Object.hasOwn(STUDIO_DEPENDENCY_GRAPH.artifactTypes, selector.type)) continue;
+    if (!selector.series && !Object.hasOwn(STUDIO_DEPENDENCY_GRAPH().artifactTypes, selector.type)) continue;
     const resolved = resolveStudioSelector(view.state, input.selector, selector.series ? {} : selection.unit.params);
     if ("unavailable" in resolved) throw new StateValueIntegrityError(`gate maker input is unavailable: ${resolved.unavailable}`);
     if (selector.series) {
@@ -658,7 +658,7 @@ async function requiredInstrumentsPassed(env: PreparedEnvironment, stageId: Crea
     const units = view.evaluation!.units.filter((unit) => unit.unit.kind === node.unitKind && new RegExp(`^${pattern}$`).test(unit.unit.id));
     return units.length > 0 && units.every((unit) => {
       // Instrument evidence is scoped to its cost group, not the combined gate binding.
-      const cost = studioInstrumentCost({ node, state: view.state, unit: unit.unit, release: view.state.release, registry: STUDIO_INSTRUMENTS });
+      const cost = studioInstrumentCost({ node, state: view.state, unit: unit.unit, release: view.state.release, registry: STUDIO_INSTRUMENTS() });
       const groups = unit.instrumentBindings[node.gate];
       return view.run!.evidence.some((evidence) => {
         if (evidence.unitId !== unit.unit.id || evidence.gate !== node.gate || evidence.authority !== "instrument"
@@ -1023,7 +1023,7 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
   // The study engine queues its art-director reads through stage_call and decision acts, which can reach this step without
   // the intent step first. Those reads need the board's free instrument evidence before they are judged.
   const studyAdvisory = act.kind === "stage_call" || act.kind === "decision";
-  if (studyAdvisory && preview === undefined && scope === undefined) await runFreeIntentInstruments(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, editJudge: rt.editJudge, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE, leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch, ...studioLoopOptionsOf(rt, address) });
+  if (studyAdvisory && preview === undefined && scope === undefined) await runFreeIntentInstruments(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, editJudge: rt.editJudge, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE(), leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch, ...studioLoopOptionsOf(rt, address) });
   const prepared = await prepareEnvironment(rt, address);
   const env = hypothetical === undefined ? prepared : await withHypotheticalCall(rt, address, prepared, hypothetical);
   const view = await env.source.productionView();
@@ -1741,7 +1741,7 @@ async function gateReviewSourcesReady(rt: StudioRuntime, address: StudioAddress,
   const registry = loadStudioStageRegistry();
   for (const node of nodes) for (const input of studioBoundInputs(view.state, node)) {
     const parsed = parseStudioSelector(input.selector);
-    if (parsed.series || !Object.hasOwn(STUDIO_DEPENDENCY_GRAPH.artifactTypes, parsed.type)) continue;
+    if (parsed.series || !Object.hasOwn(STUDIO_DEPENDENCY_GRAPH().artifactTypes, parsed.type)) continue;
     const resolved = resolveStudioSelector(view.state, input.selector, gate.unit.params);
     if ("unavailable" in resolved) { if (act?.kind === "media_ready") signal.unverified = true; return false; }
     for (const entry of resolved.entries) {

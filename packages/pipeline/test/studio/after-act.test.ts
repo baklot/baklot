@@ -93,7 +93,7 @@ describe("afterStudioAct", () => {
   test("held, archived and old-epoch turns stop before discovery or writes across direct advancement", async () => {
     const lease = { actionId: "gate", productionId: address.productionId, owner: "runner", claimId: "claim", epoch: 1, workEpoch: null, expiresAtMs: clock() + 60_000 };
     const finish = { lease, expectedRevision: 0, outcome: { result: "pass" as const, evidenceId: "gate", instrumentAvailable: true, detail: "pass" } };
-    const opening = { release: STUDIO_GATE_RELEASE, eligibleReviewersByRole: {}, viewingDigests: [], workingDocumentsShown: [] };
+    const opening = { release: STUDIO_GATE_RELEASE(), eligibleReviewersByRole: {}, viewingDigests: [], workingDocumentsShown: [] };
     for (const mode of ["paused", "archived", "old_epoch"] as const) {
       const base = new MemoryStateDatabase();
       await base.transaction(async (tx) => {
@@ -114,7 +114,7 @@ describe("afterStudioAct", () => {
         () => recompileStudioPlan(db, address, { clock, expectedEpoch: null }),
         () => startStudioIntent(db, address, { clock, expectedEpoch: null }),
         () => replanStudioProduction(db, address, { clock, expectedEpoch: null }),
-        () => enqueueStudioGateAction(db, address, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, { clock, maxClockSkewMs: 1_000, release: STUDIO_GATE_RELEASE, expectedEpoch: null }),
+        () => enqueueStudioGateAction(db, address, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, { clock, maxClockSkewMs: 1_000, release: STUDIO_GATE_RELEASE(), expectedEpoch: null }),
         () => runStudioGate(db, address, lease, 0, { ...options, expectedEpoch: null }),
         () => finishStudioGateAction(db, address, finish, { clock, maxClockSkewMs: 1_000, expectedEpoch: null }),
         () => commitStudioTransition(db, address, { expectedRevision: 0, eventId: "test", kind: "test", payload: {} }, { clock, maxClockSkewMs: 1_000, expectedEpoch: null }),

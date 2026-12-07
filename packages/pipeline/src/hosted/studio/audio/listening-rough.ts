@@ -162,7 +162,7 @@ export async function makeStudioListeningRough(
   const epoch = options.expectedEpoch === undefined ? (await readStudioWorkFence(rt.db, address)).epoch : options.expectedEpoch;
   await assertStudioWorkActive(rt.db, address, epoch);
   const fence = await studioCommitFence(rt.db, address);
-  const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   const plan = studioAudioPlanOf(state);
   if (state.medium !== "audio" || plan === null || !state.audioPlan?.ok) return { kind: "held", detail: "The sound production plan is unavailable." };
   const standard = listeningRoughLoudness(plan);

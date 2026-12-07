@@ -548,7 +548,7 @@ describe("studio stage routes", () => {
     const original = await readStudioReviewVersion(db, address, challenge.challenge.version);
     if (original === null) throw new Error("the review version is missing");
     await openStudioIntentReview(db, address, "board", {
-      release: STUDIO_GATE_RELEASE,
+      release: STUDIO_GATE_RELEASE(),
       eligibleReviewersByRole: original.version.eligibleReviewersByRole,
       viewingDigests: original.version.viewingDigests,
       workingDocumentsShown: original.version.workingDocumentsShown,

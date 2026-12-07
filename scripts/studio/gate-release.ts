@@ -255,7 +255,7 @@ function confirmedArming(input: GateReleaseInput, file: string, bytes: Uint8Arra
   runDigest: confirmation.runDigest, checks, judge,
  });
  if (confirmation.recordDigest !== expected) throw new Error(`confirmation record digest mismatch: ${instrument}.${medium}`);
- const entry = STUDIO_INSTRUMENTS[instrument];
+ const entry = STUDIO_INSTRUMENTS()[instrument];
  if (entry === undefined) throw new Error(`confirmation has no registered executor: ${instrument}.${medium}`);
  if (checks.length === 0 || checks.some((check) => !Object.hasOwn(entry.labels, check))) throw new Error(`confirmation names unknown checks: ${instrument}.${medium}`);
  for (const check of checks) {
@@ -280,10 +280,10 @@ export function buildGateRelease(input: GateReleaseInput): StudioGateRelease {
  if (input.coverageFloor !== undefined) assertCoverageFloor(input.coverageFloor, mediaCoverage(input.mediaControls));
  const files: ControlFileInput[] = input.controls.map((item) => ({ file: item.file, json: parseJson(item.bytes) }));
  const outcome = runDocumentControls(files, input.deps);
- const ids = [...new Set([...input.graphInstruments, ...Object.keys(STUDIO_INSTRUMENTS)])].sort();
+ const ids = [...new Set([...input.graphInstruments, ...Object.keys(STUDIO_INSTRUMENTS())])].sort();
  const instruments: Record<string, InstrumentRelease> = {};
  for (const id of ids) {
-  const entry = Object.hasOwn(STUDIO_INSTRUMENTS, id) ? STUDIO_INSTRUMENTS[id] : undefined;
+  const entry = Object.hasOwn(STUDIO_INSTRUMENTS(), id) ? STUDIO_INSTRUMENTS()[id] : undefined;
   if (entry === undefined) {
    instruments[id] = { implementationDigest: null, controls: {} };
    continue;
@@ -335,7 +335,7 @@ export const readRepo: SourceReader = (path) => {
 
 /** The inputs of the repository as committed: the graph constant, every manifest on disk, the real registry and catalog. */
 export function repoInput(): GateReleaseInput {
- const instrumentNodes = STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.authority !== "human");
+ const instrumentNodes = STUDIO_DEPENDENCY_GRAPH().evidence.filter((node) => node.authority !== "human");
  const graphInstruments = [...new Set(instrumentNodes.map((node) => node.instrument))].sort();
  const graphMedia: Record<string, string[]> = {};
  for (const node of instrumentNodes) graphMedia[node.instrument] = [...new Set([...(graphMedia[node.instrument] ?? []), ...node.media])].sort();
@@ -344,7 +344,7 @@ export function repoInput(): GateReleaseInput {
   .sort()
   .map((name) => ({ file: `${directory}/${name}`, bytes: readFileSync(resolve(REPO_ROOT, directory, name)) }));
  return {
-  graphSha256: STUDIO_DEPENDENCY_GRAPH_SHA256,
+  graphSha256: STUDIO_DEPENDENCY_GRAPH_SHA256(),
   graphInstruments,
   graphMedia,
   // The confirmer list is the Checks screens' authorization data, not a control set: it never reaches the release.

@@ -219,14 +219,14 @@ const CONTROL_MEDIA = controlMediumSchema.options;
  */
 export function gateReleaseFor(label: string): StudioGateRelease {
   const instruments: StudioGateRelease["instruments"] = {};
-  for (const node of STUDIO_DEPENDENCY_GRAPH.evidence) {
+  for (const node of STUDIO_DEPENDENCY_GRAPH().evidence) {
     if (node.authority === "human" || instruments[node.instrument] !== undefined) continue;
     instruments[node.instrument] = {
       implementationDigest: studioDigest({ gateRelease: label, instrument: node.instrument, implementation: true }),
       controls: Object.fromEntries(CONTROL_MEDIA.map((medium) => [medium, studioDigest({ gateRelease: label, instrument: node.instrument, medium })])),
     };
   }
-  return { schemaVersion: 1, graphSha256: STUDIO_DEPENDENCY_GRAPH_SHA256, instruments };
+  return { schemaVersion: 1, graphSha256: STUDIO_DEPENDENCY_GRAPH_SHA256(), instruments };
 }
 
 /** Fixture F1's gate release value. */
@@ -277,7 +277,7 @@ export function confirmedProduceRelease(base: StudioGateRelease, options: { read
     calls.push({ path: `studioChecks/${instrument}~${medium}/calls/${Buffer.from(callId).toString("base64url")}`, value: call }, ...run.withCall(callId));
   }
   const instruments: StudioGateRelease["instruments"] = { ...base.instruments, [instrument]: { ...entry, armed } };
-  for (const node of STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[]) {
+  for (const node of STUDIO_DEPENDENCY_GRAPH().evidence as unknown as readonly StudioEvidenceNode[]) {
     if (node.authority !== "instrument" || node.decides !== "required" || unarmed.includes(node.instrument)) continue;
     const existing = instruments[node.instrument];
     if (existing === undefined) continue;

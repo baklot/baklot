@@ -199,7 +199,7 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     operatorTariffRoutes(served),
     agentWorkRoutes(runtime),
     decisionPriceRoutes(runtime),
-    toolsRoutes(runtime.release ?? STUDIO_GATE_RELEASE),
+    toolsRoutes(runtime.release ?? STUDIO_GATE_RELEASE()),
     studioLiveRoutes(runtime),
   ];
   const compiled = compileRoutes([...withoutReplaced(production, extraModules), ...extraModules]);

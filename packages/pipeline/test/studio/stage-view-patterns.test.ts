@@ -10,7 +10,7 @@ import { ADDRESS, CLOCK_MS, OWNER, runtimeOver, startedProduction } from "./fixt
 
 test("stage view matches every registered artifact, document and unit pattern in both media", () => {
   const registry = loadStudioStageRegistry();
-  const patterns = new Set<string>(STUDIO_DEPENDENCY_GRAPH.evidence.map((node) => node.unit));
+  const patterns = new Set<string>(STUDIO_DEPENDENCY_GRAPH().evidence.map((node) => node.unit));
   for (const medium of ["picture", "audio"] as const) {
     for (const stage of registry.inPhaseOrder) {
       const effective = effectiveStageDefinition(registry, stage.id, { medium, form: null, story: null });

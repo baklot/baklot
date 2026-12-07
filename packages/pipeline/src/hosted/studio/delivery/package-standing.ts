@@ -14,7 +14,7 @@ export function studioPackageDecidingGroups(view: StudioProductionView): readonl
  const nodes = studioEvidenceNodes(state).filter((node) => node.unitKind === DELIVER_UNIT.kind && node.gate === "package"
   && node.authority === "instrument" && (typeof form !== "string" || node.requiredFor === undefined || (node.requiredFor as readonly string[]).includes(form)));
  const mediaOf = (node: StudioEvidenceNode) => {
-  const entry = STUDIO_INSTRUMENTS[node.instrument];
+  const entry = STUDIO_INSTRUMENTS()[node.instrument];
   if (entry !== undefined && entry.kind === "media") {
    try { return studioSubjectMedia({ state, unit: DELIVER_UNIT, node, subjects: entry.subject(state, DELIVER_UNIT) }); }
    catch { return null; }
@@ -22,9 +22,9 @@ export function studioPackageDecidingGroups(view: StudioProductionView): readonl
   return studioSubjectMedia({ state, unit: DELIVER_UNIT, node });
  };
  return (["free", "judged"] as const).filter((cost) => {
-  const group = nodes.filter((node) => studioInstrumentCost({ node, state, unit: DELIVER_UNIT, release: state.release, registry: STUDIO_INSTRUMENTS }) === cost);
+  const group = nodes.filter((node) => studioInstrumentCost({ node, state, unit: DELIVER_UNIT, release: state.release, registry: STUDIO_INSTRUMENTS() }) === cost);
   if (group.length === 0) return false;
-  const standing = { nodes: group, release: state.release, confirmed: view.checkCalls, catalog: view.checkCatalog, mediaOf, registry: STUDIO_INSTRUMENTS };
+  const standing = { nodes: group, release: state.release, confirmed: view.checkCalls, catalog: view.checkCatalog, mediaOf, registry: STUDIO_INSTRUMENTS() };
   return studioAuthorityDecides(standing) && !studioAuthorityUnarmed(standing);
  });
 }

@@ -285,7 +285,7 @@ describe("studio preflight, negative controls: each check turns FAIL", () => {
   });
 
   test("14: a shipped release whose package check cannot decide fails check 14, and names the medium", async () => {
-    const unarmed = { ...STUDIO_GATE_RELEASE, instruments: { ...STUDIO_GATE_RELEASE.instruments, "package-inspection": { implementationDigest: null, controls: {} } } };
+    const unarmed = { ...STUDIO_GATE_RELEASE(), instruments: { ...STUDIO_GATE_RELEASE().instruments, "package-inspection": { implementationDigest: null, controls: {} } } };
     for (const medium of ["picture", "audio"] as const) {
       const result = await lines({ release: unarmed, input: { medium } });
       expect(failing(result)).toEqual([14]);

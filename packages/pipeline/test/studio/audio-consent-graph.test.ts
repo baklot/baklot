@@ -17,11 +17,11 @@ function reachable(types: Readonly<Record<string, Pick<StudioArtifactTypeNode, "
 
 test("planning-only lineage barriers cannot reach recordings or transcripts in the declared graph", () => {
  for (const start of ["production-plan", "audio-relation"]) {
-  const reached = reachable(STUDIO_DEPENDENCY_GRAPH.artifactTypes, start);
+  const reached = reachable(STUDIO_DEPENDENCY_GRAPH().artifactTypes, start);
   expect(reached.has("recording")).toBe(false);
   expect(reached.has("transcript")).toBe(false);
  }
- const changed = { ...STUDIO_DEPENDENCY_GRAPH.artifactTypes, script: { inputs: [{ selector: "transcript/{recordingId}/{n}", edge: "derives" }] } };
+ const changed = { ...STUDIO_DEPENDENCY_GRAPH().artifactTypes, script: { inputs: [{ selector: "transcript/{recordingId}/{n}", edge: "derives" }] } };
  expect(reachable(changed, "production-plan").has("transcript")).toBe(true);
  expect(reachable(changed, "audio-relation").has("transcript")).toBe(true);
 });

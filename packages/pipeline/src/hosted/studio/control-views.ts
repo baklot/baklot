@@ -47,7 +47,7 @@ const coverageFloor = (): ReturnType<typeof parseCoverageFloor> =>
 
 function nodes(): readonly StudioEvidenceNode[] {
  const unique = new Map<string, StudioEvidenceNode>();
- for (const node of STUDIO_DEPENDENCY_GRAPH.evidence) {
+ for (const node of STUDIO_DEPENDENCY_GRAPH().evidence) {
   if (node.authority === "human") continue;
   for (const medium of node.media) {
    const key = `${node.instrument}\u0000${medium}`;
@@ -133,8 +133,8 @@ async function readOf(options: StudioChecksViewOptions, instrument: string, medi
 
 export async function studioChecksViewOf(options: StudioChecksViewOptions): Promise<StudioChecksView> {
  if (!await options.db.transaction(tx => options.sources.allowed(options.actor, tx))) throw new StudioCheckRefused("not_found");
- const registry = options.registry ?? STUDIO_INSTRUMENTS;
- const release = options.release ?? STUDIO_GATE_RELEASE;
+ const registry = options.registry ?? STUDIO_INSTRUMENTS();
+ const release = options.release ?? STUDIO_GATE_RELEASE();
  const rows: Record<StudioChecksGroupName, StudioChecksRow[]> = { Documents: [], Stills: [], Picture: [], Sound: [] };
  const files = new Map<string, StudioChecksView["files"][number]>();
  for (const node of nodes()) {
@@ -194,7 +194,7 @@ export async function studioCheckSetViewOf(options: StudioChecksViewOptions & { 
  const read = await readOf(options, instrument, medium);
  if (!read) throw new StudioCheckRefused("not_found");
  const { candidate, run, latestCall } = read;
- const name = labelOf(node, options.registry ?? STUDIO_INSTRUMENTS);
+ const name = labelOf(node, options.registry ?? STUDIO_INSTRUMENTS());
  const missing = studioCheckFilesMissing(candidate);
  const met = studioCheckRunMet(candidate, run);
  const acceptDisabled = missing ? "Add the example files first." : read.progressId ? "The check is running." : !met ? "Every example must come out as expected before you accept." : !options.hasPasskey ? "Add a passkey first." : null;
@@ -202,14 +202,14 @@ export async function studioCheckSetViewOf(options: StudioChecksViewOptions & { 
  const budget = await readChecksBudget(options.db, options.actor.accountId);
  const budgetRefusal = checksBudgetRefusal(budget, quote?.costMicros);
  const budgetLine = budget !== null && budgetRefusal === null ? `Checks budget: ${dollarsOf(budget.limitMicros)}, ${dollarsOf(checksBudgetLeft(budget))} left.` : null;
- const entry = (options.registry ?? STUDIO_INSTRUMENTS)[instrument];
+ const entry = (options.registry ?? STUDIO_INSTRUMENTS())[instrument];
  const supportedRead = candidate.manifest.kind === "read" && entry?.kind === "media" && entry.reads?.[medium] !== undefined;
  const disabledLine = missing ? "Add the example files first." : read.progressId ? "The check is running." : budgetRefusal === "checks_budget_unset" ? CHECKS_BUDGET_UNSET : budgetRefusal === "checks_budget_spent" ? CHECKS_BUDGET_SPENT : options.quoteUnavailable ?? null;
  const judge = !supportedRead ? null : quote ? { model: quote.model, provider: quote.provider, label: `Check ${quote.model} on these examples`, costLine: `About $${(Math.ceil(quote.costMicros / 10_000) / 100).toFixed(2)} at listed prices, on your ${quote.provider} key.`, budgetLine, enabled: disabledLine === null, disabledLine } : { model: "No model available", provider: "Unavailable", label: "Check a model on these examples", costLine: "A price is not available yet.", budgetLine, enabled: false, disabledLine: disabledLine ?? "No eligible model is available." };
  const examples = candidate.manifest.controls.map(control => exampleOf(control, candidate, run));
  const runDate = run !== null && "at" in run && typeof run.at === "number" && Number.isFinite(new Date(run.at).getTime()) ? `, ${date(run.at)}` : "";
- const registry = options.registry ?? STUDIO_INSTRUMENTS;
- const release = options.release ?? STUDIO_GATE_RELEASE;
+ const registry = options.registry ?? STUDIO_INSTRUMENTS();
+ const release = options.release ?? STUDIO_GATE_RELEASE();
  const coverage = await coverageOf(options, node, medium, read, release, registry);
  const promotion = promotionOf(candidate, registry);
  const state = statusOf(node, medium, read, release, coverage, promotion);

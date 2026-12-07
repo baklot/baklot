@@ -231,7 +231,7 @@ export async function rederiveStudioEditDecision(db: StateDatabase, address: Stu
  let state = await loadStudioBindingState(db, address);
  const authored = validateTimeline(state.artifacts.get(TIMELINE_ARTIFACT)?.content);
  if (state.medium !== "audio" && authored.valid && authored.value.items.some((item) => item.kind === "passage")) {
-  state = (await readStudioProductionView(db, address, options.release ?? STUDIO_GATE_RELEASE)).state;
+  state = (await readStudioProductionView(db, address, options.release ?? STUDIO_GATE_RELEASE())).state;
  }
  const timeline = state.artifacts.get(TIMELINE_ARTIFACT);
  const soundEdit = state.artifacts.get(SOUND_EDIT_ARTIFACT);

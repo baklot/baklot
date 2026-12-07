@@ -21,7 +21,7 @@ const RETRY_MS = 30_000;
 export async function advanceCutGates(rt: StudioRuntime, address: StudioAddress, options: { readonly expectedEpoch?: string | null; readonly sleep?: (ms: number) => Promise<void> } = {}): Promise<void> {
   const epoch = (await assertStudioWorkActive(rt.db, address, options.expectedEpoch)).epoch;
   await upgradeStudioCutPolicy(rt.db, address, epoch, rt.clock);
-  const release = rt.release ?? STUDIO_GATE_RELEASE;
+  const release = rt.release ?? STUDIO_GATE_RELEASE();
   const sleep = options.sleep ?? ((ms: number) => {
     const { promise, resolve } = Promise.withResolvers<void>();
     setTimeout(resolve, ms);

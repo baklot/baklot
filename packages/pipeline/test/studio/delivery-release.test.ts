@@ -95,7 +95,7 @@ test("package decision and package gate have distinct human currency", () => {
   { artifactId: "master-spec/16x9", type: "master-spec" as const, revision: 1, digest: studioDigest("spec"), content: null, inputDigest: null },
   { artifactId: "edit-decision", type: "edit-decision" as const, revision: 1, digest: studioDigest("edit"), content: null, inputDigest: null },
  ];
- const base = buildStudioBindingState({ productionId: "f1", artifacts, policy: f1Policy(), release: STUDIO_GATE_RELEASE });
+ const base = buildStudioBindingState({ productionId: "f1", artifacts, policy: f1Policy(), release: STUDIO_GATE_RELEASE() });
  const state = { ...base, qualified: new Map([["locked" as const, new Map([["cut", { artifactId: "edit-decision", digest: studioDigest("edit") }]])]]) };
  const gate = studioGateBinding(state, DELIVER_UNIT, "package", "human");
  const decision = studioDecisionBinding(state, "package", { kind: "production" });

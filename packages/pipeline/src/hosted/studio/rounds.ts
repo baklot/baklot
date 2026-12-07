@@ -198,9 +198,9 @@ function liveRoundInputs(production: StudioProductionView, round: StudioRoundSta
     const binding = stage === "escalation" || stage === "cut" || stage === "package" ? studioDecisionBinding(state, stage, subject)
       : unit === null || gate === null ? null : studioGateBinding(state, unit, gate);
     const selectors: string[] = stage === "escalation"
-      ? STUDIO_DEPENDENCY_GRAPH.decisions.filter((item) => item.stage === stage && item.subject === subject.kind)
+      ? STUDIO_DEPENDENCY_GRAPH().decisions.filter((item) => item.stage === stage && item.subject === subject.kind)
         .flatMap((item) => studioBoundInputs(state, item).map((input) => input.selector))
-      : STUDIO_DEPENDENCY_GRAPH.evidence.filter((item) => unit !== null && item.unitKind === unit.kind && item.gate === gate)
+      : STUDIO_DEPENDENCY_GRAPH().evidence.filter((item) => unit !== null && item.unitKind === unit.kind && item.gate === gate)
         .flatMap((item) => studioBoundInputs(state, item).map((input) => input.selector));
     const params = unit?.params ?? (subject.kind === "shot" ? { shotId: subject.shotId } : {});
     const inputs = [...new Set(selectors)].sort().map((selector) => {
@@ -412,7 +412,7 @@ export async function openStudioRound(rt: StudioRuntime, address: StudioAddress,
   // The caller's epoch, or the one now in force when it names none; the opening is bound to it either way.
   const epoch = options.expectedEpoch !== undefined ? options.expectedEpoch : (await readStudioWorkFence(rt.db, address)).epoch;
   if (rt.media === undefined) throw new StudioRoundRefused("not_ready", "The review service is not available.");
-  const release = rt.release ?? STUDIO_GATE_RELEASE;
+  const release = rt.release ?? STUDIO_GATE_RELEASE();
   const loaded = await loadStageBindingSource(rt.db, address, release);
   const production = await loaded.productionView();
   const mediaRead = await mediaOf(rt.db, address, round, production);
@@ -508,7 +508,7 @@ function decisionParts(snapshot: RoundSnapshot, call: "accept" | "send_back", ro
 export async function prepareStudioRoundCall(rt: StudioRuntime, address: StudioAddress, round: StudioRoundStage, input: {
   readonly person: StudioPerson; readonly viewDigest: string; readonly call: "accept" | "send_back"; readonly reason: string | null; readonly outcome?: StudioReviewOutcome; readonly expectedEpoch?: string | null; readonly notifyOnOpen?: boolean;
 }): Promise<PreparedStudioDecision> {
-  const reads: StudioReads = { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] };
+  const reads: StudioReads = { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] };
   const workEpoch = input.expectedEpoch !== undefined ? input.expectedEpoch : (await readStudioWorkFence(rt.db, address)).epoch;
   let snapshot = await roundSnapshot(rt, address, input.person, round, reads);
   if (!snapshot.eligible) throw new StudioDecisionRefused("not_found", "the actor is not eligible to decide this stage");
@@ -554,7 +554,7 @@ export async function recordStudioRoundCall(rt: StudioRuntime, address: StudioAd
     throw new StudioDecisionRefused("not_found", "no challenge of this actor has that id");
   }
   if (await rt.db.get(studioReviewConsumedPath(address.accountId, address.productionId, input.challengeId)) !== null) throw new StudioDecisionRefused("challenge_consumed", "the challenge was already consumed");
-  const reads: StudioReads = { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] };
+  const reads: StudioReads = { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] };
   const live = await readStudioLiveReviewBindings(rt.db, address, reads.release, input.challengeId);
   const snapshot = await roundSnapshot(rt, address, input.person, round, reads);
   if (!snapshot.eligible) throw new StudioDecisionRefused("not_found", "the actor is not eligible to decide this stage");

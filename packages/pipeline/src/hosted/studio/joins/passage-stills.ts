@@ -80,7 +80,7 @@ function sizeOf(probe: StudioRenderOutcome): { readonly width: number; readonly 
 export async function extractStudioPassageStill(rt: StudioRuntime, address: StudioAddress, shotId: string, expectedEpoch: string | null = null): Promise<StudioPassageStillMade> {
   if (rt.tools === undefined || rt.media === undefined) throw new StateConflict("The passage still tool is unavailable.");
   const fence = await studioCommitFence(rt.db, address);
-  const view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   if (!sameStudioCommitFence(fence, await studioCommitFence(rt.db, address))) throw new StateConflict("The shot changed while it was read.");
   const state = view.state;
   const source = passageStillSource(state, shotId);

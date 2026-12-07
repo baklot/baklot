@@ -79,15 +79,15 @@ const techniqueLink = (technique: StudioTechniqueRegistry["techniques"][number])
 const tag = (kind: "tools_only" | "with_model"): string => kind === "tools_only" ? "Tools only" : "Tools and a model";
 
 /** A release arms nothing unless each required medium's confirmation is present and matches it. */
-export async function readStudioTechniqueControls(db: StateDatabase, release: StudioGateRelease = STUDIO_GATE_RELEASE): Promise<StudioTechniqueControls> {
-  if (release.graphSha256 !== STUDIO_DEPENDENCY_GRAPH_SHA256) {
-    return { isRegistered: (id) => Object.hasOwn(STUDIO_INSTRUMENTS, id), isArmed: () => false };
+export async function readStudioTechniqueControls(db: StateDatabase, release: StudioGateRelease = STUDIO_GATE_RELEASE()): Promise<StudioTechniqueControls> {
+  if (release.graphSha256 !== STUDIO_DEPENDENCY_GRAPH_SHA256()) {
+    return { isRegistered: (id) => Object.hasOwn(STUDIO_INSTRUMENTS(), id), isArmed: () => false };
   }
   const confirmed = new Set<string>();
-  for (const [id, instrument] of Object.entries(STUDIO_INSTRUMENTS)) {
+  for (const [id, instrument] of Object.entries(STUDIO_INSTRUMENTS())) {
     const entry = release.instruments[id];
     if (!entry || entry.implementationDigest === null) continue;
-    const media = [...new Set(STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.instrument === id).flatMap((node) => node.media))];
+    const media = [...new Set(STUDIO_DEPENDENCY_GRAPH().evidence.filter((node) => node.instrument === id).flatMap((node) => node.media))];
     if (media.length === 0) continue;
     let complete = true;
     for (const medium of media) {
@@ -113,7 +113,7 @@ export async function readStudioTechniqueControls(db: StateDatabase, release: St
         break;
       }
       const at = typeof record.at === "number" ? record.at : typeof record.at === "string" ? Date.parse(record.at) : NaN;
-      const node = (STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[]).find((item) => item.instrument === id && item.media.includes(medium));
+      const node = (STUDIO_DEPENDENCY_GRAPH().evidence as unknown as readonly StudioEvidenceNode[]).find((item) => item.instrument === id && item.media.includes(medium));
       // The Accept must still be the one the release arms: its run is the current verified run (control-standing.ts).
       const arming = node === undefined || !Number.isFinite(new Date(at).getTime()) ? null : await readStudioCheckArming(db, { node, medium, release });
       if (arming === null) { complete = false; break; }
@@ -121,7 +121,7 @@ export async function readStudioTechniqueControls(db: StateDatabase, release: St
     if (complete) confirmed.add(id);
   }
   return {
-    isRegistered: (id) => Object.hasOwn(STUDIO_INSTRUMENTS, id),
+    isRegistered: (id) => Object.hasOwn(STUDIO_INSTRUMENTS(), id),
     isArmed: (id) => confirmed.has(id),
   };
 }

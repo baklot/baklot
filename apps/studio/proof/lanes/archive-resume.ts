@@ -256,8 +256,8 @@ async function proveReviewedJournalGate(db: ArchiveResumeObserver, local: Studio
   });
   await recompileStudioPlan(db, target, { clock: now });
   await startStudioIntent(db, target, { clock: now });
-  const gate = await enqueueStudioGateAction(db, target, { unit: INTENT_UNIT, gate: "plan", authority: "instrument", cost: "free" }, { clock: now, maxClockSkewMs: 1_000, release: STUDIO_GATE_RELEASE });
-  const runtime = { ...studioRuntimeOf(local.deps), release: STUDIO_GATE_RELEASE };
+  const gate = await enqueueStudioGateAction(db, target, { unit: INTENT_UNIT, gate: "plan", authority: "instrument", cost: "free" }, { clock: now, maxClockSkewMs: 1_000, release: STUDIO_GATE_RELEASE() });
+  const runtime = { ...studioRuntimeOf(local.deps), release: STUDIO_GATE_RELEASE() };
   const stage = loadStudioStageRegistry().byId.brief;
   const { binding, source } = await readStageBinding(db, target, stage);
   const callsHead = await readStageCallsHead(db, target, stage.id), notesHead = await readStageNotesHead(db, target, stage.id);
@@ -309,7 +309,7 @@ async function proveReviewedGate(db: ArchiveResumeObserver, local: StudioLocalSt
   const compiled = await recompileStudioPlan(db, target, { clock: now });
   requireThat(compiled.failures.length === 0, "the gate control starter did not compile");
   await startStudioIntent(db, target, { clock: now });
-  const gate = await enqueueStudioGateAction(db, target, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, { ...options, release: STUDIO_GATE_RELEASE });
+  const gate = await enqueueStudioGateAction(db, target, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, { ...options, release: STUDIO_GATE_RELEASE() });
   await db.transaction(async (tx) => { tx.set(studioChangeSendReadinessPath(target), TEST_READINESS); });
   const root = `/api/studio/productions/${encodeURIComponent(target.productionId)}`;
   requireThat((await browserRequest(page, "POST", `${root}/archive`, {})).status === 200, "the reviewed gate control could not be archived");
@@ -331,7 +331,7 @@ async function proveReviewedGate(db: ArchiveResumeObserver, local: StudioLocalSt
   };
   await db.transaction(async (tx) => { tx.create(hostedActionPath(target.accountId, otherId), other); });
   const headBefore = await readStudioHead(db, target);
-  const runtime = { ...studioRuntimeOf(local.deps), release: STUDIO_GATE_RELEASE };
+  const runtime = { ...studioRuntimeOf(local.deps), release: STUDIO_GATE_RELEASE() };
   const worker = studioWorkRuntime(local.deps, runtime, { log: () => undefined });
   await nudgeStudioWork(worker, target, { budgetMs: 10_000 });
   const completed = await db.get<Action>(hostedActionPath(target.accountId, gate.action.id));
@@ -352,7 +352,7 @@ async function proveReviewedGate(db: ArchiveResumeObserver, local: StudioLocalSt
   // Remove only the proof's unreviewed input before exercising a real agent gate.
   await db.transaction(async (tx) => { tx.delete(hostedActionPath(target.accountId, otherId)); });
   await setExecutor(page, local.origin, "assistant");
-  const agentGate = await enqueueStudioGateAction(db, target, { unit: INTENT_UNIT, gate: "plan", authority: "agent" }, { ...options, release: STUDIO_GATE_RELEASE });
+  const agentGate = await enqueueStudioGateAction(db, target, { unit: INTENT_UNIT, gate: "plan", authority: "agent" }, { ...options, release: STUDIO_GATE_RELEASE() });
   await page.goto(`${local.origin}/studio/${target.productionId}/brief`, { waitUntil: "load" });
   await page.waitForSelector('main[data-screen="brief"][data-ready="true"]');
   await clickAccept(page, `Reviewed gate control ${target.productionId} Brief`);

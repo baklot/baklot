@@ -115,8 +115,8 @@ const MOVED_CONFLICTS: Readonly<Record<string, true>> = {
 };
 
 export function studioMeasurePortOf(options: StudioMeasurePortOptions): StudioMeasurePort {
- const registry = options.registry ?? STUDIO_INSTRUMENTS;
- const release = options.release ?? STUDIO_GATE_RELEASE;
+ const registry = options.registry ?? STUDIO_INSTRUMENTS();
+ const release = options.release ?? STUDIO_GATE_RELEASE();
  const offers = options.offers ?? (() => []);
  const deadlineMs = options.deadlineMs ?? DECODER_TIMEOUT_MS;
 

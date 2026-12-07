@@ -21,7 +21,7 @@ import { f3Artifacts } from "./parity/perturb.ts";
  */
 
 const release = f3Release();
-const voiceCheck = STUDIO_INSTRUMENTS["audio-duration-transcript-continuity"];
+const voiceCheck = STUDIO_INSTRUMENTS()["audio-duration-transcript-continuity"];
 if (voiceCheck === undefined || voiceCheck.kind !== "media") throw new Error("the voice check is not a media instrument");
 
 const stateOfArtifacts = (artifacts: readonly StudioArtifactSnapshot[]): StudioBindingState =>

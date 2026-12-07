@@ -181,7 +181,7 @@ export function deriveStudioAudioCaptions(locked: StudioCutModel, transcripts: R
 export async function writeStudioCaptions(db: StateDatabase, address: StudioAddress, options: StudioClockOptions & { readonly release?: StudioGateRelease } = {}): Promise<{ readonly changed: boolean; readonly waiting: boolean }> {
   const fence = await assertStudioWorkActive(db, address, options.expectedEpoch);
   const source = await readStageSourceFence(db, address);
-  const view = await readStudioProductionView(db, address, options.release ?? STUDIO_GATE_RELEASE);
+  const view = await readStudioProductionView(db, address, options.release ?? STUDIO_GATE_RELEASE());
   const locked = view.state.qualified?.get("locked")?.get("cut");
   const decision = view.state.artifacts.get("edit-decision");
   const script = view.state.artifacts.get("script");

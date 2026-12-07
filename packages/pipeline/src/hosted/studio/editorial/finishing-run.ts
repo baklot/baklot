@@ -36,7 +36,7 @@ export async function recordFinishingTechnique(rt: StudioRuntime, address: Studi
     if (previous.techniqueId !== kind.id) throw new Error("the technique run belongs to another technique");
     return;
   }
-  const implementationDigest = (STUDIO_TECHNIQUE_IMPLEMENTATION_DIGESTS as Readonly<Record<string, string | undefined>>)[kind.id];
+  const implementationDigest = (STUDIO_TECHNIQUE_IMPLEMENTATION_DIGESTS() as Readonly<Record<string, string | undefined>>)[kind.id];
   if (!technique?.implementation || !implementationDigest) throw new Error(`the ${kind.id} technique is not registered`);
   const version = render.outcome.tool.version;
   const when = render.updatedAt;

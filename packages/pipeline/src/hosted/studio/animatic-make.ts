@@ -110,7 +110,7 @@ export async function recordStudioAnimatic(rt: StudioAnimaticMakeRuntime, addres
   const program = outcome.outputs.find((output) => output.name === "program");
   if (program === undefined) throw new StudioAnimaticRefused("invalid_sources", "the render made no program");
 
-  const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   if (!state.plan.ok || state.plan.digest !== input.plan.digest) return { kind: "stale" };
   const live = studioArtifactInputDigest(state, "animatic");
   if (!live.ok) throw new StudioAnimaticRefused("invalid_sources", `the animatic's inputs are not current: ${live.reasons.join("; ")}`);
@@ -259,7 +259,7 @@ export async function makeStudioAnimatic(rt: StudioAnimaticMakeRuntime, address:
     return standing.epoch === epoch ? { kind: "rendering", renderId: standing.renderId }
       : { kind: "waiting", detail: "The animatic's render was started before the production was paused. Advance it to start it again." };
   }
-  const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   if (!state.plan.ok) return { kind: "held", reason: "plan_unavailable", detail: "The shot plan is unavailable." };
   const plan = state.plan.plan;
   const planArtifact = state.artifacts.get("production-plan");
@@ -448,13 +448,13 @@ export async function advanceStudioAnimatic(rt: StudioAnimaticMakeRuntime, addre
     const progress = await advanceWork(rt, address, work, epoch, options.requireGreenlight);
     if (progress !== null) return progress;
   }
-  const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   if (!studioAnimaticCurrent(state)) return makeStudioAnimatic(rt, address, { expectedEpoch: epoch, requireGreenlight: options.requireGreenlight });
   const animatic = state.artifacts.get("animatic")!;
   const copy = await reviewCopyOf(rt, address, animatic, epoch);
   if (copy === "failed") return { kind: "held", reason: "review_failed", detail: "The review copy of the animatic could not be made." };
   if (copy === "preparing") return { kind: "waiting", detail: "The review copy is still being prepared." };
-  const reads = { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] };
+  const reads = { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] };
   const owner = { kind: "person" as const, accountId: address.accountId };
   for (let attempt = 0; ; attempt++) {
     let snapshot: Awaited<ReturnType<typeof studioRoundStanding>>;

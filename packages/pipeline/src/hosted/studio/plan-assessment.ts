@@ -223,7 +223,7 @@ export async function readStudioPlanBound(
  ownerOf(address, request.principal);
  const pending = await pendingPlanAction(db, address);
  if (pending === null) refuse("not_found", "no plan assessment is waiting for this production");
- const { state, bound } = await liveBinding(db, address, options.release ?? STUDIO_GATE_RELEASE);
+ const { state, bound } = await liveBinding(db, address, options.release ?? STUDIO_GATE_RELEASE());
  if (!bound.ok || studioDigest(bound.binding) !== studioDigest(pending.payload.binding)) {
   refuse("binding_moved", "the plan changed after the assessment was enqueued; the loop finishes it on its next pass");
  }
@@ -269,7 +269,7 @@ export async function completeStudioPlanAssessment(db: StateDatabase, address: S
  const workFence = await readStudioWorkFence(db, address);
  if (workFence.state !== "active") refuse("not_found", "no studio production");
  const clock = options.clock ?? Date.now;
- const release = options.release ?? STUDIO_GATE_RELEASE;
+ const release = options.release ?? STUDIO_GATE_RELEASE();
 
  const action = await db.get<Action>(hostedActionPath(address.accountId, request.actionId));
  const payload = gatePayloadOf(action, address.productionId);
@@ -311,7 +311,7 @@ export async function completeStudioPlanAssessment(db: StateDatabase, address: S
   executor: { kind: "connected", provider: null, model: null, clientId: principal.clientId, promptDigest: null },
   operationIds: [], createdAt: new Date(clock()).toISOString(),
  });
- const node = (STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[])
+ const node = (STUDIO_DEPENDENCY_GRAPH().evidence as unknown as readonly StudioEvidenceNode[])
   .find((item) => item.unitKind === INTENT_UNIT.kind && item.gate === PLAN_GATE && item.authority === "agent");
  const confirmed = await loadStudioCheckCalls(db, release, options.loop?.catalog ?? []);
  const confirmationDigest = studioDigest([...confirmed.entries()].sort(([a], [b]) => a.localeCompare(b)));

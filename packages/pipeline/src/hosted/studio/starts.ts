@@ -329,7 +329,7 @@ async function listeningStarts(rt: StudioRuntime, address: StudioAddress, stageI
   import("../../../../core/src/studio/documents/voice-direction.ts"), import("../../../../core/src/studio/documents/directions.ts"),
   import("./audio/listening-rough.ts"),
  ]);
- const release = rt.release ?? STUDIO_GATE_RELEASE;
+ const release = rt.release ?? STUDIO_GATE_RELEASE();
  const [state, commission, source] = await Promise.all([
   loadStudioBindingState(rt.db, address, release), readStudioCommission(rt.db, address), loadStageBindingSource(rt.db, address, release),
  ]);
@@ -437,7 +437,7 @@ export async function enumerateStudioCallStarts(rt: StudioRuntime, address: Stud
  // Narration, Music and Sound effects: the units a Send back on them remakes, and the units an Accept of their input stages lets them make.
  // Each is one admitted operation, charged to this call's budget by the driver that queues it, so the price shown is the cap admission enforces.
  const [{ studioAudioCallItems }, { STUDIO_GATE_RELEASE: gateRelease }] = await Promise.all([import("./production-audio-stage.ts"), import("./release-data.ts")]);
- for (const item of await studioAudioCallItems({ rt, address, reads: { release: rt.release ?? gateRelease, agentGrants: [] } }, stageId, call)) {
+ for (const item of await studioAudioCallItems({ rt, address, reads: { release: rt.release ?? gateRelease(), agentGrants: [] } }, stageId, call)) {
   items.push(item);
   if (!stages.includes(item.stageId)) stages.push(item.stageId);
  }
@@ -447,7 +447,7 @@ export async function enumerateStudioCallStarts(rt: StudioRuntime, address: Stud
  {
   // Loaded here, not at the top: the production read reaches the engine, which the front door's import closure must not include.
   const { studioModuleStartItems, studioFirstStillCallItems } = await import("./production-call-starts.ts");
-  const pictureCtx = { rt, address, reads: { release: rt.release ?? gateRelease, agentGrants: [] } };
+  const pictureCtx = { rt, address, reads: { release: rt.release ?? gateRelease(), agentGrants: [] } };
   items.push(...await studioModuleStartItems(pictureCtx, stageId, call), ...await studioFirstStillCallItems(pictureCtx, stageId, call));
  }
 
@@ -482,7 +482,7 @@ export async function enumerateStudioCallStarts(rt: StudioRuntime, address: Stud
   const [{ planStudioAnimaticSources }, { animaticSpendStillAuthorized }, { loadStudioBindingState }, { STUDIO_GATE_RELEASE }] = await Promise.all([
    import("./intent-generation.ts"), import("./animatic-greenlight.ts"), import("./controller.ts"), import("./release-data.ts"),
   ]);
-  const standing = (stageId === "storyboard" && call === "accept") || await animaticSpendStillAuthorized(rt.db, address, await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE));
+  const standing = (stageId === "storyboard" && call === "accept") || await animaticSpendStillAuthorized(rt.db, address, await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE()));
   if (standing) {
    const sources = await planStudioAnimaticSources(rt, address, { pricing: true });
    if (sources.kind === "jobs") {

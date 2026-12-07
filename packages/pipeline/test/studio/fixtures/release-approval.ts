@@ -42,7 +42,7 @@ export async function approveReleaseFreeze(db: StateDatabase, address: { account
  const packageGate = f1Policy().gates.find((gate) => gate.unitKind === "deliver" && gate.gate === "package");
  if (!packageGate) throw new Error("missing package gate");
  await db.transaction(async (tx) => tx.set(studioPolicyPath(accountId, productionId, policy.version), { ...policy, gates: [...policy.gates.filter((gate) => !(gate.unitKind === "deliver" && gate.gate === "package")), packageGate] }));
- const result = studioDecisionBinding(await loadStudioBindingState(db, address, STUDIO_GATE_RELEASE), "package", { kind: "production" });
+ const result = studioDecisionBinding(await loadStudioBindingState(db, address, STUDIO_GATE_RELEASE()), "package", { kind: "production" });
  if (!result.ok) throw new Error(result.reasons.join("; "));
  const binding = result.binding;
  const prepared = await prepareStudioSharedFreeze(db, address);

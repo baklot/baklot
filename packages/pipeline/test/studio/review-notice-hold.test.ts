@@ -107,7 +107,7 @@ describe("the review-open mail across Pause, Resume and Archive", () => {
     await oweNotice(db);
     // A queued gate action is not busy for Archive and is not an obligation Archive lists: only the checks `clearStudioOpenWork` makes see it.
     await startStudioIntent(db, ADDRESS, { clock });
-    await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, { clock, maxClockSkewMs: 1_000, release: STUDIO_GATE_RELEASE, expectedEpoch: null });
+    await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, { clock, maxClockSkewMs: 1_000, release: STUDIO_GATE_RELEASE(), expectedEpoch: null });
     expect(await archiveStudioProduction(studioRuntime(db), ADDRESS, OWNER)).toEqual({ changed: true });
     expect(await hasPendingReviewNotices(db, ADDRESS)).toBe(false);
     expect(await discovered(db)).toBe(true);

@@ -38,7 +38,7 @@ export interface StudioAnimaticAwaitingPrice {
 /** Find the remaining sources not covered by an existing confirmation, including a legacy partial confirmation. */
 export async function studioAnimaticAwaitingPrice(rt: StudioRuntime, address: StudioAddress): Promise<StudioAnimaticAwaitingPrice | null> {
   if (rt.media === undefined || rt.editorial === undefined) return null;
-  const release = rt.release ?? STUDIO_GATE_RELEASE;
+  const release = rt.release ?? STUDIO_GATE_RELEASE();
   const state = await loadStudioBindingState(rt.db, address, release);
   if (state.medium === "audio") return null;
   const challengeId = await animaticGreenlightChallengeId(rt.db, address, release);

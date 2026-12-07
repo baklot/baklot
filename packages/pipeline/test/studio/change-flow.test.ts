@@ -324,7 +324,7 @@ describe("the proposal view (screen 8) reads its interpreter line from the propo
   const view = await studioProposalView(rt, address, { person: OWNER, proposalId: result.proposalId, release: null });
   expect(view.goesOutOfDate[0]).toBe(`plan gate evidence on plan revision ${head.planRevision}`);
   expect(view.goesOutOfDate).not.toContain("Nothing goes out of date.");
-  const preview = await studioProposalPreview(rt, address, { person: OWNER, proposalId: result.proposalId, release: STUDIO_GATE_RELEASE });
+  const preview = await studioProposalPreview(rt, address, { person: OWNER, proposalId: result.proposalId, release: STUDIO_GATE_RELEASE() });
   expect(view.goesOutOfDate).toEqual(preview.stale.map((item) => item.name));
  });
 

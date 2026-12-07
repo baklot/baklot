@@ -16,7 +16,7 @@ import { seedStarterFixture } from "./fixtures/starter-production.ts";
 const accountId = "stage-layer-inputs";
 const person: StudioPerson = { kind: "person", accountId };
 const now = Date.UTC(2026, 10, 16, 12);
-const options: StudioStageViewOptions = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] } };
+const options: StudioStageViewOptions = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] } };
 
 test("a stale picture stage ignores a project revision's base but reports a moved production input", async () => {
   const db = new MemoryStateDatabase();
@@ -50,7 +50,7 @@ test("a stale picture stage ignores a project revision's base but reports a move
     await writeStudioLayerArtifacts(db, accountId, [{ layer, artifactId: "canon", type: "canon", baseRevision: project.revision.revision, content: project.content, author: person, origin: "human_edit", summary: "Edit project canon", lineage: { from: "sources", refs: [base] } }], { clock: () => now });
     const current = await readStudioLayerArtifact(db, accountId, layer, "canon");
     expect(current?.revision.inputs).toEqual([base]);
-    const binding = await loadStudioBindingState(db, address, STUDIO_GATE_RELEASE);
+    const binding = await loadStudioBindingState(db, address, STUDIO_GATE_RELEASE());
     expect(binding.layers?.sources.get("canon")?.at(-1)?.layer).toEqual(layer);
     const withBase = await readStudioStageView(rt, address, person, "constitution", options);
     expect(withBase.status.word).toBe("Out of date");
@@ -63,7 +63,7 @@ test("a stale picture stage ignores a project revision's base but reports a move
       content: { schemaVersion: 2, standard: "ebu-r128", rule: "normalize", program: { targetLufs: -23, toleranceLu: 0.2, maxLoudnessRangeLu: null, maxTruePeakDbfs: -1 }, stems: { voice: { gainDb: 1 }, score: { gainDb: 0 }, bed: { gainDb: 0 }, effect: { gainDb: 0 } } },
       author: person, origin: "human_edit", summary: "Update mix", lineage: { from: "human_input" }, inputDigest: studioDigest("obsolete"),
     }, { clock: () => now });
-    const productionBinding = await loadStudioBindingState(db, address, STUDIO_GATE_RELEASE);
+    const productionBinding = await loadStudioBindingState(db, address, STUDIO_GATE_RELEASE());
     expect(productionBinding.layers?.sources.get("canon")?.at(-1)?.layer.kind).toBe("production");
     const moved = await readStudioStageView(rt, address, person, "constitution", options);
     expect(moved.status.word).toBe("Out of date");

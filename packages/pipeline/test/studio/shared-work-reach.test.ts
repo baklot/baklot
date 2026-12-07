@@ -39,7 +39,7 @@ async function setup(): Promise<{ readonly db: MemoryStateDatabase; readonly rt:
       await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...address(productionId), artifactId: "series-state", type: "series-state", baseRevision: first.pointer.revision, content: { ...first.content, episodeNumber: 2, inheritance: { kind: "locked", digest: first.pointer.digest } }, author: owner, origin: "human_edit", summary: "Make this the second episode" }, { clock });
     }
   }
-  return { db, rt: { db, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null, release: STUDIO_GATE_RELEASE } };
+  return { db, rt: { db, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null, release: STUDIO_GATE_RELEASE() } };
 }
 
 test("a change the assistant makes for a note reaches every production under the series once the person accepts it", async () => {

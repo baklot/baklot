@@ -36,7 +36,7 @@ const SECRET_WORDS = "violet otter private testimony";
 const SECRET_START_MS = 4418271;
 const SECRET_END_MS = 4502963;
 const SECRET_VOLUME = 0.731946;
-const options = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] } };
+const options = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] } };
 const audioScope = { medium: "audio", form: "podcast", story: "factual essay" } as const;
 
 async function scenario() {

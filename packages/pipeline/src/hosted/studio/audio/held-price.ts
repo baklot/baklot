@@ -64,7 +64,7 @@ export async function hasStudioAudioRecovery(reader: StudioReader, address: Stud
 
 /** The same input acceptance rule as the production driver, before a page offers to buy its work. */
 async function inputsAccepted(rt: StudioRuntime, address: StudioAddress, read: StudioProductionRead, stage: StudioAudioStage): Promise<boolean> {
-  const release = rt.release ?? STUDIO_GATE_RELEASE;
+  const release = rt.release ?? STUDIO_GATE_RELEASE();
   const registry = loadStudioStageRegistry();
   const source = await loadStageBindingSource(rt.db, address, release);
   const [view, commission] = await Promise.all([source.productionView(), readStudioCommission(rt.db, address)]);
@@ -91,7 +91,7 @@ export async function replayStudioAudioPrice(rt: StudioRuntime, address: StudioA
   const actions = await studioSerializingAmong(rt.db, address, await outstandingStudioActions(rt.db, address), epoch);
   if (actions.some((action) => action.spendBudgetId === budgetId)) return;
   if (actions.length > 0) throw new StudioProductionWaiting();
-  const read = await readStudioProductionRead(rt, address, { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] });
+  const read = await readStudioProductionRead(rt, address, { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] });
   // The driver imports this price module, so load the driver after this module initializes.
   const { stepStudioAudio } = await import("../production-audio-work.ts");
   const result = await stepStudioAudio({
@@ -139,7 +139,7 @@ export async function replayStudioAudioPrice(rt: StudioRuntime, address: StudioA
 
 export async function studioAudioAwaitingPrice(rt: StudioRuntime, address: StudioAddress, stage: StudioAudioStage): Promise<AudioWait | null> {
   if (!rt.media) return null;
-  const read = await readStudioProductionRead(rt, address, { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] });
+  const read = await readStudioProductionRead(rt, address, { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] });
   const state = read.view.state;
   if (state.medium === "audio" || !state.plan.ok || !await inputsAccepted(rt, address, read, stage)) return null;
   const listed = studioAudioUnitsOf(state, stage);

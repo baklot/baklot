@@ -53,7 +53,7 @@ async function exportNumber(rt: StudioRuntime, address: StudioAddress, record: D
 export async function runStudioExportWork(rt: StudioRuntime, address: StudioAddress, record: DeliveryWork, lease: StudioDeliveryLease, bytes: StudioStoredBytes | null, options: { readonly maxBytes?: number } = {}): Promise<ExportOutputs> {
   if (bytes === null || !rt.media) throw new StudioDeliveryFailure("worker_unavailable", "The studio could not read its stored files.");
   await lease.assertHeld();
-  const built = await buildStudioAuditExport(studioDeliveryFencedDatabase(rt.db, lease), address, { release: rt.release ?? STUDIO_GATE_RELEASE, maxBytes: options.maxBytes ?? STUDIO_AUDIT_EXPORT_MAX_BYTES });
+  const built = await buildStudioAuditExport(studioDeliveryFencedDatabase(rt.db, lease), address, { release: rt.release ?? STUDIO_GATE_RELEASE(), maxBytes: options.maxBytes ?? STUDIO_AUDIT_EXPORT_MAX_BYTES });
   const check = await checkStudioAuditExportMedia(bytes, built.value);
   await lease.assertHeld();
   const number = await exportNumber(rt, address, record);

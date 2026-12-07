@@ -91,7 +91,7 @@ export function studioCommissionPolicy(productionId: string, owner: StudioPerson
 /** Only accepted, release-bound control calls can select an agent for the take round. */
 export async function studioProduceConfirmations(db: StateDatabase, release: StudioGateRelease, catalog: readonly StudioJudgeCatalogOffer[]): Promise<StudioProduceConfirmations> {
  const calls = await loadStudioCheckCalls(db, release, catalog);
- const evidence = STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[];
+ const evidence = STUDIO_DEPENDENCY_GRAPH().evidence as unknown as readonly StudioEvidenceNode[];
  const confirmed: Partial<Record<"cel_animation" | "photoreal", StudioCheckConfirmationRef>> = {};
  for (const medium of ["cel_animation", "photoreal"] as const) {
   const node = evidence.find((entry) => entry.instrument === "produce-assessment" && entry.media.includes(medium));
@@ -316,7 +316,7 @@ export async function createStudioCommission(rt: StudioRuntime, input: CreateStu
   let policy: StudioPolicySnapshot;
   if (storedPolicy === null) {
    if (envelope !== null) throw new StateValueIntegrityError("the commission policy is missing");
-   const release = rt.release ?? STUDIO_GATE_RELEASE;
+   const release = rt.release ?? STUDIO_GATE_RELEASE();
    const confirmed = await studioProduceConfirmations(rt.db, release, rt.catalog ?? []);
    policy = studioCommissionPolicy(productionId, input.person, commission.createdAt, { medium: commission.medium, release, confirmed });
   } else {

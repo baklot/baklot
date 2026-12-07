@@ -177,7 +177,7 @@ async function prepareSnapshot(rt: StudioRuntime, address: StudioAddress): Promi
     const { prepareStudioRendererWait } = await import("./generation.ts");
     for (const wait of waits) {
       const projection = await prepareStudioRendererWait(rt.db, address, wait, {
-        release: rt.release ?? STUDIO_GATE_RELEASE, ...(rt.clock === undefined ? {} : { clock: rt.clock }),
+        release: rt.release ?? STUDIO_GATE_RELEASE(), ...(rt.clock === undefined ? {} : { clock: rt.clock }),
       });
       rendererEffects.push({ key: wait.logicalStepId, projection });
     }

@@ -30,7 +30,7 @@ async function start(options: Parameters<typeof startChangeStack>[0]): Promise<S
 
 /** The actual greenlight gate, independently of the Storyboard view. */
 async function greenlightStatusOf(db: MemoryStateDatabase, session: Session, productionId: string): Promise<string | undefined> {
-  const workflow = await readStudioWorkflow(db, { accountId: session.accountId, productionId }, { release: STUDIO_GATE_RELEASE });
+  const workflow = await readStudioWorkflow(db, { accountId: session.accountId, productionId }, { release: STUDIO_GATE_RELEASE() });
   if (workflow.graph === null) throw new Error("the intent workflow is not running");
   return gateStatusOf(workflow.graph, "intent", "greenlight");
 }

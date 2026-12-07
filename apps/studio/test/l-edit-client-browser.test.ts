@@ -81,7 +81,7 @@ describe("Mix's loudness choice and a failed render in the browser", () => {
     await seedStudioStarter(world, ADDRESS, PERSON, { clock: () => now });
     await ensureStudioTitle(world, ADDRESS, "Loudness");
     const rt = studioRuntimeOf(testDeps({ db: world }));
-    const options = { hasPasskey: true, timeZone: "UTC", reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] } };
+    const options = { hasPasskey: true, timeZone: "UTC", reads: { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] } };
     unchosen = await readStudioStageView(rt, ADDRESS, PERSON, "mix", options);
     await chooseProgramLoudness(rt, ADDRESS, { person: PERSON, viewDigest: unchosen.viewDigest, standard: STUDIO_LOUDNESS_STANDARDS.standards[0]!.id });
     chosen = await readStudioStageView(rt, ADDRESS, PERSON, "mix", options);

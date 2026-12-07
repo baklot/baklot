@@ -131,7 +131,7 @@ describe("production policy", () => {
 
 
  test("unarmed, one-medium and judge-free releases keep the person as the check", () => {
-  expect(studioReviewGateRoute(STUDIO_GATE_RELEASE, {})).toBe("person");
+  expect(studioReviewGateRoute(STUDIO_GATE_RELEASE(), {})).toBe("person");
   expect(studioReviewGateRoute(withArming(undefined), confirmed)).toBe("person");
   expect(studioReviewGateRoute(withArming({ cel_animation: armed.cel_animation! }), confirmed)).toBe("person");
   expect(studioReviewGateRoute(withArming({ photoreal: armed.photoreal! }), confirmed)).toBe("person");
@@ -156,7 +156,7 @@ describe("production policy", () => {
  });
 
  test("picture gates use the default human take round and validate as a policy", () => {
-  const gates = studioProducePolicyGates({ medium: "picture", release: STUDIO_GATE_RELEASE, confirmed: {} });
+  const gates = studioProducePolicyGates({ medium: "picture", release: STUDIO_GATE_RELEASE(), confirmed: {} });
   expect(STUDIO_PRODUCE_STILL_ATTEMPT_BUDGET).toBe(6);
   expect(gates.map(({ unitKind, gate, authorities, humanStage, minimumHumanApprovals }) => ({ unitKind, gate, authorities, humanStage, minimumHumanApprovals }))).toEqual([
    { unitKind: "shot", gate: "still", authorities: ["instrument", "human"], humanStage: "still", minimumHumanApprovals: 1 },
@@ -183,7 +183,7 @@ describe("production policy", () => {
  });
 
  test("audio productions get the audio gates and the cut gates, and no shot gate", () => {
-  const gates = studioProducePolicyGates({ medium: "audio", release: STUDIO_GATE_RELEASE, confirmed: {} });
+  const gates = studioProducePolicyGates({ medium: "audio", release: STUDIO_GATE_RELEASE(), confirmed: {} });
   // The cut's agent read is picture-only, so a sound-only edit lock is the instrument and the person.
   expect(gates.map(({ unitKind, gate, authorities }) => ({ unitKind, gate, authorities }))).toEqual([
    { unitKind: "audio", gate: "technical", authorities: ["instrument"] },

@@ -234,7 +234,7 @@ async function world(options: { readonly corruptResult?: boolean; readonly unrea
     },
   };
   const media = { store: { put: (owner: { readonly accountId: string; readonly productionId: string; readonly unitId: string; readonly operation: string }, bytes: Uint8Array, mediaType: string, guard?: ArtifactWriteGuard) => createOwnedArtifactStore({ accountId: owner.accountId, source: { productionId: owner.productionId, unitId: owner.unitId, operation: owner.operation }, state: db, store, ...(guard === undefined ? {} : { guard }) }).put(bytes, mediaType) } };
-  const rt = { db, clock: () => NOW, leaseMs: 1000, maxClockSkewMs: 0, isProven: () => false, interpreter: null, agentReadiness: fixedAgentReadiness(), release: STUDIO_GATE_RELEASE, media } as unknown as StudioRuntime;
+  const rt = { db, clock: () => NOW, leaseMs: 1000, maxClockSkewMs: 0, isProven: () => false, interpreter: null, agentReadiness: fixedAgentReadiness(), release: STUDIO_GATE_RELEASE(), media } as unknown as StudioRuntime;
   return { db, store, rt, runtime, sent, polls, downloads };
 }
 

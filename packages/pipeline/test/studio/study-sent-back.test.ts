@@ -6,7 +6,7 @@ import { studioStudySentBackSince } from "../../src/hosted/studio/study-feedback
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { ADDRESS, OWNER, clock, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
 
-const options = { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
+const options = { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
 
 test("a study is sent back when its stage is sent back with a note after it was made, and not before", async () => {
   const db = await startedProduction();

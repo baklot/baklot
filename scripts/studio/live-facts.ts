@@ -241,7 +241,7 @@ export async function studioProductionFacts(db: StateDatabase, address: { readon
 }
 
 /** Evaluate each required policy instrument against the shipped controls and stored confirmations. */
-export async function studioCheckFacts(db: StateDatabase, medium: "picture" | "audio", release: StudioGateRelease = STUDIO_GATE_RELEASE): Promise<readonly {
+export async function studioCheckFacts(db: StateDatabase, medium: "picture" | "audio", release: StudioGateRelease = STUDIO_GATE_RELEASE()): Promise<readonly {
   readonly productionMedium: "picture" | "audio";
   readonly instrument: string;
   readonly controlMedium: ControlMedium;
@@ -257,7 +257,7 @@ export async function studioCheckFacts(db: StateDatabase, medium: "picture" | "a
   const confirmed = await loadStudioCheckCalls(db, release);
   const allowed: readonly ControlMedium[] = medium === "picture" ? ["cel_animation", "photoreal", "image", "audio"] : ["audio"];
   const facts: { productionMedium: "picture" | "audio"; instrument: string; controlMedium: ControlMedium; package: boolean; standing: StudioCheckStanding }[] = [];
-  for (const node of STUDIO_DEPENDENCY_GRAPH.evidence as readonly StudioEvidenceNode[]) {
+  for (const node of STUDIO_DEPENDENCY_GRAPH().evidence as readonly StudioEvidenceNode[]) {
     const isPackage = node.instrument === "package-inspection" && node.gate === "package" && node.unitKind === "deliver";
     const applicable = gates.some((gate) => gate.station === node.station && gate.unitKind === node.unitKind && gate.gate === node.gate);
     if (node.decides !== "required" || (!isPackage && !applicable) || (node.requiredForMedium !== undefined && !node.requiredForMedium.includes(medium))) continue;
@@ -273,7 +273,7 @@ export async function studioCheckFacts(db: StateDatabase, medium: "picture" | "a
 
 /** The release key the live sweep records its refresh cursor under: the digest of the release this checkout generates. */
 export function studioReleaseKey(): string {
-  return studioDigest(STUDIO_GATE_RELEASE);
+  return studioDigest(STUDIO_GATE_RELEASE());
 }
 
 /** What the sweep's `scan` token says its release scan did (work-index.ts `scanOf`). */

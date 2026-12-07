@@ -92,7 +92,7 @@ async function requireRequest(db: Pick<StateDatabase, "get">, address: StudioAdd
 }
 async function stageFor(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, stageId: CreativeStation, artifactId: string): Promise<StudioStageView> {
  const view = await readStudioStageView(rt, address, person, stageId, {
-  reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC",
+  reads: { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: true, timeZone: "UTC",
  });
  if (!view.change?.targets.some((target) => target.artifactId === artifactId)) {
   throw new StudioChangeRefused("out_of_scope", "the target is not offered by this stage");

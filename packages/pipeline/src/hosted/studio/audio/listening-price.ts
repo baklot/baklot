@@ -99,7 +99,7 @@ export async function studioListeningAwaitingPrice(rt: StudioRuntime, address: S
   ]);
   if (!await studioListeningRoughDue(rt, address)) return null;
   const fence = await studioCommitFence(rt.db, address);
-  const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   const decisionId = await animaticGreenlightDecisionId(rt.db, address, state);
   const accepted = await readStudioListeningRoughAcceptance(rt, address);
   if (decisionId === null || accepted === null) return null;

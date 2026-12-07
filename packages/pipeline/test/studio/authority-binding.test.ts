@@ -25,7 +25,7 @@ const person = { kind: "person" as const, accountId: address.accountId };
 const principal = { kind: "agent" as const, clientId: "reader", onBehalfOf: address.accountId };
 const clock = () => Date.UTC(2026, 10, 16);
 const runtime = { isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())), clock, leaseMs: 60_000, maxClockSkewMs: 1_000 };
-const release = STUDIO_GATE_RELEASE;
+const release = STUDIO_GATE_RELEASE();
 const bind = (state: StudioBindingState, authority?: "instrument" | "agent" | "human") => {
  const result = studioGateBinding(state, INTENT_UNIT, "plan", authority);
  if (!result.ok) throw new Error(result.reasons.join("; "));
@@ -128,7 +128,7 @@ test("an assistant finishing during free execution leaves both results recorded 
  const agent = await readStudioPlanBound(db, address, { productionId: address.productionId, principal });
  const old = release.instruments["plan-preflight"]!;
  const changed = { ...release, instruments: { ...release.instruments, "plan-preflight": { ...old, implementationDigest: studioDigest("concurrent-free") } } };
- const registry = STUDIO_INSTRUMENTS as Record<string, StudioInstrumentEntry>;
+ const registry = STUDIO_INSTRUMENTS() as Record<string, StudioInstrumentEntry>;
  const original = registry["plan-preflight"]!;
  registry["plan-preflight"] = { kind: "media", name: "Fixture", labels: { shape: "Shape" }, judged: [],
   subject: () => ({ subjects: [{ medium: "document", files: [], input: null, documents: [] }] }),
@@ -203,7 +203,7 @@ await db.transaction(async (tx) => {
     { format: "studio-check-call-v1", callId, call: "accept", instrument, medium, manifestDigest, runId, runDigest, checks, judge, recordDigest });
   for (const item of run.withCall(callId)) tx.set(item.path, item.value);
 });
- const registry = STUDIO_INSTRUMENTS as Record<string, StudioInstrumentEntry>;
+ const registry = STUDIO_INSTRUMENTS() as Record<string, StudioInstrumentEntry>;
  const original = registry[instrument]!;
  registry[instrument] = { kind: "media", name: "Fixture", labels: { sight: "Sight" }, judged: ["sight"],
   subject: () => ({ subjects: [{ medium, files: [], input: null, documents: [] }] }),

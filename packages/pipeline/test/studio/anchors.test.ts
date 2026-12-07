@@ -246,7 +246,7 @@ describe("stage note anchors", () => {
     const productionId = await seedStarterFixture(rt, person.accountId, "Source ids", "source-id-regression");
     const production = { accountId: person.accountId, productionId };
     const view = await readStudioStageCallView(rt, production, person, "brief", {
-      reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: false, timeZone: "UTC",
+      reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: false, timeZone: "UTC",
     });
     const first = source.tracks[0]!;
     const changed: StudioReviewSource = {

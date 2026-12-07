@@ -16,7 +16,7 @@ import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/ti
 import type { StudioStageModule } from "../../src/hosted/studio/stages/generic.ts";
 import { ADDRESS, OWNER, clock, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
 
-const options = { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
+const options = { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
 const still = { artifactId: "shot-still/SH001/v1", revision: 1, digest: studioDigest("still") };
 const source = (version: number): StudioReviewSource => ({
   schemaVersion: 1, productionId: ADDRESS.productionId, stageId: "pages", version, label: `Version ${version}`, title: "Script",

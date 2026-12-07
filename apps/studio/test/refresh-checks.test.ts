@@ -116,7 +116,7 @@ const queuedBinding = (action: Action): unknown => (action.payload as { binding?
 
 /** The release a deploy that moved the pins of the named gates' instruments leaves: those instruments' implementation digests changed. */
 function movedPins(base: StudioGateRelease, unitKind: string, gates: readonly string[], tag: string): StudioGateRelease {
-  const names = new Set((STUDIO_DEPENDENCY_GRAPH.evidence as readonly StudioEvidenceNode[])
+  const names = new Set((STUDIO_DEPENDENCY_GRAPH().evidence as readonly StudioEvidenceNode[])
     .filter((node) => node.unitKind === unitKind && gates.includes(node.gate) && node.authority === "instrument").map((node) => node.instrument));
   return {
     ...base, instruments: Object.fromEntries(Object.entries(base.instruments).map(([id, entry]) =>
@@ -335,7 +335,7 @@ describe("the release refresh never makes a metered read", () => {
 describe("a deploy that returns to earlier pins", () => {
   const REVISION = "0123456789abcdef0123456789abcdef01234567";
   const movedPins = (base: StudioGateRelease, tag: string): StudioGateRelease => {
-    const names = new Set((STUDIO_DEPENDENCY_GRAPH.evidence as readonly StudioEvidenceNode[]).filter((node) => node.unitKind === "shot" && node.gate === "still" && node.authority === "instrument").map((node) => node.instrument));
+    const names = new Set((STUDIO_DEPENDENCY_GRAPH().evidence as readonly StudioEvidenceNode[]).filter((node) => node.unitKind === "shot" && node.gate === "still" && node.authority === "instrument").map((node) => node.instrument));
     return { ...base, instruments: Object.fromEntries(Object.entries(base.instruments).map(([id, entry]) => names.has(id) && entry.implementationDigest !== null ? [id, { ...entry, implementationDigest: studioDigest({ tag, id }) }] : [id, entry])) };
   };
 

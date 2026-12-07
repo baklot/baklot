@@ -174,9 +174,9 @@ describe("tools and techniques views", () => {
   test("release arming requires a matching stored confirmation for every required medium", async () => {
     const db = new MemoryStateDatabase();
     const id = "board-index";
-    const media = [...new Set(STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.instrument === id).flatMap((node) => node.media))];
+    const media = [...new Set(STUDIO_DEPENDENCY_GRAPH().evidence.filter((node) => node.instrument === id).flatMap((node) => node.media))];
     expect(media).toEqual(["document"]);
-    const checks = Object.keys(STUDIO_INSTRUMENTS[id]!.labels).sort();
+    const checks = Object.keys(STUDIO_INSTRUMENTS()[id]!.labels).sort();
     const manifestDigest = `sha256:${"a".repeat(64)}`;
     const runId = "run-one";
     const run = fixtureCheckRun(id, "document", manifestDigest, runId, checks, null);
@@ -184,7 +184,7 @@ describe("tools and techniques views", () => {
     const callId = `check-call-sha256:${"c".repeat(64)}`;
     const recordDigest = studioDigest({ schema: "studio-check-confirmation-v1", instrument: id, medium: "document", manifestDigest, runId, runDigest, checks, judge: null });
     const entry = { implementationDigest: `sha256:${"d".repeat(64)}`, controls: { document: manifestDigest }, armed: { document: { confirmation: { callId, recordDigest }, checks, judge: null } } };
-    const release: StudioGateRelease = { ...STUDIO_GATE_RELEASE, instruments: { ...STUDIO_GATE_RELEASE.instruments, [id]: entry } };
+    const release: StudioGateRelease = { ...STUDIO_GATE_RELEASE(), instruments: { ...STUDIO_GATE_RELEASE().instruments, [id]: entry } };
     const path = `studioChecks/${id}~document/calls/${Buffer.from(callId).toString("base64url")}`;
     const record = { format: "studio-check-call-v1", call: "accept", callId, instrument: id, medium: "document", manifestDigest, recordDigest, runId, runDigest, checks, judge: null, actor: { kind: "person", accountId: "owner" }, at: 1 };
     expect((await readStudioTechniqueControls(db, release)).isArmed(id)).toBe(false);

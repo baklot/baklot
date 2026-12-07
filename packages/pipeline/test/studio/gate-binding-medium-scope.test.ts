@@ -17,7 +17,7 @@ const starter: StudioArtifactSnapshot[] = STUDIO_STARTER.documents.map((doc) => 
 const snapshot = (artifactId: string, type: StudioArtifactSnapshot["type"], content: unknown): StudioArtifactSnapshot =>
  ({ artifactId, type, revision: 1, digest: studioDigest(content), content: content as never, inputDigest: null });
 const stateOf = (medium: "picture" | "audio", extra: readonly StudioArtifactSnapshot[] = []) =>
- buildStudioBindingState({ productionId, artifacts: [...starter, ...extra], policy, release: STUDIO_GATE_RELEASE, medium });
+ buildStudioBindingState({ productionId, artifacts: [...starter, ...extra], policy, release: STUDIO_GATE_RELEASE(), medium });
 const cutLock = (state: ReturnType<typeof stateOf>) => {
  const bound = studioGateBinding(state, CUT_UNIT, "cut_lock");
  if (!bound.ok) throw new Error(bound.reasons.join("; "));

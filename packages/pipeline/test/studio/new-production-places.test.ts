@@ -19,7 +19,7 @@ const OWNER: StudioPerson = { kind: "person", accountId: ACCOUNT };
 const STRANGER: StudioPerson = { kind: "person", accountId: OTHER };
 const CLOCK = Date.UTC(2026, 10, 23, 12);
 const isProven = createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir()));
-const OPTIONS: StudioStageViewOptions = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] } };
+const OPTIONS: StudioStageViewOptions = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] } };
 
 type Form = "film" | "episodic" | "commercial" | "podcast";
 type Medium = "picture" | "audio";

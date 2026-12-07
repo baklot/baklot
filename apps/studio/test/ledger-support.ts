@@ -69,7 +69,7 @@ export async function addGeneratedRevision(
    && studioRouteFor(candidate.provider, "board-study") !== null;
  });
  if (entry === undefined) throw new Error("catalog has no routed board-study with distinct display names");
- const state = await loadStudioBindingState(db, address, STUDIO_GATE_RELEASE);
+ const state = await loadStudioBindingState(db, address, STUDIO_GATE_RELEASE());
  const binding = studioArtifactInputDigest(state, "board");
  if (!binding.ok) throw new Error(`board inputs unavailable: ${binding.reasons.join("; ")}`);
  const current = await readStudioArtifact(db, { ...address, artifactId: "board" });

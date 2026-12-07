@@ -206,7 +206,7 @@ async function audioDecisionSources(rt: StudioRuntime, address: StudioAddress, b
  const existing = own?.sources.get(primary.artifactId);
  if (existing !== undefined) return existing;
  const read = async () => {
-  const state = own?.state ?? await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const state = own?.state ?? await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   const rows = state.layers?.sources.get(primary.artifactId);
   if (rows === undefined || rows.length === 0) return null;
   return (await studioAudioPlanSources(rt.db, address, state, [primary]))[0]!.sources;
@@ -439,7 +439,7 @@ export function studioStageBindingOf(artifacts: readonly ArtifactRef[], evidence
  return { artifacts: refs, evidence: items, digest: studioDigest({ artifacts: refs, evidence: items }) };
 }
 /** Loads one production view and shares its artifact snapshots and gate outcomes. */
-export async function loadStageBindingSource(db: StateDatabase, address: StudioAddress, release: StudioGateRelease = STUDIO_GATE_RELEASE): Promise<StudioStageBindingSource> {
+export async function loadStageBindingSource(db: StateDatabase, address: StudioAddress, release: StudioGateRelease = STUDIO_GATE_RELEASE()): Promise<StudioStageBindingSource> {
  const before = await readStageSourceFence(db, address);
  const placement = await readStudioPlacement(db, address);
  let seriesId = placement?.seriesId ?? null;
@@ -480,7 +480,7 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
  const shown = stage.decision === null ? undefined : STUDIO_SHOWN_DOCUMENTS.only[stage.decision.humanStage];
  const artifacts = snapshots.filter((item) => shown?.includes(item.artifactId) === true || item.artifactId === stage.artifacts.primary || stage.artifacts.patterns.some((pattern) => matchesPattern(item.artifactId, pattern))).map((item) => ({ artifactId: item.artifactId, revision: item.revision, digest: item.digest }));
  const evidence: { id: string; inputDigest: string }[] = [];
- const hasPlacedChecks = includePlacedChecks && Object.values(STUDIO_INSTRUMENTS).some((entry) => Object.values(entry.stages ?? {}).some((stages) => stages.includes(stage.id)));
+ const hasPlacedChecks = includePlacedChecks && Object.values(STUDIO_INSTRUMENTS()).some((entry) => Object.values(entry.stages ?? {}).some((stages) => stages.includes(stage.id)));
  if (artifacts.length === 0 || hasPlacedChecks) {
   const view = await loaded.productionView();
   const nodes = studioEvidenceNodes(view.state, scope?.medium);
@@ -525,7 +525,7 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
     const selected = includePlacedChecks ? studioCheckOnStage(stage, possible, item.gate, instrument, check["check"], stationOf)
      : owners.some((node) => stationOf(node.station) === stage.id) || (owners.length === 0 && selectors.some((selector) => selector.authority === "instrument" && (selector.instrument === undefined || selector.instrument === instrument)));
     if (selected) {
-     const placed = STUDIO_INSTRUMENTS[instrument]?.stages?.[check["check"]]?.some((id) => stationOf(id) === stage.id) === true;
+     const placed = STUDIO_INSTRUMENTS()[instrument]?.stages?.[check["check"]]?.some((id) => stationOf(id) === stage.id) === true;
      const fact = placed ? { check } : { check, result: outcome["result"], available: outcome["instrumentAvailable"] ?? null };
      selectedEvidence.push({ id: `${item.evidenceId}/${instrument}/${check["check"]}/${studioDigest(fact)}`, inputDigest: item.binding.inputDigest });
     }
@@ -585,7 +585,7 @@ export async function assertStageBindingSourceCurrent(db: StateDatabase, address
 }
 
 /** Reads one binding with the same source and final fence used for a shared projection. */
-export async function readStageBinding(db: StateDatabase, address: StudioAddress, stage: StudioStageDefinition, release: StudioGateRelease = STUDIO_GATE_RELEASE): Promise<StudioStageBindingRead> {
+export async function readStageBinding(db: StateDatabase, address: StudioAddress, stage: StudioStageDefinition, release: StudioGateRelease = STUDIO_GATE_RELEASE()): Promise<StudioStageBindingRead> {
  validStage(stage.id);
  const [loaded, commission] = await Promise.all([loadStageBindingSource(db, address, release), readStudioCommission(db, address)]);
  const scope = commission?.medium === "audio" ? { medium: commission.medium, form: commission.form, story: commission.story } : undefined;

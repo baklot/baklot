@@ -17,7 +17,7 @@ import { confirmedProduceRelease, F1_PRODUCTION_ID, f1Artifacts, f1Documents, f1
 
 // Main's exact graph bytes, not a second copy of the branch's selectors.
 const MAIN_GRAPH = JSON.parse(readFileSync(new URL("./fixtures/main-studio-dependency-graph-ac3c6f447.json", import.meta.url), "utf8")) as StudioDependencyGraph;
-const HEAD_GRAPH: StudioDependencyGraph = STUDIO_DEPENDENCY_GRAPH;
+const HEAD_GRAPH: StudioDependencyGraph = STUDIO_DEPENDENCY_GRAPH();
 const ADDRESS = { accountId: "f1-account", productionId: F1_PRODUCTION_ID };
 const PERSON = { kind: "person", accountId: "f1-owner" } as const;
 const clock = () => Date.UTC(2026, 10, 11, 9);

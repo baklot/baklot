@@ -562,7 +562,7 @@ describe("what a person is told of the log", () => {
 });
 
 describe("a call recorded by the engine", () => {
-  const viewOptions: StudioStageViewOptions = { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: false, timeZone: "UTC" };
+  const viewOptions: StudioStageViewOptions = { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: false, timeZone: "UTC" };
 
   test("is one entry for the stage it was made on, and the act journal written with it is bookkeeping that tells no one anything", async () => {
     const db = new MemoryStateDatabase();

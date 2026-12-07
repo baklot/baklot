@@ -181,7 +181,7 @@ export const stage: StudioStageModule = {
     const role = studioTransitionsRole(state);
     if (role === "not_applicable") return { ok: false, line: "Not needed. This film has one shot, so there is nothing to join.", links: [] };
     if (role === "no_joins" && state.artifacts.has("timeline")) {
-      const cut = await joinlessCut(rt, address, { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] }, true, options?.hasPasskey ?? true);
+      const cut = await joinlessCut(rt, address, { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] }, true, options?.hasPasskey ?? true);
       return { ok: false, line: noJoinsLine(cut), links: [] };
     }
     const repair = studioJoinRepairs(state)[0];

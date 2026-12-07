@@ -44,7 +44,7 @@ import { studioPassageResolve } from "../../src/hosted/studio/contract.ts";
 import type { Json } from "../../src/hosted/production-state.ts";
 import { readStageCallsHead } from "../../src/hosted/studio/stage-calls.ts";
 
-const nodes = STUDIO_DEPENDENCY_GRAPH.evidence as readonly StudioEvidenceNode[];
+const nodes = STUDIO_DEPENDENCY_GRAPH().evidence as readonly StudioEvidenceNode[];
 const joinNode = (kind: "passage" | "bridge") => nodes.find((node) => node.instrument === "join-review-agent" && node.unitKind === kind)!;
 
 function armedRelease(base: StudioGateRelease) {

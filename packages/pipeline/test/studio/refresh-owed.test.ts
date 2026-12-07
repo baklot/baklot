@@ -76,7 +76,7 @@ async function stale(port: StudioMeasurePort = measure) {
 
 /** The release a deploy that moved the pins of one gate's instruments leaves: the same release with those instruments' implementation digests changed. */
 function movedPins(base: StudioGateRelease, unitKind: string, gates: readonly string[], tag: string): StudioGateRelease {
- const names = new Set((STUDIO_DEPENDENCY_GRAPH.evidence as readonly StudioEvidenceNode[])
+ const names = new Set((STUDIO_DEPENDENCY_GRAPH().evidence as readonly StudioEvidenceNode[])
   .filter((node) => node.unitKind === unitKind && gates.includes(node.gate) && node.authority === "instrument").map((node) => node.instrument));
  return {
   ...base, instruments: Object.fromEntries(Object.entries(base.instruments).map(([id, entry]) =>

@@ -35,7 +35,7 @@ import { validateConstraints } from "../../../core/src/studio/documents/constrai
 import { studioAgentWorkId } from "../../src/hosted/studio/agent-work-id.ts";
 
 const taskFor = (stage: CreativeStation) => stage === "script-review" ? loadStudioAgentTasks()[stage] : null;
-const viewOptions = { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
+const viewOptions = { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
 
 async function installGateRelease(db: MemoryStateDatabase, epoch: string): Promise<void> {
   const at = new Date(CLOCK_MS).toISOString(), previewDigest = studioDigest("gate follow-on release");
@@ -65,13 +65,13 @@ async function pendingGate(setup?: (db: MemoryStateDatabase) => Promise<void>, r
   }
   await startStudioIntent(db, ADDRESS, { clock });
   const options = { clock, maxClockSkewMs: 1000 };
-  const instrument = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, { ...options, release: STUDIO_GATE_RELEASE });
+  const instrument = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, { ...options, release: STUDIO_GATE_RELEASE() });
   const repository = new ProductionRepository(db, ADDRESS.accountId, options);
   const lease = await repository.claim(ADDRESS.productionId, instrument.action.id, instrument.production.revision, "test", "plan-instrument", 60_000);
   if (lease === null) throw new Error("instrument claim failed");
   await finishStudioGateAction(db, ADDRESS, { lease, expectedRevision: instrument.production.revision, outcome: { result: "pass", evidenceId: "plan-instrument", instrumentAvailable: true, detail: "Fixture" } }, options);
   if (releaseBeforeGate !== undefined) await installGateRelease(db, releaseBeforeGate);
-  const gate = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "agent" }, { ...options, release: STUDIO_GATE_RELEASE });
+  const gate = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "agent" }, { ...options, release: STUDIO_GATE_RELEASE() });
   return { db, gate };
 }
 
@@ -359,7 +359,7 @@ describe("gate maker independence at claim and send", () => {
       const rt = runtimeOver(db, null);
       if (running) expect((await claimAgentWork(rt, ADDRESS, { workId: work.workId, owner: "assistant:one", taskFor }))?.state).toBe("running");
       await acceptReferenceCopy(db, "story-editor");
-      const binding = studioGateBinding(await loadStudioBindingState(db, ADDRESS, STUDIO_GATE_RELEASE), INTENT_UNIT, "plan", "agent");
+      const binding = studioGateBinding(await loadStudioBindingState(db, ADDRESS, STUDIO_GATE_RELEASE()), INTENT_UNIT, "plan", "agent");
       expect(binding.ok && binding.binding).toEqual(gate.binding);
       expect(await claimAgentWork(rt, ADDRESS, { workId: work.workId, owner: "assistant:one", taskFor })).toBeNull();
       expect((await readAgentWork(db, ADDRESS, work.workId))?.state).toBe(running ? "running" : "superseded");
@@ -393,7 +393,7 @@ describe("gate maker independence at claim and send", () => {
     const fence = await prepareAgentWorkFence(rt, ADDRESS, work.workId);
     await expect(db.transaction((tx) => assertAgentWorkFenceInTransaction(tx, rt, ADDRESS, fence, claimed.lease!))).resolves.toBeUndefined();
     await acceptReferenceCopy(db, "fact-checker");
-    const binding = studioGateBinding(await loadStudioBindingState(db, ADDRESS, STUDIO_GATE_RELEASE), INTENT_UNIT, "plan", "agent");
+    const binding = studioGateBinding(await loadStudioBindingState(db, ADDRESS, STUDIO_GATE_RELEASE()), INTENT_UNIT, "plan", "agent");
     expect(binding.ok && binding.binding).toEqual(gate.binding);
     await expect(db.transaction((tx) => assertAgentWorkFenceInTransaction(tx, rt, ADDRESS, fence, claimed.lease!))).rejects.toThrow("binding_moved");
   });
@@ -475,7 +475,7 @@ describe("agent gate work leases", () => {
 
   test("a combined-authority binding supersedes a queued agent read", async () => {
     const { db, gate, work } = await queuedGate();
-    const combined = studioGateBinding(await loadStudioBindingState(db, ADDRESS, STUDIO_GATE_RELEASE), INTENT_UNIT, "plan");
+    const combined = studioGateBinding(await loadStudioBindingState(db, ADDRESS, STUDIO_GATE_RELEASE()), INTENT_UNIT, "plan");
     if (!combined.ok) throw new Error("combined binding unavailable");
     expect(studioDigest(combined.binding)).not.toBe(studioDigest(gate.binding));
     await db.transaction(async (tx) => {

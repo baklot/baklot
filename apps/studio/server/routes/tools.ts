@@ -7,7 +7,7 @@ import { HttpError, type StudioRouteModule } from "../http.ts";
 import { requireBrowserSession } from "../session.ts";
 
 /** A process captures the shipped registries once; reads never select an account from a request. */
-export function toolsRoutes(release: StudioGateRelease = STUDIO_GATE_RELEASE): StudioRouteModule {
+export function toolsRoutes(release: StudioGateRelease = STUDIO_GATE_RELEASE()): StudioRouteModule {
   const registry = loadStudioTechniqueRegistry();
   const stages = loadStudioStageRegistry();
   const listing = studioToolsView(registry);

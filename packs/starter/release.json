@@ -8,7 +8,7 @@
         "controls": {}
       },
       "basic-plan-schema": {
-        "implementationDigest": "sha256:bcf35754db958bfa07f8e2f3caf5199a4a731ae47935ed43aa3997fde06f953a",
+        "implementationDigest": "sha256:ddf1ff108f2c90d48254d8f8c178c421e855f20b4fab82e0cd3fbc52ff56e91a",
         "controls": {
           "document": "sha256:9164fefe89e72ab15a4afaceae71ac68bd49aa293cb957a031f4e16df72533a5"
         }

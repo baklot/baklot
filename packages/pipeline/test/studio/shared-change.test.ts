@@ -83,7 +83,7 @@ async function starterSetup(): Promise<{ db: MemoryStateDatabase; rt: StudioRunt
  await writeStudioArtifact(db, { lineage: { from: "human_input" }, accountId, productionId: ids[0]!, artifactId: "series-state", type: "series-state", baseRevision: episode.pointer.revision, content: { ...episode.content, episodeNumber: 2, inheritance: { kind: "locked", digest: episode.pointer.digest } }, author: person, origin: "human_edit", summary: "Make this the second episode" }, { clock });
  await seedStudioStarter(db, { accountId, productionId: ids[1]! }, person, { clock });
  await db.transaction(async (tx) => tx.create(studioTitlePath(accountId, ids[1]!), { format: STUDIO_TITLE_FORMAT, title: ids[1]! }));
- return { db, rt: { db, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null, release: STUDIO_GATE_RELEASE } };
+ return { db, rt: { db, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null, release: STUDIO_GATE_RELEASE() } };
 }
 const starterLayer = { kind: "project", projectId: STUDIO_STARTER.series.seriesId } as const;
 const starterCanon: StudioAssetRef = { projectId: STUDIO_STARTER.series.seriesId, type: "canon", key: "style" };
@@ -106,7 +106,7 @@ async function setup(): Promise<{ db: MemoryStateDatabase; rt: StudioRuntime }> 
   schemaVersion: 1, projects: [{ projectId: seriesId, kind: "series", parentId: "own", label: null, title: "Shared series", plannedEpisodes: 10, createdAt: at, createdBy: person }],
   placements: ids.map((productionId) => ({ productionId, projectId: seriesId, placedAt: at, placedBy: person })),
  }));
- return { db, rt: { db, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null, release: STUDIO_GATE_RELEASE } };
+ return { db, rt: { db, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null, release: STUDIO_GATE_RELEASE() } };
 }
 async function propose(rt: StudioRuntime, content: Json = proposalContent): Promise<string> {
  const result = await proposeStudioSharedChange(rt, accountId, { asset, maker: { kind: "person" }, summary: "Share the motifs.", writes: [{ layer, artifactId: "canon", type: "canon", baseRevision: null, content }], request: null });
@@ -442,7 +442,7 @@ test("sharing multiple cast entries preserves the batch and every asset's note g
  const actorAsset: StudioAssetRef = { projectId: seriesId, type: "cast", key: "actor" };
  const actorState = await readStudioAssetState(db, accountId, actorAsset);
  const note = await pinStudioAssetNote(rt, accountId, person, { asset: actorAsset, viewDigest: actorState.viewDigest, body: "Review the actor." });
- const stage = await readStudioStageView(rt, production(ids[0]!), person, "people", { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
+ const stage = await readStudioStageView(rt, production(ids[0]!), person, "people", { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
  const proposal = await proposeStudioShareUp(rt, production(ids[0]!), person, { stageId: "people", viewDigest: stage.viewDigest });
  const narratorAsset: StudioAssetRef = { ...actorAsset, key: "narrator" };
  const waiting = (await readStudioSharedLibrary(rt, accountId, person, "own", "characters-voices")).groups.flatMap((group) => group.assets);
@@ -486,7 +486,7 @@ test("a note on an unchanged entry does not hold a share up", async () => {
  await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...production(ids[0]!), artifactId: "cast", type: "cast", baseRevision: null, content: { schemaVersion: 1, members: [narrator, actor] }, author: person, origin: "human_edit", summary: "Cast" }, { clock });
  const original = await readStudioArtifact(db, { ...production(ids[0]!), artifactId: "cast" });
  if (original === null) throw new Error("missing source cast");
- const stage = await readStudioStageView(rt, production(ids[0]!), person, "people", { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
+ const stage = await readStudioStageView(rt, production(ids[0]!), person, "people", { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
  const proposal = await proposeStudioShareUp(rt, production(ids[0]!), person, { stageId: "people", viewDigest: stage.viewDigest });
  const filed: StudioAssetRef = { ...otherAsset, key: "narrator" };
  const state = await readStudioAssetState(db, accountId, filed);
@@ -526,7 +526,7 @@ test("a note pinned on a later key after the preflight holds the batch", async (
  const narrator: Json = { role: "narrator", id: "narrator", name: "Narrator", voiceId: "voice" };
  const actor: Json = { role: "character", id: "actor", name: "Actor", visualIdentity: "A worker." };
  await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...production(ids[0]!), artifactId: "cast", type: "cast", baseRevision: null, content: { schemaVersion: 1, members: [narrator, actor] }, author: person, origin: "human_edit", summary: "Cast" }, { clock });
- const stage = await readStudioStageView(rt, production(ids[0]!), person, "people", { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
+ const stage = await readStudioStageView(rt, production(ids[0]!), person, "people", { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
  const proposal = await proposeStudioShareUp(rt, production(ids[0]!), person, { stageId: "people", viewDigest: stage.viewDigest });
  const filed: StudioAssetRef = { projectId: seriesId, type: "cast", key: "narrator" };
  const later: StudioAssetRef = { ...filed, key: "actor" };
@@ -574,7 +574,7 @@ test("a crash between an accept and its production recompiles is replayed by the
  const { db, rt } = await setup();
  const narrator: Json = { role: "narrator", id: "narrator", name: "Narrator", voiceId: "voice" };
  await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...production(ids[0]!), artifactId: "cast", type: "cast", baseRevision: null, content: { schemaVersion: 1, members: [narrator] }, author: person, origin: "human_edit", summary: "Cast" }, { clock });
- const stage = await readStudioStageView(rt, production(ids[0]!), person, "people", { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
+ const stage = await readStudioStageView(rt, production(ids[0]!), person, "people", { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
  const proposal = await proposeStudioShareUp(rt, production(ids[0]!), person, { stageId: "people", viewDigest: stage.viewDigest });
  const filed: StudioAssetRef = { projectId: seriesId, type: "cast", key: "narrator" };
  const state = await readStudioAssetState(db, accountId, filed);
@@ -681,7 +681,7 @@ test("sharing a whole references asset moves its entries without losing its iden
  const { db, rt } = await setup();
  const source: Json = { id: "source-one", claim: "A source", classification: "external_fact", location: "A location", revisionOrDigest: "Version 1", supportingPassage: "A passage", sourceAccess: "opened", useLimit: "Use with attribution" };
  await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...production(ids[0]!), artifactId: "references", type: "references", baseRevision: null, content: { schemaVersion: 1, scope: "production", entries: [source] }, author: person, origin: "human_edit", summary: "Reference" }, { clock });
- const stage = await readStudioStageView(rt, production(ids[0]!), person, "references", { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
+ const stage = await readStudioStageView(rt, production(ids[0]!), person, "references", { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
  const proposal = await proposeStudioShareUp(rt, production(ids[0]!), person, { stageId: "references", viewDigest: stage.viewDigest });
  const item: StudioAssetRef = { projectId: seriesId, type: "references", key: "references" };
  const state = await readStudioAssetState(db, accountId, item);
@@ -703,7 +703,7 @@ test("stage views bind effective cast while versions identify their real sources
  await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...production(ids[0]!), artifactId: "cast", type: "cast", baseRevision: null, content: { schemaVersion: 1, members: [actor] }, author: person, origin: "human_edit", summary: "Own actor" }, { clock });
  for (const productionId of ids) {
   const effective = await readStudioEffectiveDocument(db, production(productionId), "cast");
-  const view = await readStudioStageView(rt, production(productionId), person, "people", { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
+  const view = await readStudioStageView(rt, production(productionId), person, "people", { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
   expect(view.files.find((file) => file.name === "cast")?.sha256).toBe(effective?.digest);
   expect(view.versions[0]?.summary).toBe(productionId === ids[0] ? "Own actor" : "Shared narrator");
  }
@@ -836,7 +836,7 @@ describe("sharing a whole document", () => {
   const fixture = await setup();
   for (const productionId of ids) await writeStudioArtifact(fixture.db, { lineage: { from: "human_input" }, ...production(productionId), artifactId: "direction-book", type: "direction-book", baseRevision: null, content: look, author: person, origin: "human_edit", summary: "The look" }, { clock });
   const before = await Promise.all(ids.map((productionId) => readStudioEffectiveDocument(fixture.db, production(productionId), "direction-book")));
-  const stage = await readStudioStageView(fixture.rt, production(ids[0]!), person, "direction-book", { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
+  const stage = await readStudioStageView(fixture.rt, production(ids[0]!), person, "direction-book", { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
   const proposal = await proposeStudioShareUp(fixture.rt, production(ids[0]!), person, { stageId: "direction-book", viewDigest: stage.viewDigest });
   return { ...fixture, before, proposal };
  }
@@ -851,7 +851,7 @@ describe("sharing a whole document", () => {
   for (const productionId of ids) await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...production(productionId), artifactId: "direction-book", type: "direction-book", baseRevision: null, content: look, author: person, origin: "human_edit", summary: "The look" }, { clock });
   await freezeConsumer(db, ids[1]!);
   const before = await readStudioEffectiveDocument(db, production(ids[1]!), "direction-book");
-  const stage = await readStudioStageView(rt, production(ids[0]!), person, "direction-book", { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
+  const stage = await readStudioStageView(rt, production(ids[0]!), person, "direction-book", { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
   const proposal = await proposeStudioShareUp(rt, production(ids[0]!), person, { stageId: "direction-book", viewDigest: stage.viewDigest });
   const state = await readStudioAssetState(db, accountId, lookAsset);
   expect(state.pending?.writes.some((write) => write.layer.kind === "production" && write.layer.productionId === ids[1])).toBe(false);
@@ -902,7 +902,7 @@ describe("sharing a whole document", () => {
    const terminal = await db.get<Production>(path);
    if (terminal === null) throw new Error("missing production");
    await db.transaction(async (tx) => tx.set(path, { ...terminal, status }));
-   const stage = await readStudioStageView(rt, production(ids[0]!), person, "direction-book", { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
+   const stage = await readStudioStageView(rt, production(ids[0]!), person, "direction-book", { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
    const proposal = await proposeStudioShareUp(rt, production(ids[0]!), person, { stageId: "direction-book", viewDigest: stage.viewDigest });
    const state = await readStudioAssetState(db, accountId, lookAsset);
    expect(state.pending?.writes.some((write) => write.layer.kind === "production" && write.layer.productionId === ids[1])).toBe(false);
@@ -957,7 +957,7 @@ describe("sharing a whole document", () => {
   const restored = await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...production(ids[0]!), artifactId: "direction-book", type: "direction-book", baseRevision: 2, content: look, author: person, origin: "human_edit", summary: "Own look again" }, { clock });
   expect(restored.revision).toBe(3);
   expect((await readStudioArtifact(db, { ...production(ids[0]!), artifactId: "direction-book" }))?.content).toEqual(look);
-  const stage = await readStudioStageView(rt, production(ids[0]!), person, "direction-book", { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
+  const stage = await readStudioStageView(rt, production(ids[0]!), person, "direction-book", { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
   expect(stage.versions.map((version) => version.version)).toEqual([3, 1]);
  });
 
@@ -1042,7 +1042,7 @@ describe("sharing a whole document", () => {
   expect(await db.get(`${studioLayerRoot(accountId, layer)}/sharedProposalDecisions/${proposal.proposalId}`)).toBeNull();
  });
 
- const stageOptions = { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" } as const;
+ const stageOptions = { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: true, timeZone: "UTC" } as const;
  async function archive(db: StateDatabase, productionIds: readonly string[]): Promise<void> {
   await db.transaction(async (tx) => tx.set(studioArchivedPath(accountId), { format: STUDIO_ARCHIVED_FORMAT, productions: productionIds.map((productionId) => ({ productionId, archivedAt: at, archivedBy: person })) }));
  }

@@ -159,7 +159,7 @@ test("a picture timeline does not derive from a recording set", async () => {
   try {
     const state = acceptedNoShots(await loadStudioBindingState(w.db, w.address));
     expect(state.medium).toBe("picture");
-    const timelineInput = STUDIO_DEPENDENCY_GRAPH.artifactTypes.timeline.inputs.find((input) => input.selector === "recording-set");
+    const timelineInput = STUDIO_DEPENDENCY_GRAPH().artifactTypes.timeline.inputs.find((input) => input.selector === "recording-set");
     expect(timelineInput).toMatchObject({ edge: "derives", requiredForMedium: ["audio"] });
     const before = inputDigest(state, "timeline");
     await writeStudioArtifact(w.db, {
