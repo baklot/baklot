@@ -39,7 +39,7 @@ export function createFixturePack(): { root: string; cleanup: () => void } {
   lock.catalogRevision = hostedContentDigest({ schemaVersion: 1, entries });
   lock.files = pins;
   writeFileSync(lockPath, `${JSON.stringify(lock, null, 2)}\n`);
-  writeFileSync(join(pack, "index.ts"), `import { pack as starter } from ${JSON.stringify(resolve(repo, "packs/starter/index.ts"))};\nimport { providerData } from ${JSON.stringify(resolve(import.meta.dir, "data.ts"))};\nexport const pack = { ...starter, providerData };\n`);
+  writeFileSync(join(pack, "index.ts"), `import { pack as starter } from ${JSON.stringify(resolve(repo, "packs/starter/index.ts"))};\nimport { providerData, renderData } from ${JSON.stringify(resolve(import.meta.dir, "data.ts"))};\nexport const pack = { ...starter, providerData, render: { ...starter.render, ...renderData } };\n`);
   return { root: pack, cleanup: () => rmSync(temporary, { recursive: true, force: true }) };
  } catch (error) {
   rmSync(temporary, { recursive: true, force: true });

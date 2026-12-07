@@ -1,7 +1,7 @@
 import { mock } from "bun:test";
 import { resolve } from "node:path";
 import { createFixturePack } from "../../../apps/studio/proof/fixture-pack/index.ts";
-import { providerData } from "../../../apps/studio/proof/fixture-pack/data.ts";
+import { providerData, renderData } from "../../../apps/studio/proof/fixture-pack/data.ts";
 import { pack as starter } from "../../../packs/starter/index.ts";
 import manifest from "../../../packs/starter/pack.json";
 import release from "../../../packs/starter/release.json";
@@ -15,6 +15,6 @@ if (process.env["BACKLOT_TEST_STARTER"] !== "1") {
   packRelease: release,
   packEvidence: evidence,
   packRoot: () => fixture.root,
-  packCode: { ...starter, providerData },
+  packCode: { ...starter, providerData, render: { ...starter.render, ...renderData } },
  }));
 }

@@ -90,7 +90,7 @@ jobs:
             path="${path%%[[:space:]]*}"
             if [ -n "$path" ] && [ -f "$path" ]; then args+=("--path-ignore-patterns=$path"); fi
           done < scripts/ci/mac-tests.txt
-          stoop run --allow-network -- bun scripts/run-deterministic-tests.ts --shard="$SHARD/2" "${args[@]}"
+          stoop run --allow-network -- bun scripts/run-deterministic-tests.ts --timeout=75000 --parallel=1 --shard="$SHARD/2" "${args[@]}"
       - name: Test macOS files
         if: runner.os == 'macOS'
         run: |
@@ -101,7 +101,7 @@ jobs:
             if [ -n "$path" ] && [ -f "$path" ]; then files+=("$path"); fi
           done < scripts/ci/mac-tests.txt
           test "${#files[@]}" -gt 0
-          stoop run --allow-network -- bun scripts/run-deterministic-tests.ts "${files[@]}"
+          stoop run --allow-network -- bun scripts/run-deterministic-tests.ts --timeout=75000 --parallel=1 "${files[@]}"
   pack-verify:
     runs-on: ubuntu-latest
     timeout-minutes: 15

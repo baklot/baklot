@@ -143,7 +143,7 @@ test("an assistant finishing during free execution leaves both results recorded 
  } };
  try {
   const running = refreshStudioChecks(db, address, { ...runtime, release: changed, measure });
-  await entered.promise;
+  await Promise.race([entered.promise, running.then(() => { throw new Error("refresh returned before the instrument entered"); })]);
   await completeStudioPlanAssessment(db, address, { productionId: address.productionId, principal, actionId: agent.actionId,
    challengeId: agent.challengeId, outcome: "pass", summary: "Read.", evidence: [{ id: "plan", digest: studioDigest(agent.binding) }] },
    { ...runtime, release: changed });

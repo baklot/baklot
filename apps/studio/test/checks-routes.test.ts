@@ -115,7 +115,7 @@ test("a running request is visible to concurrent readers", async () => {
   await f.request("PUT", `/api/studio/checks/files/sha256/${digest.slice(7)}`, bytes);
   const before = JSON.parse((await f.request("GET", path)).body) as { viewDigest: string };
   const pending = f.request("POST", `${path}/runs`, json({ viewDigest: before.viewDigest }));
-  await started.promise;
+  await Promise.race([started.promise, pending.then(() => { throw new Error("checks request returned before measurement started"); })]);
   const during = JSON.parse((await f.request("GET", path)).body);
   expect(during.word).toBe("In progress");
   expect(during.actions.run.enabled).toBe(false);

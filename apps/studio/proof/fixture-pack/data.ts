@@ -23,6 +23,13 @@ export const providerData: StudioPackCode["providerData"] = {
  text: { candidates: [{ provider: "openai", model, page, guide }], sources: { [page]: document(page, pageText), [guide]: document(guide, guideText) } },
 };
 
+/** Render profiles used only with the synthetic test command registry. */
+export const renderData: StudioPackCode["render"] = {
+ "ffmpeg/image-to-video": { scripts: [] },
+ "ffmpeg/transcribe-audio": { scripts: [] },
+ "ffmpeg/version": { scripts: [] },
+};
+
 /** A deliberately synthetic, fake-only model and its complete fact derivations. */
 export function textCatalogFile() {
  const base = {
