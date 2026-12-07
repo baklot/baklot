@@ -97,6 +97,7 @@ export async function readAacPresentation(path: string, fileSize: number, trackI
  probeStartTicks: bigint;
  probeDurationTicks: bigint;
  mediaTimescale: bigint;
+ presentationStart: { numerator: bigint; denominator: bigint };
  hasLeadingEmptyEdit: boolean;
  fullTailTiming: boolean;
 }> {
@@ -310,6 +311,7 @@ export async function readAacPresentation(path: string, fileSize: number, trackI
   let probeStartTicks = 0n;
   let probeDurationTicks = mediaDuration;
   let hasLeadingEmptyEdit = false;
+  let leadingMovieTicks = 0n;
   if (selected.edts) {
    const edit = required(one(selected.edts, "elst"), "elst");
    const editVersion = version(edit, 8, 8);
@@ -326,9 +328,8 @@ export async function readAacPresentation(path: string, fileSize: number, trackI
     totalEditTicks += segment;
     if (editCount === 2 && i === 0) {
      if (mediaTime !== -1n) throw new Error("Unsupported AAC empty edit");
-     const offset = segment * mediaScale;
-     if (offset % movieScale !== 0n) throw new Error("AAC empty edit is not media-clock-aligned");
-     probeStartTicks = offset / movieScale;
+     leadingMovieTicks = segment;
+     probeStartTicks = (segment * mediaScale + movieScale / 2n) / movieScale;
      hasLeadingEmptyEdit = true;
      continue;
     }
@@ -349,7 +350,7 @@ export async function readAacPresentation(path: string, fileSize: number, trackI
     } else throw new Error("AAC edit end is not sample-aligned");
     hasMediaEdit = true;
    }
-   if (totalEditTicks > selected.duration) throw new Error("AAC edit and track durations disagree");
+   if (totalEditTicks !== selected.duration) throw new Error("AAC edit and track durations disagree");
   } else if (selected.duration * mediaScale < mediaDuration * movieScale) {
    throw new Error("AAC track and media durations disagree");
   }
@@ -365,6 +366,7 @@ export async function readAacPresentation(path: string, fileSize: number, trackI
    probeStartTicks,
    probeDurationTicks,
    mediaTimescale: mediaScale,
+   presentationStart: { numerator: leadingMovieTicks, denominator: movieScale },
    hasLeadingEmptyEdit,
    fullTailTiming: hasMediaEdit && lastUnitSamples === 1024n && headSamples + playableSamples < mediaSamples,
   };

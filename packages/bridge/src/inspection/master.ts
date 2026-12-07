@@ -69,11 +69,6 @@ export async function runMaster(path: string, request: MasterRequest, runCommand
    if (!clock || BigInt(clock[1]!) === 0n || BigInt(clock[2]!) === 0n || !Number.isSafeInteger(stream.start_pts)) throw new MasterError("source_unreadable", "Stream presentation start is unavailable");
    return { numerator: BigInt(stream.start_pts!) * BigInt(clock[1]!), denominator: BigInt(clock[2]!) };
   };
-  let relativeStart: { numerator: bigint; denominator: bigint } | null = null;
-  if (video && m.kind === "picture") {
-   const a = streamStart(audio), v = streamStart(video);
-   relativeStart = { numerator: a.numerator * v.denominator - v.numerator * a.denominator, denominator: a.denominator * v.denominator };
-  }
   const format = String(data.format?.format_name ?? "");
   const container = format.includes("mp4") || format.includes("mov") ? (video ? "mp4" : "m4a") : format.split(",")[0];
   if (!container) throw new MasterError("source_unreadable", "Program container is unavailable");
@@ -92,6 +87,11 @@ export async function runMaster(path: string, request: MasterRequest, runCommand
    const denominator = BigInt(clock[2]!);
    if (BigInt(audio.duration_ts!) * numerator !== presentation.probeDurationTicks * denominator ||
        BigInt(audio.start_pts!) * numerator !== presentation.probeStartTicks * denominator) throw new MasterError("source_unreadable", "AAC presentation clocks disagree");
+  }
+  let relativeStart: { numerator: bigint; denominator: bigint } | null = null;
+  if (video && m.kind === "picture") {
+   const a = presentation?.presentationStart ?? streamStart(audio), v = streamStart(video);
+   relativeStart = { numerator: a.numerator * v.denominator - v.numerator * a.denominator, denominator: a.denominator * v.denominator };
   }
   const trim = presentation === null ? "" : `atrim=end_sample=${presentation.playableSamples},`;
   const graph = `[0:a:0]asplit=2[count_in][loud_in];[count_in]astats=measure_perchannel=none:measure_overall=Number_of_samples[count];[loud_in]${trim}ebur128=peak=true[loud]`;

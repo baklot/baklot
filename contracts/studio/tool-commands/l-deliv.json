@@ -66,6 +66,8 @@
         "+bitexact",
         "-flags:a",
         "+bitexact",
+        "-movie_timescale",
+        "48000",
         "-movflags",
         "+faststart",
         "-f",
@@ -147,6 +149,8 @@
         "+bitexact",
         "-flags:a",
         "+bitexact",
+        "-movie_timescale",
+        "48000",
         "-movflags",
         "+faststart",
         "-f",
@@ -266,6 +270,10 @@
         "-1",
         "-fflags",
         "+bitexact",
+        "-movie_timescale",
+        {
+          "param": "sample-rate"
+        },
         "-movflags",
         "+faststart",
         "-f",

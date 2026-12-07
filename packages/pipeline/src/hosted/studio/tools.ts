@@ -209,10 +209,10 @@ const MEDIA_INPUTS: Readonly<Record<string, {
 };
 // These hashes pin the complete reviewed declarations, including parameter bounds.
 const MASTER_COMMANDS: Readonly<Record<string, string>> = {
-  "ffmpeg/master-picture": "faa14321b8b282449b6afa788451c5f8c0abe14d2e9bdfad7a3db790bad04d6d",
-  "ffmpeg/master-picture-video-copy": "6f7d0fac42706155ae16b02308ae6554b0328bb574e2aa085e203eadee2af040",
+  "ffmpeg/master-picture": "c1bc1634a43144e920dd961a459bbe589bbcf90996ff578e600f5af7d6dc7b08",
+  "ffmpeg/master-picture-video-copy": "07e4bc9bf38845167c47425099a16c82745cbbe50faa921e03a016b9b7dd4c22",
   "ffmpeg/master-picture-copy": "6f51f0979b5af449db4c6c3eaf35b3e655f086bd78b926b47af41a44a5428a90",
-  "ffmpeg/master-sound-aac": "e10fe7b3313cef2ab9e1ec7d594f10e79834952eabc1e508c1f954dc57297139",
+  "ffmpeg/master-sound-aac": "5012588c6a4df56345405f0178da4a47e936f0115fc66deaf2465578bd6e4598",
   "ffmpeg/master-sound-mp3": "f511bc4a05cec6fe543510d8a46a61e3bdc239089383b8bd8c267b415aeca7e0",
   "ffmpeg/master-sound-wav": "1854537cd1d6c4d3b363ba97c5e173e5d948cc24123a4dbdc2cd7bdea5ec2b3b",
   "ffmpeg/loudness": "1e9bc82bafd88407f36d9154988b94966b9bf92bca2ad06951b13aef6b731015",

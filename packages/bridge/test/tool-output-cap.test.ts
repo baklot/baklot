@@ -5,7 +5,7 @@ import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadStudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
-import { outputLimit, runToolCommand, type StudioCommandWorkspace } from "../src/tool-command.ts";
+import { buildToolCommand, outputLimit, runToolCommand, type StudioCommandWorkspace } from "../src/tool-command.ts";
 
 const MiB = 1024 * 1024;
 const LONG = 60_000;
@@ -149,15 +149,39 @@ describe("the runner's output cap", () => {
     expect(outputLimit("ffprobe", "l-edit-signalstats")).toBe(4 * MiB);
   });
 
-  test("the master's two ebur128 passes and the editorial meter have the per-frame budget, so a long program the master accepts is measured", () => {
+  test("the master's two ebur128 passes and the editorial meter have the per-frame budget, so a long program the master accepts is measured", async () => {
     // A two-hour program at 30 fps is within the 216,000-frame bound the master accepts; the meter logs ten lines a second, about 200 bytes each with ffmpeg's prefix.
     const twoHours = 2 * 3600 * 10 * 200;
     expect(twoHours).toBeGreaterThan(4 * MiB);
-    const commands = loadStudioToolRegistry().commands;
-    for (const id of ["loudness", "loudness-range", "l-edit-ebur128"]) {
-      const command = commands.find((item) => item.tool === "ffmpeg" && item.id === id);
-      expect({ id, logsEbur128: command?.argv.some((part) => typeof part === "string" && part.includes("ebur128")) }).toEqual({ id, logsEbur128: true });
-      expect({ id, fits: outputLimit("ffmpeg", id) >= twoHours }).toEqual({ id, fits: true });
+    const sources = mkdtempSync(join(tmpdir(), "tool-output-source-"));
+    try {
+      const source = join(sources, "track.wav");
+      runFfmpeg(["-y", "-v", "error", "-f", "lavfi", "-i", "anullsrc=r=8000:cl=mono", "-t", "0.1", "-c:a", "pcm_s16le", source]);
+      const job = jobWith(source, "audio/wav");
+      try {
+        const registry = loadStudioToolRegistry();
+        const count = "[0:a:0]asplit=2[count_in][loud_in];[count_in]astats=measure_perchannel=none:measure_overall=Number_of_samples[count];[loud_in]";
+        const graphs = [
+          { id: "loudness", graph: `${count}ebur128=peak=true[loud]` },
+          { id: "loudness", graph: `${count}atrim=end_sample=144000,ebur128=peak=true[loud]` },
+          { id: "loudness-range", graph: "[0:a:0]apad=pad_dur=1.5,ebur128" },
+          { id: "loudness-range", graph: "[0:a:0]atrim=end_sample=144000,apad=pad_dur=1.5,ebur128" },
+          { id: "l-edit-ebur128", graph: "ebur128=peak=true" },
+        ];
+        for (const { id, graph } of graphs) {
+          const params: Record<string, string> = id === "l-edit-ebur128" ? { input: "input" } : { input: "input", graph };
+          const built = await buildToolCommand(registry, "ffmpeg", id, params, job.workspace);
+          const filter = built.argv.indexOf("-filter_complex");
+          expect(filter).toBeGreaterThan(-1);
+          expect(built.argv[filter + 1]).toBe(graph);
+          expect(built.argv[filter + 1]).toContain("ebur128");
+          expect({ id, fits: outputLimit("ffmpeg", id) >= twoHours }).toEqual({ id, fits: true });
+        }
+      } finally {
+        rmSync(job.directory, { recursive: true, force: true });
+      }
+    } finally {
+      rmSync(sources, { recursive: true, force: true });
     }
   });
 });

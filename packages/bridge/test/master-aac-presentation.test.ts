@@ -373,6 +373,9 @@ it("rejects a shorter media edit even when the demux duration is unchanged", asy
   expect(bytes.readUInt32BE(edit + 12)).toBe(2);
   const secondDuration = edit + 28;
   bytes.writeUInt32BE(bytes.readUInt32BE(secondDuration) - 1, secondDuration);
+  const tkhd = boxAt(bytes, "moov", "trak", "tkhd");
+  expect(bytes[tkhd + 8]).toBe(0);
+  bytes.writeUInt32BE(bytes.readUInt32BE(tkhd + 28) - 1, tkhd + 28);
   await writeFile(replacement, bytes);
   const after = audioStream(replacement);
   expect(after.duration_ts).toBe(before.duration_ts);
