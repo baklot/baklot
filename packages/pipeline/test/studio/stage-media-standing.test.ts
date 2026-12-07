@@ -30,17 +30,17 @@ test("a media check reports its actual medium, and only that medium's verified e
  await judgeStillGate(db, runtime, release, "SH02");
  await reviewStills(db, release, ["SH02"], { SH02: "approve" });
  await generate(db, runtime, "SH02", "take");
- const check: StudioInstrumentCheck = { instrument: "shot-inspection", check: "motion", medium: "photoreal", result: "fail", reasons: [], measured: proof, decides: false };
+ const check: StudioInstrumentCheck = { instrument: "fixture-technical", check: "motion", medium: "document", result: "fail", reasons: [], measured: proof, decides: false };
  await recordCheck(db, release, check);
  const rt: StudioRuntime = { db, agentReadiness: fixedAgentReadiness(), interpreter: null, isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())), clock, leaseMs: 60_000, maxClockSkewMs: 1_000 };
- const read = async (active: StudioGateRelease) => (await readStudioStageView(rt, ADDRESS, person, "takes",
-  { reads: { release: active, agentGrants: [] }, hasPasskey: false, timeZone: "UTC" })).tools.find((row) => row.detail.record.instrument === "shot-inspection" && row.detail.record.check === "motion");
+ const read = async (active: StudioGateRelease) => (await readStudioStageView(rt, ADDRESS, person, "shot-review",
+  { reads: { release: active, agentGrants: [] }, hasPasskey: false, timeZone: "UTC" })).tools.find((row) => row.detail.record.instrument === "fixture-technical" && row.detail.record.check === "motion");
  const unarmed = await read(release);
  expect(unarmed?.status).toBe("pending");
  expect(unarmed?.value).toBe("Did not pass. This check does not decide yet: it has no confirmed examples. A person is the check here.");
 
- const instrument = "shot-inspection";
- const medium = "photoreal";
+ const instrument = "fixture-technical";
+ const medium = "document";
  const entry = release.instruments[instrument]!;
  const manifestDigest = entry.controls[medium]!;
 const runId = "media-run";
@@ -60,5 +60,5 @@ await db.transaction(async (tx) => { tx.set(`studioChecks/${instrument}~${medium
  await recordCheck(db, armed, { ...measured, result: "pass" });
  const confirmed = await read(armed);
  expect(confirmed?.status).toBe("passed");
- expect(confirmed?.detail.confirmations?.[0]?.medium).toBe("photoreal");
+ expect(confirmed?.detail.confirmations?.[0]?.medium).toBe("document");
 }, 300_000);
