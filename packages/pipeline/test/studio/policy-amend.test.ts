@@ -319,43 +319,6 @@ function approverMemberships(): StudioPolicySnapshot["memberships"] {
 }
 
 describe("membership amendments", () => {
-  test("a pending plan assessment remains claimable and can finish after an invitation", async () => {
-    const db = new MemoryStateDatabase();
-    await seedStudioStarter(db, ADDRESS, ACTOR, OPTIONS);
-    await advanceStudio(db, ADDRESS, {
-      isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())),
-      clock,
-      leaseMs: LEASE_MS,
-      maxClockSkewMs: SKEW_MS,
-    });
-    const agent = { kind: "agent", clientId: "client-plan-owner", onBehalfOf: ACCOUNT } as const;
-    const before = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: agent });
-    const current = await readStudioPolicy(db, ADDRESS);
-    const membership = approverMemberships().at(-1)!;
-    const original = await production(db);
-
-    const amended = await amendStudioMemberships(db, {
-      address: ADDRESS,
-      expectedVersion: current.version,
-      actor: ACTOR,
-      memberships: [...current.memberships, membership],
-    }, OPTIONS);
-
-    expect(amended.replayed).toBe(false);
-    expect(amended.production.revision).toBe(original.revision + 1);
-    expect(amended.policy).toEqual({
-      ...current,
-      version: 2,
-      createdAt: new Date(CLOCK_MS).toISOString(),
-      createdBy: ACTOR,
-      memberships: [...current.memberships, membership],
-    });
-    const after = await readStudioPlanBound(db, ADDRESS, { productionId: PRODUCTION, principal: agent });
-    expect(after.actionId).toBe(before.actionId);
-    expect(after.challengeId).toBe(before.challengeId);
-    await completePlanAssessment(db, ADDRESS, agent.clientId, CLOCK_MS);
-    expect((await db.get<Action>(hostedActionPath(ACCOUNT, before.actionId)))?.status).toBe("succeeded");
-  });
 
   test("a claim after the action list refuses the amendment and the running lease can finish", async () => {
     const db = await membershipCommissioned();

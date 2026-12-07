@@ -59,7 +59,8 @@ describe("change interpretation settlement (IN3)", () => {
   });
 
   test("a Gemini model version other than the requested model is refused submission_unknown and never resent", async () => {
-    const db = await seed({ keys: ["openai", "gemini"], routing: { mode: "pinned", pin: MODELS.geminiCheap } });
+    const model = { provider: "gemini", model: "gemini-3.5-flash-lite" };
+    const db = await seed({ keys: ["openai", "gemini"], routing: { mode: "pinned", pin: model, permitted: [model] } });
     const fakes = fakesWith();
     const log = newLog();
     log.receipt = (receipt, provider) => (provider === "gemini" ? withModelVersion(receipt, "gemini-some-other-model") : receipt);
