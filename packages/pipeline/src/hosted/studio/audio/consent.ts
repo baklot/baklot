@@ -467,13 +467,13 @@ export async function studioAudioReviewConsent(reader: Pick<StateTransaction, "g
  return studioAudioConsentHold(reader, address, at, snapshot.plan, { refs: [...scope.refs, ...indexed], digests: scope.digests, ...(scope.sources === undefined ? {} : { sources: scope.sources }) }, snapshot.linked, snapshot.recordingsOpen);
 }
 
-const mediaTypes = artifactTypeSchema.options.filter((type) =>
- (STUDIO_DEPENDENCY_GRAPH().artifactTypes as Readonly<Record<string, StudioArtifactTypeNode>>)[type]?.form === "media");
 
 /** Resolve all indexed historical media revisions carrying any of these bytes. */
 async function indexedMediaRefs(reader: Pick<StateTransaction, "get">, address: StudioAddress, digests: readonly string[]): Promise<ArtifactRef[] | null> {
  const wanted = new Set(digests);
  if (wanted.size === 0) return [];
+ const mediaTypes = artifactTypeSchema.options.filter((type) =>
+  (STUDIO_DEPENDENCY_GRAPH().artifactTypes as Readonly<Record<string, StudioArtifactTypeNode>>)[type]?.form === "media");
  const indexes = await Promise.all(mediaTypes.map((type) => reader.get<StudioArtifactIndex>(studioArtifactIndexPath(address.accountId, address.productionId, type))));
  const candidates: { readonly artifactId: string; readonly type: typeof mediaTypes[number]; readonly revision: number; readonly latest: number; readonly digest: string }[] = [];
  for (const [position, type] of mediaTypes.entries()) {
