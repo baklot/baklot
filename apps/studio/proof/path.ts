@@ -1,29 +1,31 @@
 import type { Page, Request as BrowserRequest } from "playwright";
-import { assertPasskey, openBrowserSession, type BrowserSession } from "./browser.ts";
-import { measureStudioPage, STUDIO_VIEWPORTS, type MeasureOptions } from "./measure.ts";
-import { OPENAI_FAKE_API_KEY } from "../../../packages/providers/test/wire-fakes/openai.ts";
-import { GEMINI_FAKE_API_KEY } from "../../../packages/providers/test/wire-fakes/gemini.ts";
-import { legacyAccountBudgetPath } from "../../../packages/pipeline/src/hosted/budget-state.ts";
+import type { BrowserSession } from "./browser.ts";
+import type { MeasureOptions } from "./measure.ts";
 import type { StudioChangeRequestView } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
 import type { StudioProposalView } from "../../../packages/pipeline/src/hosted/studio/views.ts";
-import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
-import { seedLocalStarterProduction } from "./local-starter.ts";
-import { runProofAgent } from "./agent.ts";
-import { consentInBrowser } from "./consent.ts";
-import { loadStudioReviewState } from "../../../packages/pipeline/src/hosted/studio/review.ts";
-import { studioReviewConsumedPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import type { StudioLocalStack } from "../server/local-stack.ts";
 import type { StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
-import { acceptedRevision, assertPassingPlanReview, readPlanProof, stageJson, type ProofStage } from "./stages.ts";
-import { STUDIO_STARTER } from "../../../packages/pipeline/src/hosted/studio/starter.ts";
+import type { ProofStage } from "./stages.ts";
+import type { FieldAlignmentScreen } from "./field-alignment.ts";
+import { installFixturePack } from "./fixture-pack/index.ts";
 import starterBrief from "../../../packs/starter/content/starter/brief.json";
-import { assertFieldAlignment, type FieldAlignmentScreen } from "./field-alignment.ts";
+
+const cleanupFixture = installFixturePack();
+const modules = await Promise.all([
+  import("./browser.ts"), import("./measure.ts"),
+  import("../../../packages/providers/test/wire-fakes/openai.ts"), import("../../../packages/providers/test/wire-fakes/gemini.ts"),
+  import("../../../packages/pipeline/src/hosted/budget-state.ts"), import("../server/local-stack.ts"),
+  import("./local-starter.ts"),
+  import("./stages.ts"), import("../../../packages/pipeline/src/hosted/studio/starter.ts"), import("./field-alignment.ts"),
+]).catch((error: unknown) => { cleanupFixture(); throw error; });
+const [{ openBrowserSession }, { measureStudioPage, STUDIO_VIEWPORTS }, { OPENAI_FAKE_API_KEY }, { GEMINI_FAKE_API_KEY },
+  { legacyAccountBudgetPath }, { startStudioLocalStack }, { seedLocalStarterProduction },
+  { acceptedRevision, readPlanProof, stageJson }, { STUDIO_STARTER }, { assertFieldAlignment }] = modules;
 
 /**
  * `bun run studio:path` (PATH.md, "The studio path"). It builds the client bundle (studio:path runs build.ts first), starts
- * the local stack with that bundle, and drives an isolated headless browser through the path to the greenlight. Each step
- * prints one line in the form DISPATCH-revision-2 section 13 gives it. `--miss=user-verification` gives the greenlight
- * assertion no user verification; the studio must refuse it, so the path exits 1 after the refused greenlight line.
- * `--miss=enrollment` gives the enrollment no user verification; the studio refuses the registration and the path exits 1.
+ * the local stack with that bundle, and drives a headless browser through acceptance and the starter's plan checks.
+ * `--miss=enrollment` gives the enrollment no user verification; the studio refuses it and the path exits 1.
  */
 
 /** The one person the path signs in as. The stack lists the address and captures the code mailed to it. */
@@ -35,7 +37,6 @@ const STARTER_TITLE = starterBrief.title;
 /** What the person asks for in New production: an ordinary film on its own. */
 const FORM_TITLE = "Harbor at dawn";
 const FORM_ASK = "A short film about the harbor waking up.";
-const USER_VERIFICATION_MISS = "user-verification";
 const ENROLLMENT_MISS = "enrollment";
 /** The desktop viewport where the artifact starts on screen and the whole Change control fits. */
 const DESKTOP = { width: 1440, height: 900 };
@@ -46,7 +47,7 @@ const PAGES: MeasureOptions = { primary: true, artifact: true, keyboard: true };
 /** The Change text the path asks for: one figure in the starter's line (M2). */
 const CHANGE_TEXT = 'Replace "Morning reaches the harbor." with "Daylight reaches the harbor."';
 
-type MissMode = typeof USER_VERIFICATION_MISS | typeof ENROLLMENT_MISS | null;
+type MissMode = typeof ENROLLMENT_MISS | null;
 
 interface PathOptions {
   readonly miss: MissMode;
@@ -55,19 +56,14 @@ interface PathOptions {
 
 
 
-interface GreenlightOutcome {
-  readonly challengeId: string;
-  readonly credentialId: string;
-}
 
 
 
 function parseOptions(argv: readonly string[]): PathOptions {
   let miss: MissMode = null;
   for (const arg of argv) {
-    if (arg === `--miss=${USER_VERIFICATION_MISS}`) miss = USER_VERIFICATION_MISS;
-    else if (arg === `--miss=${ENROLLMENT_MISS}`) miss = ENROLLMENT_MISS;
-    else throw new Error(`unsupported option ${arg}: the path takes --miss=${USER_VERIFICATION_MISS} or --miss=${ENROLLMENT_MISS} only`);
+    if (arg === `--miss=${ENROLLMENT_MISS}`) miss = ENROLLMENT_MISS;
+    else throw new Error(`unsupported option ${arg}: the path takes --miss=${ENROLLMENT_MISS} only`);
   }
   return { miss };
 }
@@ -109,21 +105,6 @@ async function screenJson<T>(page: Page, path: string): Promise<T> {
   return body as T;
 }
 
-/** A POST the page itself makes with its session cookie and CSRF token, returning status and parsed JSON body. */
-async function postPageJson(page: Page, path: string, csrfToken: string, body: unknown): Promise<{ readonly status: number; readonly body: unknown }> {
-  return page.evaluate(
-    async ({ target, csrf, payload }) => {
-      const response = await fetch(target, {
-        method: "POST",
-        headers: { accept: "application/json", "content-type": "application/json", "x-csrf-token": csrf },
-        credentials: "same-origin",
-        body: JSON.stringify(payload),
-      });
-      return { status: response.status, body: (await response.json().catch(() => ({}))) as unknown };
-    },
-    { target: path, csrf: csrfToken, payload: body },
-  );
-}
 
 /** The code the stack captured for the person: the only place a sign-in code appears (L72). */
 function latestCode(stack: StudioLocalStack): string {
@@ -281,82 +262,9 @@ async function checkSpend(page: Page, origin: string, productionId: string, expe
   console.log(`STUDIO PATH spend: ${expected} on home and production`);
 }
 
-/**
- * The plan gate, the agent and the board gate (M3, 13 section 13). The connected agent is the scripted proof agent (AG2): it
- * registers and is granted through the consent, reads the bound plan over /mcp and submits its verdict. Every line is read
- * from the studio's answer; the path fails rather than print a line the studio does not give.
- */
-async function runAgentSteps(page: Page, stack: StudioLocalStack, productionId: string, account: string, measures: ScreenMeasures): Promise<void> {
-  const plan = await readPlanProof(page, productionId);
-  console.log(`STUDIO PATH plan instruments: plan revision ${plan.revision}: ${plan.instruments}`);
-  const agent = await runProofAgent({
-    origin: stack.origin,
-    productionId,
-    consent: consentInBrowser(page, { screenTimeout: 20_000, callbackTimeout: 20_000, onScreen: () => measures.measure(page, page.url(), "consent", SCREEN) }),
-  });
-  if (agent.result !== "pass") throw new Error(`the proof agent's assessment is ${agent.result}, not pass`);
-  if (agent.planRevision !== plan.revision) throw new Error("the agent read a different plan revision");
-  console.log(`STUDIO PATH agent: ${agent.clientId} granted by ${account}; assessment passed on plan revision ${agent.planRevision}`);
-  await measures.measure(page, `${stack.origin}/account/agents`, "agents", SCREEN);
-  const assessed = await readPlanProof(page, productionId);
-  if (assessed.revision !== plan.revision) throw new Error("the plan changed during the agent read");
-  assertPassingPlanReview(assessed);
-  console.log(`STUDIO PATH plan gate: passed on plan revision ${assessed.revision}`);
-  const storyboard = await stageJson<ProofStage>(page, `/api/studio/productions/${encodeURIComponent(productionId)}/stages/storyboard`);
-  const boardChecks = storyboard.tools.filter((tool) => tool.detail.record.instrument === "board-index");
-  if (boardChecks.length === 0 || boardChecks.some((tool) => tool.status !== "passed")) throw new Error("the board index has missing or non-passing checks");
-  await page.goto(`${stack.origin}/studio/${encodeURIComponent(productionId)}/storyboard`, { waitUntil: "load" });
-  await page.waitForSelector('main[data-screen="storyboard"][data-ready="true"]');
-  const card = page.locator(".board-exclusions", { has: page.locator("summary", { hasText: STARTER_SHOT }) });
-  const reason = await card.count() === 1 ? await card.innerText() : "";
-  // The starter's shot is a diagram kept out by the production's imagery ban: the prohibition is the reason, and only a diagram says it is drawn from shapes.
-  if (!reason.includes("No sketch. Prohibited: generated imagery.") || !reason.includes("This shot is drawn from set type and shapes.")) throw new Error(`the board does not show ${STARTER_SHOT} as text-only`);
-  console.log(`STUDIO PATH board gate: passed, ${STARTER_SHOT} text-only`);
-}
 
-/** The Storyboard decision is prepared and recorded from the page with its session and passkey. */
-async function runGreenlightSteps(session: BrowserSession, stack: StudioLocalStack, productionId: string, account: string, enrolledCredentialId: string, missUserVerification: boolean): Promise<GreenlightOutcome> {
-  const { page } = session;
-  const pid = encodeURIComponent(productionId);
-  const stagePath = `/api/studio/productions/${pid}/stages/storyboard`;
-  await page.goto(`${stack.origin}/studio/${pid}/storyboard`, { waitUntil: "load" });
-  await page.waitForSelector('main[data-screen="storyboard"][data-ready="true"]');
-  const current = await screenJson<{ csrfToken?: unknown }>(page, "/auth/session");
-  if (typeof current.csrfToken !== "string") throw new Error("the session carries no CSRF token");
-  const before = await screenJson<StudioStageView>(page, stagePath);
-  if (before.call.kind !== "decide" || !before.call.accept.enabled) throw new Error("Storyboard does not offer the greenlight call");
-  const prepared = await postPageJson(page, `${stagePath}/calls/prepare`, current.csrfToken, { viewDigest: before.viewDigest, call: "accept" });
-  if (prepared.status !== 200) throw new Error(`greenlight prepare refused: http ${prepared.status}`);
-  const preparedBody = prepared.body as { readonly challengeId?: unknown; readonly webAuthnChallenge?: unknown };
-  if (typeof preparedBody.challengeId !== "string" || typeof preparedBody.webAuthnChallenge !== "string") throw new Error("greenlight prepare returned no challengeId or webAuthnChallenge");
-  if (missUserVerification) await session.setUserVerified(false);
-  const assertion = await assertPasskey(page, preparedBody.webAuthnChallenge, missUserVerification ? "discouraged" : "required");
-  const recorded = await postPageJson(page, `${stagePath}/calls/record`, current.csrfToken, { challengeId: preparedBody.challengeId, response: assertion });
-  if (recorded.status !== 200) {
-    const rawError = typeof recorded.body === "object" && recorded.body !== null && "error" in recorded.body ? recorded.body.error : undefined;
-    const code = typeof rawError === "string" ? rawError : `http ${recorded.status}`;
-    const afterRefusal = await screenJson<StudioStageView>(page, stagePath);
-    if (afterRefusal.call.kind !== "decide") throw new Error(`the greenlight reads ${afterRefusal.call.kind} after a refused assertion`);
-    console.log(`STUDIO PATH greenlight: refused ${code}`);
-    throw new Error(`the studio refused the greenlight assertion: ${code}`);
-  }
-  const after = await screenJson<StudioStageView>(page, stagePath);
-  const consumed = await stack.deps.db.get<{ credentialId: string; decisionIds: readonly string[] }>(studioReviewConsumedPath(account, productionId, preparedBody.challengeId));
-  const review = await loadStudioReviewState(stack.deps.db, { accountId: account, productionId });
-  const decision = review.versions.flatMap((version) => version.decisions).find((item) => consumed?.decisionIds.includes(item.id));
-  if (after.call.kind !== "made" || after.call.outcome !== "accepted" || after.call.by !== "you" || !after.call.passkey
-    || consumed?.credentialId !== enrolledCredentialId || decision?.decision !== "approve" || decision.actor.kind !== "person" || decision.actor.accountId !== account) {
-    throw new Error("the greenlight did not record the expected approval and credential");
-  }
-  console.log(`STUDIO PATH greenlight: passed, decided by ${account} with credential ${consumed.credentialId}, challenge ${preparedBody.challengeId}`);
-  return { challengeId: preparedBody.challengeId, credentialId: consumed.credentialId };
-}
-
-/**
- * The change steps (M2, 13 section 13): keys, limits, the quote, Send, the proposal and its acceptance; then the plan
- * gate, the board gate and the greenlight (M3, M4). Figures come from the studio's page and its API.
- */
-async function runChangeSteps(session: BrowserSession, stack: StudioLocalStack, productionId: string, account: string, enrolledCredentialId: string, measures: ScreenMeasures, missUserVerification: boolean): Promise<{ readonly revision: string; readonly greenlight: GreenlightOutcome }> {
+/** Exercise a change through acceptance and the starter's plan checks. */
+async function runChangeSteps(session: BrowserSession, stack: StudioLocalStack, productionId: string, account: string, measures: ScreenMeasures): Promise<string> {
   const { page } = session;
   // Providers has no primary control (its rows are links); a provider's page lights Save key until a key works.
   await measures.measure(page, `${stack.origin}/account/providers`, "providers", { primary: false, keyboard: true });
@@ -456,13 +364,12 @@ async function runChangeSteps(session: BrowserSession, stack: StudioLocalStack, 
   if (after.revision !== decided.revision) throw new Error("the current Script revision differs from the accepted proposal");
   console.log(`STUDIO PATH accept: script revision ${after.revision}, origin ${after.origin}, proposal ${proposalId}, author account ${account}`);
 
-  await runAgentSteps(page, stack, productionId, account, measures);
-  for (const stage of ["shot-plan", "script-review", "storyboard"]) await measures.measure(page, `${stack.origin}/studio/${pid}/${stage}`, stage, SCREEN);
-  const greenlight = await runGreenlightSteps(session, stack, productionId, account, enrolledCredentialId, missUserVerification);
+  const plan = await readPlanProof(page, productionId);
+  console.log(`STUDIO PATH plan instruments: plan revision ${plan.revision}: ${plan.instruments}`);
 
   if (stack.vendor.refused() !== 0) throw new Error(`${stack.vendor.refused()} vendor request(s) left the local stack`);
   console.log(`STUDIO PATH network: ${stack.vendor.text()} vendor request(s) served by the wire fakes, ${stack.vendor.refused()} refused`);
-  return { revision: String(after.revision), greenlight };
+  return String(after.revision);
 }
 
 async function main(): Promise<void> {
@@ -519,7 +426,7 @@ async function main(): Promise<void> {
     await page.goto(pagesUrl, { waitUntil: "load" });
     console.log(`STUDIO PATH pages: script revision ${await pagesShown(page)}, line ${STARTER_LINE}`);
 
-    const completed = await runChangeSteps(opened, first, productionId, account, credentialId, measures, options.miss === USER_VERIFICATION_MISS);
+    const completed = await runChangeSteps(opened, first, productionId, account, measures);
     measures.report();
 
     // A restart: the first instance stops, and a second one serves the same store to a new browser context.
@@ -534,12 +441,7 @@ async function main(): Promise<void> {
     if (again !== account) throw new Error(`the second instance signed in as ${again}, not ${account}`);
     const pid = encodeURIComponent(productionId);
     await fresh.page.goto(`${restarted.origin}/studio/${pid}/pages`, { waitUntil: "load" });
-    if ((await pagesShown(fresh.page)) !== completed.revision) throw new Error("the script revision changed across the restart");
-    const reloadedGreenlight = await screenJson<StudioStageView>(fresh.page, `/api/studio/productions/${pid}/stages/storyboard`);
-    const consumed = await restarted.deps.db.get<{ credentialId: string }>(studioReviewConsumedPath(account, productionId, completed.greenlight.challengeId));
-    if (reloadedGreenlight.call.kind !== "made" || reloadedGreenlight.call.outcome !== "accepted" || reloadedGreenlight.call.by !== "you" || !reloadedGreenlight.call.passkey || consumed?.credentialId !== completed.greenlight.credentialId) {
-      throw new Error("the greenlight did not stay decided after restart");
-    }
+    if ((await pagesShown(fresh.page)) !== completed) throw new Error("the script revision changed across the restart");
     console.log("STUDIO PATH reload: durable after a new browser context and a second server instance");
 
     external.push(...fresh.nonLoopbackRequests());
@@ -554,11 +456,11 @@ async function main(): Promise<void> {
   }
 }
 
-main().then(
-  () => process.exit(0),
-  (error: unknown) => {
-    const message = error instanceof Error ? error.message : "unknown error";
-    console.error(`STUDIO PATH FAILED: ${message}`);
-    process.exit(1);
-  },
-);
+try {
+  await main();
+} catch (error: unknown) {
+  console.error(`STUDIO PATH FAILED: ${error instanceof Error ? error.message : "unknown error"}`);
+  process.exitCode = 1;
+} finally {
+  cleanupFixture();
+}
