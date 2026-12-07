@@ -1,0 +1,52 @@
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { resolve, join } from "node:path";
+import { hostedContentDigest } from "../../../../packages/pipeline/src/hosted/intent.ts";
+import { writePackLink } from "../../../../scripts/pack/link.ts";
+import { mediaCatalogFiles, textCatalogFile } from "./data.ts";
+
+function copyTree(source: string, destination: string): void {
+ mkdirSync(destination, { recursive: true });
+ for (const entry of readdirSync(source, { withFileTypes: true })) {
+  const from = join(source, entry.name), to = join(destination, entry.name);
+  if (entry.isDirectory()) copyTree(from, to);
+  else if (entry.isFile()) writeFileSync(to, readFileSync(from));
+ }
+}
+
+/** Install an isolated fake-only pack link for a subprocess; always invoke the returned cleanup. */
+export function installFixturePack(): () => void {
+ const repo = resolve(import.meta.dir, "../../../..");
+ const link = resolve(repo, "packages/pipeline/src/hosted/studio/pack-link.ts");
+ const original = readFileSync(link);
+ const temporary = mkdtempSync(join(tmpdir(), "studio-fixture-pack-"));
+ try {
+  const pack = join(temporary, "pack");
+  copyTree(resolve(repo, "packs/starter"), pack);
+  const files = { "catalog/openai.json": textCatalogFile(), ...mediaCatalogFiles() };
+  const folder = join(pack, "catalog/catalog");
+  mkdirSync(folder, { recursive: true });
+  const pins: Record<string, string> = {};
+  const entries: { provider: string; model: string; revision: string }[] = [];
+  for (const [name, value] of Object.entries(files)) {
+   const bytes = `${JSON.stringify(value, null, 2)}\n`;
+   writeFileSync(join(pack, "catalog", name), bytes);
+   pins[name] = `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+   entries.push(...value.entries.map(({ provider, model, revision }) => ({ provider, model, revision })));
+  }
+  entries.sort((a, b) => a.provider < b.provider ? -1 : a.provider > b.provider ? 1 : a.model < b.model ? -1 : a.model > b.model ? 1 : 0);
+  const lockPath = join(pack, "catalog/catalog-lock.json");
+  const lock = JSON.parse(readFileSync(lockPath, "utf8"));
+  lock.catalogRevision = hostedContentDigest({ schemaVersion: 1, entries });
+  lock.files = pins;
+  writeFileSync(lockPath, `${JSON.stringify(lock, null, 2)}\n`);
+  writeFileSync(join(pack, "index.ts"), `import { pack as starter } from ${JSON.stringify(resolve(repo, "packs/starter/index.ts"))};\nimport { providerData } from ${JSON.stringify(resolve(import.meta.dir, "data.ts"))};\nexport const pack = { ...starter, providerData };\n`);
+  writePackLink(pack, link);
+  return () => { writeFileSync(link, original); rmSync(temporary, { recursive: true, force: true }); };
+ } catch (error) {
+  writeFileSync(link, original);
+  rmSync(temporary, { recursive: true, force: true });
+  throw error;
+ }
+}
