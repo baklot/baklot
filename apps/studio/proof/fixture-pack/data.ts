@@ -43,6 +43,8 @@ export function textCatalogFile() {
   licence: { commercialUse: fact("allowed") }, deprecation: fact({ status: "active" }),
   listPrice: fact({ amountMicroUsd: 100000, outputAmountMicroUsd: 200000, unit: "per_million_input_tokens" }),
  };
+ // t2-s1: let the synthetic text model serve agent review as well as authoring.
+ base.operationClasses.push("model-review");
  const entry = { ...base, revision: hostedContentDigest(base) };
  const pointers = ["/quoteRate", "/capabilities/structuredOutput", "/licence/commercialUse", "/deprecation", "/listPrice", ...["protocols", "inputModalities", "outputModalities", "contextTokens", "inputTokens", "outputTokens", "rateCard"].map((key) => `/language/${key}`)];
  return { schemaVersion: 1, provider: "openai", entries: [entry], derivations: { [model]: pointers.map((pointer) => ({ fact: pointer, from: ["synthetic"] })) }, findings: [] };
