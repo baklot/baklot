@@ -33,6 +33,7 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
       - uses: jwaldrip/stoop@f2ab95ad580f942b5666125c54469ccce980796d # v0.6.1
         with:
           scope: workflow-lint
