@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { createServer, type Http2Server } from "node:http2";
 import type { AddressInfo } from "node:net";
 import { describe, expect, it } from "bun:test";
-import { loadStudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
+import { renderFixtureRegistry } from "../test/render-fixture-registry.ts";
 import { validateRenderRequest } from "./execute.ts";
 import { RENDER_DIGEST_HEADER, RENDER_JOB_HEADER } from "./framing.ts";
 import { canaryJob, describeReply, postHttp2, renderOrigin, runRenderCanary, type RenderPost, type RenderReply } from "./render-canary.ts";
@@ -111,7 +111,7 @@ describe("render canary", () => {
   });
 
   it("builds a job that the render worker's own request validation accepts", () => {
-    expect(() => validateRenderRequest(canaryJob(input), loadStudioToolRegistry())).not.toThrow();
+    expect(() => validateRenderRequest(canaryJob(input), renderFixtureRegistry())).not.toThrow();
   });
 
   it("refuses a service URL that is not https before sending the token", async () => {
