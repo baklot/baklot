@@ -123,11 +123,18 @@ it("refuses a damaged AAC packet without publishing a master", async () => {
   const strictArgs = built.argv.slice(1);
   const strict = spawnSync(ffmpeg, strictArgs, { cwd: directory, maxBuffer: 4 * 1024 * 1024 });
   if (strict.error) throw strict.error;
+  expect(strict.status).not.toBeNull();
   expect(strict.status).not.toBe(0);
   const permissive = spawnSync(ffmpeg, strictArgs.filter((arg) => arg !== "-xerror"), { cwd: directory, maxBuffer: 4 * 1024 * 1024 });
   if (permissive.error) throw permissive.error;
-  expect(permissive.stderr.toString()).toMatch(/Number of samples:\s*144000\b/);
   expect(permissive.status).toBe(0);
+  const count = Number(/Number of samples:\s*(\d+)/.exec(permissive.stderr.toString())?.[1]);
+  expect(Number.isSafeInteger(count)).toBe(true);
+  expect(count).toBeGreaterThanOrEqual(damagedTiming.playableSamples - 1024);
+  expect(count).toBeLessThanOrEqual(damagedTiming.decodedCapacity);
+  if (/^ffmpeg version 7\.1\.5-0\+deb13u1(?:\s|$)/.test(version)) {
+   expect([damagedTiming.playableSamples, damagedTiming.decodedCapacity]).toContain(count);
+  }
 
   const damagedInput = await inputs.put(damagedPath, "audio/mp4");
   expect(String(damagedInput.digest)).toBe(digest);

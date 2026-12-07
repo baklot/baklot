@@ -1,7 +1,7 @@
 import { expect, it } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
+import { accessSync, constants, realpathSync } from "node:fs";
 import { access, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, delimiter, isAbsolute, join } from "node:path";
@@ -347,7 +347,7 @@ for (const leading of [64, 500, 10976]) {
      }
      return result;
     };
-    await expect(runMaster(source, request, alter)).rejects.toMatchObject({ code: "source_unreadable" });
+    await expect(runMaster(source, request, alter)).rejects.toMatchObject({ code: "source_unreadable", detail: "AAC presentation clocks disagree" });
     expect(forged).toBe(true);
    }
    let reachedEncode = false;
@@ -355,8 +355,33 @@ for (const leading of [64, 500, 10976]) {
     if (id.startsWith("master-picture")) { reachedEncode = true; throw new Error("stopped after source verification"); }
     return runToolCommand(registry, tool, id, params, workspace);
    };
-   await expect(runMaster(source, request, stopBeforeEncode)).rejects.toMatchObject({ code: "source_unreadable" });
-   expect(reachedEncode).toBe(leading !== 500);
+   const workerFfmpeg = ["/opt/homebrew/opt/ffmpeg-full/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map(path => join(path, "ffmpeg")).find(path => { try { accessSync(path, constants.X_OK); return true; } catch { return false; } });
+   if (!workerFfmpeg) throw new Error("worker ffmpeg unavailable");
+   const pcm = command(realpathSync(workerFfmpeg), ["-nostdin", "-v", "error", "-xerror", "-i", source, "-map", "0:a:0", "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1"]);
+   expect(pcm.length).toBeGreaterThan(0); expect(pcm.length % 2).toBe(0);
+   const decoded = pcm.length / 2;
+   const eligible = decoded === presentation.playableSamples || decoded === presentation.decodedCapacity;
+   const failure = await runMaster(source, request, stopBeforeEncode).catch(error => error);
+   expect(failure).toMatchObject({ code: "source_unreadable", detail: eligible ? "stopped after source verification" : "AAC decoding did not cover the presentation" });
+   expect(reachedEncode).toBe(eligible);
+   if (leading === 64) {
+    const badCount = presentation.playableSamples + 1;
+    expect(badCount).toBeLessThan(presentation.decodedCapacity);
+    let injected = false, reached = false;
+    const alterCount: typeof runToolCommand = async (registry, tool, id, params, workspace) => {
+     if (id.startsWith("master-picture")) { reached = true; throw new Error("unexpected encode"); }
+     const result = await runToolCommand(registry, tool, id, params, workspace);
+     if (id === "loudness" && result.exitCode === 0) {
+      const text = result.stderr.toString();
+      if (!/Number of samples:\s*\d+/.test(text)) throw new Error("missing sample count");
+      injected = true;
+      return { ...result, stderr: Buffer.from(text.replace(/Number of samples:\s*\d+/, `Number of samples: ${badCount}`)) };
+     }
+     return result;
+    };
+    await expect(runMaster(source, request, alterCount)).rejects.toMatchObject({ code: "source_unreadable", detail: "AAC decoding did not cover the presentation" });
+    expect(injected).toBe(true); expect(reached).toBe(false);
+   }
   });
  }, 120000);
 }

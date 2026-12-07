@@ -34,12 +34,38 @@ for (const rate of [48000, 44100]) {
    if (made.status !== 0) throw Error(made.stderr.toString());
    const original = await readFile(source);
    const ancestors = [["moov"], ["moov", "trak"], ["moov", "trak", "mdia"], ["moov", "trak", "mdia", "minf"], ["moov", "trak", "mdia", "minf", "stbl"], ["moov", "trak", "mdia", "minf", "stbl", "stts"]].map(path => box(original, path));
-   const stts = ancestors.at(-1)!; expect(original.readUInt32BE(stts + 12)).toBe(1);
-   const entryCount = original.readUInt32BE(stts + 16), unit = original.readUInt32BE(stts + 20); expect(unit).toBe(1024);
-   const end = stts + original.readUInt32BE(stts); const bytes = Buffer.concat([original.subarray(0, end), Buffer.alloc(8), original.subarray(end)]);
-   for (const pos of ancestors) bytes.writeUInt32BE(bytes.readUInt32BE(pos) + 8, pos);
-   bytes.writeUInt32BE(2, stts + 12); bytes.writeUInt32BE(entryCount - 1, stts + 16); bytes.writeUInt32BE(1, end); bytes.writeUInt32BE(rate === 48000 ? 256 : 204, end + 4);
-   const mdhd = box(original, ["moov", "trak", "mdia", "mdhd"]); bytes.writeUInt32BE(original.readUInt32BE(mdhd + 24) - (1024 - (rate === 48000 ? 256 : 204)), mdhd + 24);
+   const stts = ancestors.at(-1)!;
+   const entries = original.readUInt32BE(stts + 12);
+   expect([1, 2]).toContain(entries);
+   expect(original.readUInt32BE(stts)).toBe(16 + entries * 8);
+   const firstCount = original.readUInt32BE(stts + 16);
+   expect(firstCount).toBeGreaterThan(0);
+   expect(original.readUInt32BE(stts + 20)).toBe(1024);
+   if (entries === 2) {
+    expect(original.readUInt32BE(stts + 24)).toBe(1);
+    expect(original.readUInt32BE(stts + 28)).toBeGreaterThan(0);
+    expect(original.readUInt32BE(stts + 28)).toBeLessThan(1024);
+   }
+   const count = firstCount + (entries === 2 ? 1 : 0);
+   const originalStsz = box(original, ["moov", "trak", "mdia", "minf", "stbl", "stsz"]);
+   expect(original.readUInt32BE(originalStsz + 16)).toBe(count);
+   const oldEnd = stts + original.readUInt32BE(stts);
+   let bytes: Buffer;
+   if (entries === 1) {
+    const mdat = box(original, ["mdat"]), moov = ancestors[0]!;
+    expect(mdat + original.readUInt32BE(mdat)).toBeLessThanOrEqual(moov);
+    bytes = Buffer.concat([original.subarray(0, oldEnd), Buffer.alloc(8), original.subarray(oldEnd)]);
+    for (const pos of ancestors) bytes.writeUInt32BE(bytes.readUInt32BE(pos) + 8, pos);
+   } else bytes = Buffer.from(original);
+   const tail = rate === 48000 ? 256 : 204;
+   bytes.writeUInt32BE(2, stts + 12);
+   bytes.writeUInt32BE(count - 1, stts + 16);
+   bytes.writeUInt32BE(1, stts + 24);
+   bytes.writeUInt32BE(tail, stts + 28);
+   const mdhd = box(bytes, ["moov", "trak", "mdia", "mdhd"]);
+   expect(bytes[mdhd + 8]).toBe(0);
+   expect(bytes.readUInt32BE(mdhd + 20)).toBe(rate);
+   bytes.writeUInt32BE((count - 1) * 1024 + tail, mdhd + 24);
    await writeFile(source, bytes);
    const timing = await readAacPresentation(source, bytes.length, 2, rate); const expected = rate === 48000 ? 159984 : 132300; expect(timing.playableSamples).toBe(expected);
    const request: MasterRequest = { sourceDigest: `sha256:${createHash("sha256").update(bytes).digest("hex")}`, master: { kind: "sound", container: "wav", codec: "pcm_s24le", width: null, height: null, fps: null, sampleRate: rate, channels: 1, programFrames: 100, loudness: { targetLufs: -22.5, toleranceLu: 50, maxLoudnessRangeLu: null, maxTruePeakDbfs: 0 } } };
@@ -57,8 +83,8 @@ for (const rate of [48000, 44100]) {
    expect(equalTiming.playableSamples).toBe(timing.playableSamples);
    expect(equalTiming.presentationStart).toEqual(timing.presentationStart);
    for (const change of [
-    (b: Buffer) => b.writeUInt32BE(0, end + 4),
-    (b: Buffer) => b.writeUInt32BE(1025, end + 4),
+    (b: Buffer) => b.writeUInt32BE(0, stts + 28),
+    (b: Buffer) => b.writeUInt32BE(1025, stts + 28),
     (b: Buffer) => b.writeUInt32BE(b.readUInt32BE(stsz + 16) + 1, stsz + 16),
     (b: Buffer) => b.writeUInt32BE(b.readUInt32BE(mdhd + 24) + 1, mdhd + 24),
     (b: Buffer) => b.writeUInt32BE(b.readUInt32BE(stts + 16) + 1, stts + 16),
