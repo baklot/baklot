@@ -221,7 +221,7 @@ const fixtureEvidenceNodes = [
  ["cut-review", "cut", "cut", "review", "fixture-cut", "cut-proxy"],
  ["cut-review", "cut", "cut", "cut_lock", "fixture-cut-lock", "cut-proxy"],
  ["qc", "cut", "cut", "assembly", "fixture-assembly", "cut-proxy"],
- ["bridges", "passage", "passage/{passageId}", "bridge_continuity", "passage-join-instruments", "passage/{passageId}"],
+ ["bridges", "passage", "passage/{passageId}", "technical", "passage-join-instruments", "passage/{passageId}"],
  ["package", "deliver", "deliver", "package", "fixture-package", "production-plan"],
  ["package", "deliver", "deliver", "package", "package-inspection", "production-plan"],
 ] as const;
@@ -232,7 +232,7 @@ export const fixtureEvidence = {
   ...starterEvidence.nodes,
   ...fixtureEvidenceNodes.map(([station, unitKind, unit, gate, instrument, selector]) => ({
    afterBase: 0,
-   node: { station, unitKind, unit, gate, instrument, authority: "instrument" as const, decides: "required" as const, media: [unitKind === "audio" ? "audio" : "document"], inputs: [
+   node: { station, unitKind, unit, gate, instrument, authority: "instrument" as const, decides: "required" as const, media: instrument === "passage-join-instruments" ? ["photoreal", "cel_animation"] : [unitKind === "audio" ? "audio" : "document"], inputs: [
     // t2-w1: package measurements bind the inputs whose changes invalidate delivery.
     ...(instrument === "package-inspection" ? ["master-spec/{deliverable}", "master-spec/{deliverable}#revision", "deliverables", "edit-decision@locked", "edit-decision#locked-revision", "captions"].map((selector) => ({ selector, edge: "binds" })) : []),
     { selector, edge: "binds" },
