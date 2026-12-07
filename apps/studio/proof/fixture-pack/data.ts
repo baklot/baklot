@@ -30,6 +30,8 @@ export const renderData: StudioPackCode["render"] = {
  "ffmpeg/version": { scripts: [] },
  // t2-r1: probe command for render-worker request validation.
  "ffprobe/streams": { scripts: [] },
+ "ffprobe/shared-picture-dimensions": { scripts: [] },
+ "imagemagick/shared-mark-raster": { scripts: [] },
 };
 
 // t2-r1: the fake audio instrument skips words only when no transcript was requested.
