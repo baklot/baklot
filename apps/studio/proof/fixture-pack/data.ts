@@ -140,6 +140,8 @@ export function mediaCatalogFiles() {
   { provider: "atlasCloud", model: "atlas:black-forest-labs/flux-dev", classes: ["poc-study", "board-study", "shot-still"], unit: "per_image", capabilities: [] },
   { provider: "atlasCloud", model: "kwaivgi/kling-v3.0-pro/image-to-video", classes: ["shot-video"], unit: "per_second_output", capabilities: ["startFrame", "imageToVideo"] },
   { provider: "atlasCloud", model: "suno/chirp-v6", classes: ["temp-score", "score"], unit: "per_request", capabilities: [] },
+  // t2-w2: a synthetic speech candidate for the unverified hosted result route.
+  { provider: "atlasCloud", model: "elevenlabs/v3/text-to-speech", classes: ["final-voice"], unit: "per_1k_characters", capabilities: [] },
   { provider: "kie", model: "kling-3.0/video", classes: ["shot-video"], unit: "per_second_output", capabilities: ["startFrame", "imageToVideo"] },
   { provider: "kie", model: "suno/v6", classes: ["temp-score", "score"], unit: "per_request", capabilities: [] },
   { provider: "kie", model: "suno/v6_mini", classes: ["temp-score", "score"], unit: "per_request", capabilities: [] },
@@ -161,8 +163,12 @@ export function mediaCatalogFiles() {
   base.limits.resolutions.value.push({ width: 1920, height: 1080 });
   // t2-s2: the F3 production renders small synthetic stills.
   base.limits.resolutions.value.push({ width: 320, height: 180 });
+  // t2-w2: the synthetic speech route accepts this voice-model identifier.
+  if (model === "elevenlabs/v3/text-to-speech") Object.assign(base, { requestShape: { voiceModel: fact(model) } });
   const entry = { ...base, revision: hostedContentDigest(base) };
   const pointers = ["/quoteRate", "/limits/durationSeconds", "/limits/aspectRatios", "/limits/resolutions", "/licence/commercialUse", "/deprecation", "/listPrice", ...capabilities.map((key) => `/capabilities/${key}`)];
+  // t2-w2: retain provenance for the synthetic voice-model fact.
+  if (model === "elevenlabs/v3/text-to-speech") pointers.push("/requestShape/voiceModel");
   let file = byProvider.get(provider);
   if (file === undefined) {
    file = { schemaVersion: 1, provider, entries: [], derivations: {}, findings: [] };
