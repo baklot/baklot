@@ -56,7 +56,7 @@ function loopbackCounts(provider: "openai" | "gemini") {
 
 const cases = [
  { provider: "openai" as const, model: MODELS.openaiCheap, key: OPENAI_FAKE_API_KEY },
- { provider: "gemini" as const, model: MODELS.geminiCheap, key: GEMINI_FAKE_API_KEY },
+ { provider: "gemini" as const, model: { provider: "gemini", model: "gemini-3.5-flash-lite" } as const, key: GEMINI_FAKE_API_KEY },
 ];
 
 describe("bounded Change count wire", () => {
