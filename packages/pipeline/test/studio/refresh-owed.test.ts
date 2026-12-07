@@ -421,18 +421,19 @@ test("a refresh does not adopt a plan recompiled after its check was enqueued", 
 
 test("[R3-11] the action that blocks the others runs first even when it is later in the graph than the checks behind it, so no check behind it is attempted and refused", async () => {
  const { db, runtime, release } = await stale();
- const enqueued = await enqueueStudioGateAction(db, ADDRESS, { unit: { kind: "audio", id: "audio", params: {} }, gate: "technical", authority: "instrument", cost: "free" }, { ...OPTIONS, release });
+ await generate(db, runtimeOf(release, async (run) => run()), "SH03", "shot-still");
+ const enqueued = await enqueueStudioGateAction(db, ADDRESS, { unit: shotUnit("SH03"), gate: "still", authority: "instrument", cost: "free" }, { ...OPTIONS, release });
  await claimAction(db, enqueued.action.id, enqueued.production.revision);
- // The precondition that makes the sort live: the graph lists the still's check before the audio's, so a pass that took them in graph order would try the still first and be refused.
+ // The first still precedes the pending second still, so graph order would meet the blocker first.
  const owedOrder = (await owedStudioFreeChecks(db, ADDRESS, { ...runtime, clock: () => clock() + 10 * 60_000 })).map(idOf);
  expect(owedOrder.indexOf("shot/SH02/still")).toBeGreaterThanOrEqual(0);
- expect(owedOrder.indexOf("shot/SH02/still")).toBeLessThan(owedOrder.indexOf("audio/technical"));
+ expect(owedOrder.indexOf("shot/SH02/still")).toBeLessThan(owedOrder.indexOf("shot/SH03/still"));
  // The sweep ends as soon as one action has finished, so what it did first is all it did: the waits are not cleared by a second pass.
  let jumped = false;
  const lapsed = 10 * 60_000;
  const watching = watched(db, async () => { if ((await actionOf(db, enqueued.action.id))?.status === "succeeded") jumped = true; });
  const advance = await refreshStudioChecks(watching, ADDRESS, { ...runtime, clock: () => clock() + lapsed + (jumped ? 2_000 : 0), untilMs: clock() + lapsed + 1_000 });
- expect(await finishedUnits(db, advance)).toEqual(["audio/technical"]);
+ expect(await finishedUnits(db, advance)).toEqual(["shot/SH03/still"]);
  expect(advance.waiting).toEqual([]);
  expect(advance.deferred).toBe(true);
 }, 180_000);
