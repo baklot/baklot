@@ -1,0 +1,55 @@
+{
+  "fps": 24,
+  "items": [
+    {
+      "inFrame": 0,
+      "kind": "take",
+      "outFrame": 72,
+      "shotId": "in01",
+      "take": {
+        "artifactId": "take/in01/1",
+        "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "revision": 1
+      }
+    },
+    {
+      "inFrame": 0,
+      "kind": "take",
+      "outFrame": 72,
+      "shotId": "sh065",
+      "take": {
+        "artifactId": "take/sh065/1",
+        "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "revision": 1
+      }
+    },
+    {
+      "inFrame": 0,
+      "kind": "take",
+      "outFrame": 72,
+      "shotId": "sh082",
+      "take": {
+        "artifactId": "take/sh082/1",
+        "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "revision": 1
+      }
+    }
+  ],
+  "schemaVersion": 1,
+  "transitions": [
+    {
+      "audioRelation": "none",
+      "frames": 0,
+      "from": "in01",
+      "method": "cut",
+      "to": "sh065"
+    },
+    {
+      "audioRelation": "none",
+      "frames": 0,
+      "from": "sh065",
+      "method": "cut",
+      "to": "sh082"
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "adds": [
+    "prop:lantern"
+  ],
+  "description": "A repaired lantern reaches the harbor.",
+  "episodeNumber": 1,
+  "inheritance": {
+    "kind": "genesis"
+  },
+  "schemaVersion": 1,
+  "scope": "episode",
+  "seriesId": "f1-series"
+}

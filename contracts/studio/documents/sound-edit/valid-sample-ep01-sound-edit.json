@@ -1,0 +1,25 @@
+{
+  "duckRampFrames": 1,
+  "intentionalSilences": [],
+  "placements": {
+    "line-1": {
+      "anchor": {
+        "offsetFrames": 0,
+        "shotId": "in01"
+      },
+      "artifact": {
+        "artifactId": "voice/line-1",
+        "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+        "revision": 1
+      },
+      "duckTo": 0.5,
+      "durationInFrames": 72,
+      "fadeInFrames": 0,
+      "fadeOutFrames": 0,
+      "kind": "voice",
+      "sourceInFrame": 0,
+      "volume": 1
+    }
+  },
+  "schemaVersion": 2
+}
