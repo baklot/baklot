@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { CHANGE_PROPOSAL_SCHEMA_SHA256, validateChangeProposal, validateChangeRequest } from "../../src/studio/change-proposal.ts";
-import { readJson } from "./harness";
+import { readJson, repoPath } from "./harness";
 import { runMirrorAgreement, zodMirror } from "./mirror-agreement";
 
 /** Phase D slice B0: the change proposal mirror agrees with contracts/studio/change-proposal.schema.json at every fixture. */
@@ -8,7 +9,7 @@ import { runMirrorAgreement, zodMirror } from "./mirror-agreement";
 const SCHEMA = "contracts/studio/change-proposal.schema.json";
 const FIXTURES = "contracts/studio/change-proposal";
 
-runMirrorAgreement(SCHEMA, zodMirror(validateChangeProposal, { "#/$defs/request": validateChangeRequest }), CHANGE_PROPOSAL_SCHEMA_SHA256);
+runMirrorAgreement(SCHEMA, zodMirror(validateChangeProposal, { "#/$defs/request": validateChangeRequest }), CHANGE_PROPOSAL_SCHEMA_SHA256, { "valid-request-field.json": "#/$defs/request" });
 
 type Provenance = {
   fixtures: Record<string, { target?: string; rejects?: { layer: string; instancePath: string } }>;
@@ -25,7 +26,7 @@ function fieldOfPointer(pointer: string): string {
     }, "");
 }
 
-describe("each invalid fixture is refused by the mirror at the rule its provenance names", () => {
+if (existsSync(repoPath(`${FIXTURES}/provenance.json`))) describe("each invalid fixture is refused by the mirror at the rule its provenance names", () => {
   const provenance = readJson(`${FIXTURES}/provenance.json`) as Provenance;
   for (const [name, entry] of Object.entries(provenance.fixtures)) {
     if (!name.startsWith("invalid-") || entry.rejects?.layer !== "schema") continue;

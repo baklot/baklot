@@ -6,6 +6,7 @@ import {
  createProduction,
  GEMINI_KEY,
  LISTED,
+ LITERAL_NEW,
  LITERAL_TEXT,
  OPENAI_KEY,
  OTHER_LISTED,
@@ -85,7 +86,7 @@ describe("a hosted change over a real loopback server (M2)", () => {
 
   const after = await pagesOf(first, session, productionId);
   expect(after).toMatchObject({ version: 2, change: { target: { artifactId: "script", baseRevision: 2 } }, made: { kind: "document", blocks: [{ type: "page" }] } });
-  expect(JSON.stringify(after.made)).toContain("95 percent");
+  expect(JSON.stringify(after.made)).toContain(LITERAL_NEW);
   const revision = after.versions.find((version) => version.version === 2);
   expect(revision).toMatchObject({ version: 2, origin: "change_request", proposalId, by: "you" });
 

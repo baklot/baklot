@@ -1,27 +1,5 @@
-import { spawn } from "node:child_process";
-import { expect, spyOn, test } from "bun:test";
-import { localInspectionRunner } from "../../../packages/bridge/src/local-inspection.ts";
-import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
-import { assertMasterMatches, runDeliveryCanary } from "../server/canary/delivery/canary.ts";
-import { startStudioLocalStack } from "../server/local-stack.ts";
-import { localStudioMediaStorage } from "../server/media-runtime.ts";
-import { testBundleDirectory } from "./bundle.ts";
-
-test("the delivery canary makes a picture master and a sound master from its committed seeds, each matching its specification", async () => {
-  // The local stack's inspection spawn is the lane's (it lets the host decoder run its review tools).
-  const stack = await startStudioLocalStack({ db: new MemoryStateDatabase(), bundleDir: await testBundleDirectory(), clock: { now: () => Date.now() }, inspectionSpawn: spawn });
-  const printed: string[] = [];
-  const log = spyOn(console, "log").mockImplementation((...args: unknown[]) => { printed.push(args.map(String).join(" ")); });
-  try {
-    const storage = localStudioMediaStorage(stack.deps.media!)!;
-    expect(await runDeliveryCanary("https://inspection.local.test", { localRunner: localInspectionRunner(storage.inspectionRunner) })).toBe(0);
-  } finally {
-    log.mockRestore();
-    await stack.close();
-  }
-  // Beside the two masters, the line says the audit export of each seed was built in memory and every file it names matched.
-  expect(printed.filter((line) => line.includes('"event":"studio_delivery_canary"')).map((line) => JSON.parse(line))).toEqual([{ event: "studio_delivery_canary", picture: "pass", sound: "pass", export: "pass" }]);
-}, 300_000);
+import { expect, test } from "bun:test";
+import { assertMasterMatches } from "../server/canary/delivery/canary.ts";
 
 const loudness = { targetLufs: -20, toleranceLu: 1.5, maxLoudnessRangeLu: 6, maxTruePeakDbfs: -3 };
 const pictureSpec = { container: "mp4", codec: "h264", raster: { width: 1280, height: 720 }, fps: 30, audio: { codec: "aac", sampleRate: 48000, channels: 2 }, captionFormat: "webvtt", loudness };

@@ -23,8 +23,8 @@ export { LISTED, OTHER_LISTED };
 export const TITLE = "Summer card";
 export const OPENAI_KEY = OPENAI_FAKE_API_KEY;
 export const GEMINI_KEY = GEMINI_FAKE_API_KEY;
-export const LITERAL_OLD = "93 percent";
-export const LITERAL_NEW = "95 percent";
+export const LITERAL_OLD = "Morning reaches the harbor.";
+export const LITERAL_NEW = "Evening reaches the harbor.";
 export const LITERAL_TEXT = `Replace "${LITERAL_OLD}" with "${LITERAL_NEW}"`;
 
 export interface Session {
