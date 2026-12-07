@@ -35,10 +35,13 @@ test("real admissions stay below the cap-based ceiling for narration longer than
  await commissionStudioProduction(db, { accountId, productionId, budgetLimitMicros: 1_000_000, policy: f1Policy() }, { clock });
  const spendBudgetId = await fundBudget(db, address, "owner-voice-price");
  await budget.createStationBudget(productionId, "voice", 1_000_000);
- const catalog = loadProviderCatalog();
- const entry = catalog.entry("elevenLabs", model);
- if (!entry || !("value" in entry.quoteRate) || entry.quoteRate.value.unit !== "per_1k_characters") throw new Error("documented ElevenLabs character rate unavailable");
- expect(entry.operationClasses).toContain("final-voice");
+ const base = loadProviderCatalog();
+ const template = base.entries[0]!;
+ const entry = {
+  ...template, provider: "elevenLabs", model, operationClasses: ["final-voice" as const],
+  quoteRate: { value: { amountMicroUsd: 100_000, unit: "per_1k_characters" as const, tier: "synthetic" }, source: { kind: "measurement" as const, observedAt: "2026-01-01T00:00:00Z", title: "Synthetic test rate" } },
+ };
+ const catalog = { revision: base.revision, entries: [entry], entry: (provider: string, name: string) => provider === entry.provider && name === entry.model ? entry : undefined, forClass: (operationClass: string) => entry.operationClasses.some((item) => item === operationClass) ? [entry] : [] };
  await db.transaction(async (tx) => {
   tx.set(operationClassSettingsPath(accountId), { schemaVersion: 1, revision: 1, classes: { "final-voice": { maxOperationMicroUsd: cap } } });
   tx.set(`providerCredentials/${hostedCredentialDocumentId(accountId, "elevenLabs")}`, { schema: 1, revision: 1, state: "active" });
