@@ -44,7 +44,7 @@ describe("note words in stage projections", () => {
       ["time", { kind: "time", ms: 61000 }, "1:01"],
       ["region", { kind: "region", frame: 0, x: 0.1, y: 0.2, width: 0.3, height: 0.4, artifact: still }, "Part of the still for SH001"],
       ["object", { kind: "object", objectId: "SH001", digest: still.digest }, "SH001"],
-      ["line", { kind: "line", artifactId: "script", revision: 1, path: "/lines/0/text", range: { from: 0, to: 6 } }, 'Line 1: "Energy"'],
+      ["line", { kind: "line", artifactId: "script", revision: 1, path: "/lines/0/text", range: { from: 0, to: 6 } }, 'Line 1: "Mornin"'],
       ["moment", { kind: "timeline", start: 15, duration: 1, rate: 30, track: null, trackLabel: null, item: null, itemLabel: null }, "00:00:00:15"],
       ["shot", { kind: "timeline", start: 0, duration: 30, rate: 30, track: "V1", trackLabel: "Picture", item: "SH001", itemLabel: "Shot one" }, "Shot one, picture, 00:00:00:00 to 00:00:00:29"],
     ];
