@@ -1,0 +1,2 @@
+[test]
+pathIgnorePatterns = ["**/*.live.test.ts", "private/**"]

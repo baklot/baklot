@@ -32,7 +32,19 @@ export const renderData: StudioPackCode["render"] = {
  // t2-r1: probe command for render-worker request validation.
  "ffprobe/streams": { scripts: [] },
  "ffprobe/shared-picture-dimensions": { scripts: [] },
- "imagemagick/shared-mark-raster": { scripts: [] },
+ "imagemagick/shared-mark-raster": {
+  scripts: [],
+  prepare: async (job) => {
+   if (job.inputs.some((input) => input.mediaType !== "image/svg+xml")) throw new Error("invalid mark");
+  },
+ },
+};
+
+// t2-r1: the fake audio instrument skips words only when no transcript was requested.
+export const inspectionSkips: StudioPackCode["inspectionSkips"] = {
+ audio_duration_transcript_continuity: {
+  words: { reason: "no_expected_transcript", applies: (input: unknown) => typeof input === "object" && input !== null && "words" in input && input.words === null },
+ },
 };
 
 // t2-a1: synthetic checks used by the public Checks and delivery fixtures.

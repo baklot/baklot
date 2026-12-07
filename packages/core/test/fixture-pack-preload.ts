@@ -1,7 +1,7 @@
 import { mock } from "bun:test";
 import { resolve } from "node:path";
 import { createFixturePack } from "../../../apps/studio/proof/fixture-pack/index.ts";
-import { fixtureEvidence, fixtureInstruments, fixtureManifest, fixtureRelease, providerData, renderData, reviewData } from "../../../apps/studio/proof/fixture-pack/data.ts";
+import { fixtureEvidence, fixtureInstruments, fixtureManifest, fixtureRelease, inspectionSkips, providerData, renderData, reviewData } from "../../../apps/studio/proof/fixture-pack/data.ts";
 import { pack as starter } from "../../../packs/starter/index.ts";
 
 if (process.env["BACKLOT_TEST_STARTER"] !== "1") {
@@ -12,6 +12,6 @@ if (process.env["BACKLOT_TEST_STARTER"] !== "1") {
   packRelease: fixtureRelease(),
   packEvidence: fixtureEvidence,
   packRoot: () => fixture.root,
-  packCode: { ...starter, providerData, instruments: { ...starter.instruments, ...fixtureInstruments }, render: { ...starter.render, ...renderData }, review: reviewData }, // t2-r2 review
+  packCode: { ...starter, providerData, instruments: { ...starter.instruments, ...fixtureInstruments }, inspectionSkips: { ...starter.inspectionSkips, ...inspectionSkips }, render: { ...starter.render, ...renderData }, review: reviewData },
  }));
 }
