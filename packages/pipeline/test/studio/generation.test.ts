@@ -17,7 +17,7 @@ import { createAtlasWireFake } from "../../../providers/test/wire-fakes/atlas.ts
 import { createFalWireFake } from "../../../providers/test/wire-fakes/fal.ts";
 import { createStudioStillTransport } from "../../../cli/src/studio/still-transport.ts";
 import { createStudioVideoTransport } from "../../../cli/src/studio/video-transport.ts";
-import { createOxenWireFake, OXEN_FAKE_KEY } from "../../../providers/test/wire-fakes/oxen.ts";
+import { createOxenPackWireFake, OXEN_FAKE_KEY } from "../../../providers/test/wire-fakes/oxen.ts";
 import { oxenOperationFolder } from "../../../providers/src/oxen-video.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
@@ -491,7 +491,7 @@ describe("the take: admitted only under a current approval, from the approved st
     await executeStudioGeneration(db, ADDRESS, await claim(db, still.actionId, still.production.revision), base);
     await judgeStill(db, seeded.release, "SH02", { decision: "approve" });
     const take = await enqueueStudioGeneration(db, ADDRESS, { shotId: "SH02", artifact: "take" }, { release: seeded.release, clock });
-    const fake = createOxenWireFake();
+    const fake = createOxenPackWireFake();
     const transport = createStudioVideoTransport({ oxen: { targetRepo: "playground", fetch: fake.fetch }, publishStartFrame: async () => ({ url: "https://storage.googleapis.com/start.png" }) });
     const preparedProviders: string[] = [];
     const legacy: StudioMediaTransport = {
