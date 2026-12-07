@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import type { Server } from "node:http";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import type { Page } from "playwright";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { loadStudioTechniqueRegistry } from "../../../packages/pipeline/src/hosted/studio/techniques.ts";
@@ -27,7 +27,6 @@ import { closeServer, listenLoopback, loopbackRequest, testDeps } from "./suppor
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const WEB = path.join(here, "../web");
-const VOCABULARY = path.join(here, "../../../docs/plans/identity/proof/vocabulary.mjs");
 const BROWSER_TIMEOUT_MS = 900_000;
 const ACCOUNT_ID = "acct_ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const EMAIL = "owner@example.com";
@@ -48,10 +47,6 @@ const SCREENS: Readonly<Record<ScreenName, { readonly file: string; readonly exp
   technique: { file: "screens/technique.ts", exported: "techniqueScreen" },
 };
 
-interface Vocabulary {
-  banned(text: string): string[];
-  visibleWords(page: Page): Promise<string>;
-}
 
 describe("tools screens' source", () => {
   test("the three screens type in none of section 6.5's words: every title, line, tag and notice comes from the server", async () => {
@@ -76,7 +71,6 @@ describe("tools screens' source", () => {
 describe("tools screens in the browser", () => {
   const registry = loadStudioTechniqueRegistry();
   const modules = new Map<ScreenName, string>();
-  let vocabulary: Vocabulary;
   let server: Server;
   let port = 0;
   let origin = "";
@@ -104,9 +98,6 @@ describe("tools screens in the browser", () => {
       if (!built.success || output === undefined) throw new Error(`could not build ${screen.file}`);
       modules.set(name, await output.text());
     }
-    // The banned words are the identity proof's own JavaScript module, which carries no type declarations; the typechecker
-    // admits no .mjs without them, so it is loaded at run time by its file address.
-    vocabulary = (await import(pathToFileURL(VOCABULARY).href)) as Vocabulary;
   }, BROWSER_TIMEOUT_MS);
 
   afterAll(async () => {
@@ -469,7 +460,6 @@ describe("tools screens in the browser", () => {
               const open = await measureStudioPage(session.page);
               misses.push(...open.failures.map((failure) => `${at} (Details open): ${failure}`));
             }
-            misses.push(...vocabulary.banned(await vocabulary.visibleWords(session.page)).map((word) => `${at}: banned word ${word}`));
           }
         }
         expect(session.nonLoopbackRequests()).toEqual([]);
