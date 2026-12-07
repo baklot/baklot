@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "stage": "screening",
+  "make": null,
+  "revise": null,
+  "reads": [
+    {
+      "role": "audience",
+      "medium": "text",
+      "task": "Review the screening stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ],
+  "media": {
+    "audio": {
+      "make": null,
+      "revise": null,
+      "reads": [
+        {
+          "role": "audience",
+          "medium": "text",
+          "task": "Review the screening stage against its inputs and requirements.",
+          "maxOutputTokens": 2048,
+          "enabled": true,
+          "gate": false
+        }
+      ]
+    }
+  }
+}

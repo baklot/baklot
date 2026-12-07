@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "stage": "people",
+  "make": {
+    "role": "casting",
+    "returns": "document",
+    "targets": [
+      "cast"
+    ],
+    "task": "Complete the people & voices stage using its inputs and stated requirements.",
+    "maxOutputTokens": 2048,
+    "enabled": true,
+    "gate": false
+  },
+  "revise": null,
+  "reads": [
+    {
+      "role": "casting",
+      "medium": "text",
+      "task": "Review the people & voices stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}

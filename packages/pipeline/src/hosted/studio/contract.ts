@@ -1016,6 +1016,10 @@ export interface StudioStoreIdentity {
    * write this store, so a document there is evidence only when a key they do not hold signed it. Absent means no attestation is accepted.
    */
   readonly attestationPublicKey?: string;
+  /** The configured protocol and complete writer inventory. An empty inventory never attests a deployment. */
+  readonly holdWriterInventory?: { readonly protocol: string; readonly writers: readonly string[] };
+  /** Name of the configured attestation signing secret, for operator tooling. */
+  readonly holdAttestationSecretName?: string;
 }
 
 /** The editorial render port. `worker` is null in a process that cannot reach the render worker. */

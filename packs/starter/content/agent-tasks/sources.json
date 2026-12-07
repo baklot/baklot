@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "stage": "sources",
+  "make": null,
+  "revise": null,
+  "reads": [
+    {
+      "role": "rights",
+      "medium": "text",
+      "task": "Review the sources stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ],
+  "media": {
+    "audio": {
+      "make": null,
+      "revise": null,
+      "reads": [
+        {
+          "role": "rights",
+          "medium": "text",
+          "task": "Review the sources stage against its inputs and requirements.",
+          "maxOutputTokens": 2048,
+          "enabled": true,
+          "gate": false
+        }
+      ]
+    }
+  }
+}

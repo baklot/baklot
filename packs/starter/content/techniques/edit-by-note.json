@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "edit-by-note",
+  "name": "edit by note",
+  "sentence": "Apply edit by note to the selected production.",
+  "kind": "tools_only",
+  "steps": [
+    {
+      "does": "Carry out edit by note.",
+      "tool": null,
+      "command": null,
+      "operationClass": null,
+      "person": false
+    }
+  ],
+  "guarantees": [],
+  "inputs": [],
+  "stages": [
+    "cut",
+    "picture",
+    "mix"
+  ],
+  "neverFor": [],
+  "owner": "l-edit",
+  "implementation": null
+}

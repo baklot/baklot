@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "stage": "voice",
+  "make": null,
+  "revise": null,
+  "reads": [
+    {
+      "role": "voice-director",
+      "medium": "text",
+      "task": "Review the narration stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ],
+  "media": {
+    "audio": {
+      "make": null,
+      "revise": null,
+      "reads": [
+        {
+          "role": "voice-director",
+          "medium": "text",
+          "task": "Review the narration stage against its inputs and requirements.",
+          "maxOutputTokens": 2048,
+          "enabled": true,
+          "gate": false
+        }
+      ]
+    }
+  }
+}

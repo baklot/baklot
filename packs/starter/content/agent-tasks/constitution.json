@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "stage": "constitution",
+  "make": {
+    "role": "continuity",
+    "returns": "document",
+    "targets": [
+      "canon"
+    ],
+    "task": "Complete the creative rules stage using its inputs and stated requirements.",
+    "maxOutputTokens": 2048,
+    "enabled": true,
+    "gate": false
+  },
+  "revise": null,
+  "reads": [
+    {
+      "role": "continuity",
+      "medium": "text",
+      "task": "Review the creative rules stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}

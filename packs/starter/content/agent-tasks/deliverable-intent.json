@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "stage": "deliverable-intent",
+  "make": {
+    "role": "producer",
+    "returns": "document",
+    "targets": [
+      "deliverables"
+    ],
+    "task": "Complete the deliverables stage using its inputs and stated requirements.",
+    "maxOutputTokens": 2048,
+    "enabled": true,
+    "gate": false
+  },
+  "revise": null,
+  "reads": []
+}

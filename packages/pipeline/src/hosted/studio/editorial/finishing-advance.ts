@@ -26,7 +26,7 @@ import { assertStudioWorkActive } from "../resume-hold.ts";
 import { requestStudioReviewMedia, runStudioReviewMedia } from "../review-media.ts";
 import { readStageBinding, readStageCalls, readStageCallsHead, readStageSourceFence, stageCallState, StudioStageCallRefused } from "../stage-calls.ts";
 import { loadStudioStageRegistry, studioStageNotApplicable } from "../stage-registry.ts";
-import { recordFinishingTechnique } from "../techniques/finishing-run.ts";
+import { recordFinishingTechnique } from "./finishing-run.ts";
 import { writeStudioCaptions } from "./captions.ts";
 import { cutModelOfVersion, expandResolvedPassages, type StudioCutModel } from "./cut-model.ts";
 import { readMediaFacts } from "./facts.ts";

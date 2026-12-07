@@ -115,7 +115,11 @@ export function renderRelease(read: (path: string) => Buffer = readFileSync): st
    graphSha256,
    instruments: { "basic-plan-schema": { implementationDigest: implementationDigest(read), controls: { document: checkedControlDigest(read) } } },
   },
-  techniqueImplementationDigests: {},
+  techniqueImplementationDigests: Object.fromEntries(Object.entries(pack.techniques).map(([id, entry]) => {
+   const actual = digest(read(resolve(packDir, entry.module)));
+   if (actual !== entry.digest) throw new Error(`technique ${id} implementation digest differs`);
+   return [id, actual];
+  })),
  }, null, 2)}\n`;
 }
 

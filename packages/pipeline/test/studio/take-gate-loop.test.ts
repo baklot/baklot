@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
@@ -41,7 +42,7 @@ test("a take gate the loop runs reads its approved still, so its checks decide i
    return { checks: request.checks.map((check) => ({ check, result: "pass" as const, reasons: [], measured: measured(request) })) };
   },
  };
- await refreshStudioChecks(db, ADDRESS, { isProven: createIsProvenFromRegistry(loadControlsRegistry()), clock, leaseMs: 60_000, maxClockSkewMs: 1_000, release, measure });
+ await refreshStudioChecks(db, ADDRESS, { isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())), clock, leaseMs: 60_000, maxClockSkewMs: 1_000, release, measure });
 
  const view = await readStudioProductionView(db, ADDRESS, release);
  const evidence = view.run!.evidence.find((item) => item.unitId === "shot/SH02" && item.gate === "technical" && item.authority === "instrument");

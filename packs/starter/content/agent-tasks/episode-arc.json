@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "stage": "episode-arc",
+  "make": {
+    "role": "story-editor",
+    "returns": "document",
+    "targets": [
+      "episode-arc"
+    ],
+    "task": "Complete the episode arc stage using its inputs and stated requirements.",
+    "maxOutputTokens": 2048,
+    "enabled": true,
+    "gate": false
+  },
+  "revise": null,
+  "reads": [
+    {
+      "role": "story-editor",
+      "medium": "text",
+      "task": "Review the episode arc stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}

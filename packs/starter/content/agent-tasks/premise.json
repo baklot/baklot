@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "stage": "premise",
+  "make": {
+    "role": "story-editor",
+    "returns": "document",
+    "targets": [
+      "premise"
+    ],
+    "task": "Complete the premise stage using its inputs and stated requirements.",
+    "maxOutputTokens": 2048,
+    "enabled": true,
+    "gate": false
+  },
+  "revise": null,
+  "reads": [
+    {
+      "role": "story-editor",
+      "medium": "text",
+      "task": "Review the premise stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}

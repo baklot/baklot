@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "stage": "qc",
+  "make": null,
+  "revise": null,
+  "reads": [],
+  "media": {
+    "audio": {
+      "make": null,
+      "revise": null,
+      "reads": []
+    }
+  }
+}

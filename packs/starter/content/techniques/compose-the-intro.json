@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "compose-the-intro",
+  "name": "compose the intro",
+  "sentence": "Apply compose the intro to the selected production.",
+  "kind": "tools_only",
+  "steps": [
+    {
+      "does": "Carry out compose the intro.",
+      "tool": null,
+      "command": null,
+      "operationClass": null,
+      "person": false
+    }
+  ],
+  "guarantees": [],
+  "inputs": [],
+  "stages": [
+    "cut",
+    "picture",
+    "mix"
+  ],
+  "neverFor": [],
+  "owner": "l-edit",
+  "implementation": null
+}

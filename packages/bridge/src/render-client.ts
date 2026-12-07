@@ -8,7 +8,9 @@ import type { ArtifactDigest } from "../../core/src/domain.ts";
 import type { ArtifactStore } from "../../core/src/ports.ts";
 import { validateStudioRenderOutcome, type StudioRenderJob, type StudioRenderOutcome } from "../../core/src/studio/render-job.ts";
 import { loadStudioToolRegistry, studioRepeatedInput, studioRepeatedInputName, studioToolArgvTemplate, studioToolInputCoder, studioToolOutputSuffix } from "../../pipeline/src/hosted/studio/tools.ts";
-import { MEASURED_REFUSALS, renderOutputMediaType, validateRenderRequest } from "../render-worker/execute.ts";
+import { renderOutputMediaType, validateRenderRequest } from "../render-worker/execute.ts";
+import { loadStudioPack } from "../../pipeline/src/hosted/studio/pack/load.ts";
+import { packRoot } from "../../pipeline/src/hosted/studio/pack-link.ts";
 import { finishRenderFrames, readRenderFrame, readRenderOutcome, RENDER_DIGEST_HEADER, RENDER_FILE_COUNT, RENDER_FILE_LIMIT, RENDER_METADATA_LIMIT, RENDER_TOTAL_LIMIT, renderRequestHeaders } from "../render-worker/framing.ts";
 import { FramedMediaStreamParser, writeFramedMediaStream, type ConstituentFile } from "./media-framing.ts";
 
@@ -118,8 +120,12 @@ export class RenderWorkerClient {
       const validated = validateStudioRenderOutcome(await readRenderOutcome(parser));
       if (!validated.valid) throw new Error("invalid render outcome");
       const outcome = validated.value;
-      const command = registry.commandsById[job.command]!;
-      const rule = Object.hasOwn(MEASURED_REFUSALS, job.command) ? MEASURED_REFUSALS[job.command] : undefined;
+      const original = registry.commandsById[job.command]!;
+      const render = loadStudioPack().code.render;
+      const definition = Object.hasOwn(render, job.command) ? render[job.command] : undefined;
+      const scripts = Object.fromEntries((definition?.scripts ?? []).map((name) => [name, join(packRoot(), "checks", "render", name)]));
+      const command = definition?.command?.(original, scripts) ?? original;
+      const rule = definition?.measuredRefusal;
       const refused = outcome.status === "refused" && outcome.reason === "measured_out_of_tolerance" && rule !== undefined;
       const expectedNames = refused ? [String(job.params[rule!.report])] : Object.entries(command.params).filter(([, param]) => param.kind === "output").map(([name]) => `${job.params[name]}${studioToolOutputSuffix(command, name)}`).sort();
       const actualNames = outcome.outputs.map(output => output.name).sort();
@@ -132,7 +138,10 @@ export class RenderWorkerClient {
       const expectedArgv = studioToolArgvTemplate(command, mediaTypes, typeof job.params.format === "string" ? job.params.format : undefined);
       if (outcome.argv.length !== expectedArgv.length || expectedArgv.some((part, index) => {
         const actual = outcome.argv[index]!;
-        if (typeof part === "string") return actual !== part;
+        if (typeof part === "string") {
+          const script = Object.entries(scripts).find(([, local]) => local === part)?.[0];
+          return script === undefined ? actual !== part : !isAbsolute(actual) || !actual.endsWith(`/checks/render/${script}`);
+        }
         const value = part.file === undefined ? String(job.params[part.param]) : repeated ? studioRepeatedInputName(repeated.name, part.file) : "";
         const kind = command.params[part.param]!.kind;
         if (kind !== "input" && kind !== "output") return actual !== value;

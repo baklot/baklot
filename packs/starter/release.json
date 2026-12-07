@@ -4,12 +4,16 @@
     "graphSha256": "2beb2d2826b8d46bbb849a4bc14364d16606679e07b5db83181510b478d397a3",
     "instruments": {
       "basic-plan-schema": {
-        "implementationDigest": "sha256:3e9d0392220aee07c9b81b6347be7260b291fb54ac7fd51242a96ce664866bc1",
+        "implementationDigest": "sha256:6916b078ea1200e4fbea2403755d00ea2f7b660389b350a191985239479fe154",
         "controls": {
           "document": "sha256:9164fefe89e72ab15a4afaceae71ac68bd49aa293cb957a031f4e16df72533a5"
         }
       }
     }
   },
-  "techniqueImplementationDigests": {}
+  "techniqueImplementationDigests": {
+    "grade-with-a-filter": "sha256:02af9a0e81e563aba288b13197e442b8d156bd5fbf301dee261e1f52d8425e9a",
+    "fit-music-to-picture": "sha256:4207b1646369f808ce78052a10e7051cc8f45aaeebc9d8451e36b2a36875607f",
+    "time-cut-to-narration": "sha256:60ad6051e76a6ca1618b1a441b7c5b235695dd4e182b60b1611cb6676ee75108"
+  }
 }

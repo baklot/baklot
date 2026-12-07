@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "stage": "synopsis",
+  "make": {
+    "role": "story-editor",
+    "returns": "document",
+    "targets": [
+      "synopsis"
+    ],
+    "task": "Complete the synopsis stage using its inputs and stated requirements.",
+    "maxOutputTokens": 2048,
+    "enabled": true,
+    "gate": false
+  },
+  "revise": null,
+  "reads": [
+    {
+      "role": "story-editor",
+      "medium": "text",
+      "task": "Review the synopsis stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}

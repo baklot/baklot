@@ -9,11 +9,12 @@ const root = mkdtempSync(join(tmpdir(), "pack-seam-"));
 const dir = join(root, "content/techniques");
 mkdirSync(dir, { recursive: true });
 for (const id of ENGINE_REFERENCED_TECHNIQUES) writeFileSync(join(dir, `${id}.json`), JSON.stringify({ id, implementation: null }));
+writeFileSync(join(root, "example.ts"), "export {};\n");
 afterAll(() => rmSync(root, { recursive: true, force: true }));
 const hash = (digit: string) => `sha256:${digit.repeat(64)}`;
 function fixture(): StudioPack {
  return {
-  manifest: { schemaVersion: 1, id: "fixture-pack", version: "1", engineApi: ENGINE_PACK_API, runtime: ["**/*"] },
+  manifest: { schemaVersion: 1, id: "fixture-pack", version: "1", engineApi: ENGINE_PACK_API, runtime: ["**/*"], instruments: { example: { module: "example.ts" } } },
   release: { gate: { schemaVersion: 1, graphSha256: "a".repeat(64), instruments: { example: { implementationDigest: hash("b"), controls: { document: hash("c") } } } }, techniqueImplementationDigests: {} },
   code: {
    instruments: { example: { name: "Example", labels: {}, controlsFile: "example.json", input: "state", run: () => ({ instrument: "example", result: "held", checks: [] }), runControl: () => ({ instrument: "example", result: "held", checks: [] }) } },
@@ -28,6 +29,7 @@ describe("studio pack seam", () => {
   const pack = fixture();
   expect(validateStudioPack(pack, "fixture-pack", root)).toBe(pack);
   expect(() => validateStudioPack({ ...pack, manifest: { ...pack.manifest, engineApi: 2 } }, undefined, root)).toThrow("engine API 2");
+  expect(() => validateStudioPack({ ...pack, manifest: { ...pack.manifest, instruments: { example: { module: "missing.ts" } } } }, undefined, root)).toThrow("instrument example entry missing.ts is unavailable");
  });
  test("refuses malformed releases, identities and instruments", () => {
   const pack = fixture();
@@ -65,6 +67,10 @@ describe("studio pack seam", () => {
   const bytes = "print(1)\n"; writeFileSync(join(render, "run.py"), bytes);
   writeFileSync(join(render, "scripts.sha256"), `${createHash("sha256").update(bytes).digest("hex")}  run.py\n`);
   expect(() => validateStudioPack({ ...pack, code: { ...pack.code, render: { run: { scripts: ["run.py"] } } } }, undefined, root)).not.toThrow();
+  for (const field of ["prepare", "command", "validateRefusal"]) {
+   expect(() => validateStudioPack({ ...pack, code: { ...pack.code, render: { run: { scripts: [], [field]: 1 } } } }, undefined, root)).toThrow(`${field} is not callable`);
+  }
+  expect(() => validateStudioPack({ ...pack, code: { ...pack.code, render: { run: { scripts: [], measuredRefusal: { report: "report", output: "output" } } } } }, undefined, root)).toThrow("measured refusal is invalid");
  });
  test("refuses non-callable operations and decoder collisions", () => {
   const pack = fixture();
@@ -90,7 +96,7 @@ test("referenced technique list follows engine references", () => {
  const schema = read("packages/core/src/studio/technique.ts");
  const kindLine = schema.split("\n").find((line) => line.includes("studioTechniqueAskKindSchema"))!;
  for (const match of kindLine.matchAll(/"(turntable|(?:grade-with-a-filter|fit-music-to-picture|time-cut-to-narration))"/g)) found.add(match[1]!);
- const loop = read("packages/pipeline/src/hosted/studio/production-loop.ts").match(/from ["']\.\/techniques\/([a-z0-9-]+)\.ts["']/);
+ const loop = read("packages/pipeline/src/hosted/studio/editorial/loop.ts").match(/unitId:\s*`technique\/([a-z0-9-]+)\//);
  if (loop) found.add(loop[1]!);
  expect([...found].sort()).toEqual([...ENGINE_REFERENCED_TECHNIQUES].sort());
 });

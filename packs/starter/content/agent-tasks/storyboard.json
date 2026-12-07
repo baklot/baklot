@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "stage": "storyboard",
+  "make": null,
+  "revise": null,
+  "reads": [
+    {
+      "role": "art-director",
+      "medium": "text",
+      "task": "Review the storyboard stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}

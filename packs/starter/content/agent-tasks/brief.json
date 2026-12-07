@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "stage": "brief",
+  "make": {
+    "role": "producer",
+    "returns": "document",
+    "targets": [
+      "brief"
+    ],
+    "task": "Complete the brief stage using its inputs and stated requirements.",
+    "maxOutputTokens": 2048,
+    "enabled": true,
+    "gate": false
+  },
+  "revise": null,
+  "reads": [
+    {
+      "role": "producer",
+      "medium": "text",
+      "task": "Review the brief stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}
