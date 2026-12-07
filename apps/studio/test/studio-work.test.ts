@@ -119,7 +119,7 @@ async function oxenWorld() {
  await studioVault(w.deps).save({ accountId: address.accountId }, "oxen", OXEN_FAKE_KEY);
  const operation: ProviderOperation = {
   ...w.operation, id: `operation-${"c".repeat(64)}`, provider: "oxen", endpointId: "oxen.video",
-  operationClass: "shot-video", model: "kling-video-v4-0-image-to-video", state: "reserved",
+  operationClass: "shot-video", model: "wan-v3-0-video", state: "reserved",
   providerJobId: null, acknowledgementDigest: null, dispatchNonce: null, transportDigest: "original-transport",
   indexOrdinal: 0, dispatchConsumed: false,
  };
