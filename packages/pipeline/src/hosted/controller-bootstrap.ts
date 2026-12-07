@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from './studio/pack/load.ts';
 import { parseProductionPlanV2 } from "@baklot/core/production-plan-v2";
 import { loadControlsRegistry } from "../../../core/src/measurability.ts";
 import { getDefaultPipelineSpec } from "../gates.ts";
@@ -18,7 +19,7 @@ function object(value: unknown): value is Record<string, unknown> { return !!val
 /** actor must be the authenticated owner principal supplied by the server session,
  * never an account ID copied from an unauthenticated request. */
 export async function saveHostedControllerConfiguration(input: { db: StateDatabase; actor: string; accountId: string; expectedVersion: number; policy: HostedIntentInput["policy"]; sound: HostedSoundPlan; controlDigest: string }): Promise<HostedControllerConfiguration> {
- const controls = hostedContentDigest(loadControlsRegistry());
+ const controls = hostedContentDigest(loadControlsRegistry(studioGateControlsDir()));
  if (input.controlDigest !== controls) throw new StateConflict("control digest does not match the active registry");
  const { digest, ...policy } = input.policy;
  if (hostedContentDigest(policy) !== digest) throw new StateConflict("review policy digest mismatch");

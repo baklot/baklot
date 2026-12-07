@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../../packages/pipeline/src/hosted/studio/pack/load.ts';
 import { upgradeStudioCutPolicy } from "../../../packages/pipeline/src/hosted/studio/production-policy.ts";
 import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "bun:test";
@@ -53,7 +54,7 @@ const measure: StudioMeasurePort = {
 };
 
 function studioOf(db: MemoryStateDatabase, release: StudioGateRelease): StudioRuntime {
-  return { db, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: createIsProvenFromRegistry(loadControlsRegistry()), interpreter: null, agentReadiness: fixedAgentReadiness(), release, measure };
+  return { db, clock, leaseMs: 60_000, maxClockSkewMs: 1_000, isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())), interpreter: null, agentReadiness: fixedAgentReadiness(), release, measure };
 }
 
 /** F3 with its intent locked and one still made: the still's and the audio's free checks are owed, as after a pin moved. */
@@ -532,7 +533,7 @@ describe("the refresh records passes and runs each check once", () => {
     expect(onLive(after)).toHaveLength(1);
     expect(onLive(after)[0]).toMatchObject({ result: "pass", instrumentAvailable: true });
     expect(JSON.stringify(after.review)).toBe(reviewBefore);
-    expect((await owedStudioFreeChecks(w.db, ADDRESS, { isProven: createIsProvenFromRegistry(loadControlsRegistry()), clock, leaseMs: 60_000, maxClockSkewMs: 1_000, release: releaseB, measure })).filter((item) => item.unitId === "shot/SH02")).toEqual([]);
+    expect((await owedStudioFreeChecks(w.db, ADDRESS, { isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())), clock, leaseMs: 60_000, maxClockSkewMs: 1_000, release: releaseB, measure })).filter((item) => item.unitId === "shot/SH02")).toEqual([]);
   }, 300_000);
 
   test("[R4-52] a check that fails fast runs once per call, and a second check of the same production still runs and passes in that call", async () => {

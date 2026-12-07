@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
@@ -23,7 +24,7 @@ const address = { accountId: "authority-owner", productionId: "authority-product
 const person = { kind: "person" as const, accountId: address.accountId };
 const principal = { kind: "agent" as const, clientId: "reader", onBehalfOf: address.accountId };
 const clock = () => Date.UTC(2026, 10, 16);
-const runtime = { isProven: createIsProvenFromRegistry(loadControlsRegistry()), clock, leaseMs: 60_000, maxClockSkewMs: 1_000 };
+const runtime = { isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())), clock, leaseMs: 60_000, maxClockSkewMs: 1_000 };
 const release = STUDIO_GATE_RELEASE;
 const bind = (state: StudioBindingState, authority?: "instrument" | "agent" | "human") => {
  const result = studioGateBinding(state, INTENT_UNIT, "plan", authority);

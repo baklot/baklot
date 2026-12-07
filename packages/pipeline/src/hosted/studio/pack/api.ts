@@ -10,6 +10,8 @@ import type { StudioInstrumentResult } from "../contract.ts";
 import type { EditJudge } from "../edit-judge.ts";
 import type { StudioTechniqueImplementation } from "../techniques.ts";
 import type { MeasureOperation, SkipRule } from "../instruments/media/port.ts";
+import type { StudioRenderJob } from "../../../../../core/src/studio/render-job.ts";
+import type { StudioToolCommand } from "../../../../../core/src/studio/tool-command.ts";
 
 export const ENGINE_REFERENCED_TECHNIQUES: readonly string[] = [
  "speak-a-line", "compose-the-intro", "turntable", "grade-with-a-filter",
@@ -19,6 +21,14 @@ export const ENGINE_REFERENCED_TECHNIQUES: readonly string[] = [
 
 export interface StudioRenderCommand {
  readonly scripts: readonly string[];
+ readonly prepare?: (job: StudioRenderJob, context: {
+  readonly directory: string;
+  readonly inputs: Readonly<Record<string, { readonly path: string; readonly digest: string; readonly mediaType: string }>>;
+  readonly outputs: Readonly<Record<string, string>>;
+  readonly scripts: Readonly<Record<string, string>>;
+ }) => Promise<void>;
+ readonly command?: (command: StudioToolCommand, scripts: Readonly<Record<string, string>>) => StudioToolCommand;
+ readonly validateRefusal?: (report: unknown, job: StudioRenderJob) => boolean;
  readonly measuredRefusal?: { readonly report: string; readonly output: string };
 }
 export type StudioDecoderOperation = (path: string, request: Readonly<Record<string, unknown>>, dir: string) => Promise<unknown>;
@@ -161,6 +171,14 @@ function validatePackCode(code: Record<string, unknown>, root: string | undefine
  const renderRoot = resolve(root, "checks/render");
  for (const [command, entry] of Object.entries(code.render)) {
   if (!record(entry) || !Array.isArray(entry.scripts)) throw new StudioPackInvalidError(`render command ${command} scripts are missing`);
+  for (const field of ["prepare", "command", "validateRefusal"]) {
+   if (entry[field] !== undefined && typeof entry[field] !== "function") throw new StudioPackInvalidError(`render command ${command} ${field} is not callable`);
+  }
+  if (entry.measuredRefusal !== undefined && (!record(entry.measuredRefusal) ||
+   typeof entry.measuredRefusal.report !== "string" || typeof entry.measuredRefusal.output !== "string" ||
+   typeof entry.validateRefusal !== "function")) {
+   throw new StudioPackInvalidError(`render command ${command} measured refusal is invalid`);
+  }
   for (const script of entry.scripts) {
    if (typeof script !== "string" || script.length === 0 || isAbsolute(script) || script.split(/[\\/]/).includes("..") || script.includes("\\")) {
     throw new StudioPackInvalidError(`render command ${command} script ${String(script)} is outside checks/render/`);

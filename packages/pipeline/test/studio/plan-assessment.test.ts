@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "bun:test";
@@ -39,7 +40,7 @@ const OTHER_AGENT: StudioAgentPrincipal = { kind: "agent", clientId: "client-pla
 const SKEW_MS = 1_000;
 const LEASE_MS = 60_000;
 const START_MS = Date.UTC(2026, 10, 12, 9, 0, 0);
-const isProven = createIsProvenFromRegistry(loadControlsRegistry());
+const isProven = createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir()));
 
 /** The clock every test reads. */
 const clock = () => START_MS;

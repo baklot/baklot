@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
@@ -31,7 +32,7 @@ test("a media check reports its actual medium, and only that medium's verified e
  await generate(db, runtime, "SH02", "take");
  const check: StudioInstrumentCheck = { instrument: "shot-inspection", check: "motion", medium: "photoreal", result: "fail", reasons: [], measured: proof, decides: false };
  await recordCheck(db, release, check);
- const rt: StudioRuntime = { db, agentReadiness: fixedAgentReadiness(), interpreter: null, isProven: createIsProvenFromRegistry(loadControlsRegistry()), clock, leaseMs: 60_000, maxClockSkewMs: 1_000 };
+ const rt: StudioRuntime = { db, agentReadiness: fixedAgentReadiness(), interpreter: null, isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())), clock, leaseMs: 60_000, maxClockSkewMs: 1_000 };
  const read = async (active: StudioGateRelease) => (await readStudioStageView(rt, ADDRESS, person, "takes",
   { reads: { release: active, agentGrants: [] }, hasPasskey: false, timeZone: "UTC" })).tools.find((row) => row.detail.record.instrument === "shot-inspection" && row.detail.record.check === "motion");
  const unarmed = await read(release);

@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
@@ -19,7 +20,7 @@ const options: StudioStageViewOptions = { hasPasskey: false, timeZone: "UTC", re
 
 test("a stale picture stage ignores a project revision's base but reports a moved production input", async () => {
   const db = new MemoryStateDatabase();
-  const rt: StudioRuntime = { db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: createIsProvenFromRegistry(loadControlsRegistry()), agentReadiness: fixedAgentReadiness(), interpreter: null };
+  const rt: StudioRuntime = { db, clock: () => now, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())), agentReadiness: fixedAgentReadiness(), interpreter: null };
   const address = { accountId, productionId: await seedStarterFixture(rt, accountId, "A series", "layer-inputs") };
   const placement = await readStudioPlacement(db, address);
   if (placement?.seriesId == null) throw new Error("series placement missing");

@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
@@ -322,7 +323,7 @@ describe("membership amendments", () => {
     const db = new MemoryStateDatabase();
     await seedStudioStarter(db, ADDRESS, ACTOR, OPTIONS);
     await advanceStudio(db, ADDRESS, {
-      isProven: createIsProvenFromRegistry(loadControlsRegistry()),
+      isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())),
       clock,
       leaseMs: LEASE_MS,
       maxClockSkewMs: SKEW_MS,

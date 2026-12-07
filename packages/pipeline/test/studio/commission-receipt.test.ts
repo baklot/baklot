@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { describe, expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
@@ -20,7 +21,7 @@ const OPERATOR = generateKeyPairSync("ed25519", { publicKeyEncoding: { type: "sp
 const IMAGE = `sha256:${"e".repeat(64)}`;
 const ROLLOUT = `c${REVISION.slice(0, 12)}-9000000001-1`;
 const IDENTITY: StudioStoreIdentity = { database: studioDatabaseIdentity("studio-test", "studio"), sourceRevision: REVISION, imageDigest: IMAGE, rolloutId: ROLLOUT, attestationPublicKey: OPERATOR.publicKey.trim() };
-const isProven = createIsProvenFromRegistry(loadControlsRegistry());
+const isProven = createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir()));
 const FORMS = [
   { form: "film", medium: "picture", story: "scripted fiction" },
   { form: "commercial", medium: "picture", story: "factual essay" },
