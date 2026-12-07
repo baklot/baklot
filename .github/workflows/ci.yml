@@ -123,6 +123,9 @@ jobs:
         with:
           scope: pack-verify
       - run: stoop run -- bun packs/starter/release.ts --check
+      - run: stoop run -- bun scripts/catalog/lock.ts packs/starter --check
+      - run: stoop run -- bun scripts/studio/change-refusals.ts --check
+      - run: stoop run -- bun scripts/studio/gate-release.ts --check
       - run: BACKLOT_TEST_STARTER=1 stoop run -- bun scripts/run-deterministic-tests.ts packages/pipeline/test/studio/pack-seam.test.ts packs/starter/test
   path:
     runs-on: ubuntu-latest
