@@ -13,7 +13,7 @@ runs:
       [[ "$version" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "Invalid OTIO Python version"; exit 1; }
       printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
 
-  - uses: astral-sh/setup-uv@v5
+  - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
     with:
       python-version: ${{ steps.otio_python.outputs.version }}
 
