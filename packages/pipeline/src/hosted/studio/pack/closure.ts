@@ -41,6 +41,10 @@ export const ENGINE_SHARED_WORKER_FILES: readonly string[] = [
 
 export type InstrumentSource = { readonly module: string; readonly worker?: string; readonly workers?: readonly string[] };
 const REGISTRY = "pack:checks/instruments/index.ts";
+// The generated link connects the engine to the active pack; it is not part of an instrument's implementation.
+// Following it would hash the generated release into the release itself and make paths part of the digest.
+const GENERATED_LINK = "engine:packages/pipeline/src/hosted/studio/pack-link.ts";
+const GENERATED_RELEASE = "pack:release.json";
 
 /** Hash instrument imports and shared runtime bytes without traversing the registry's unrelated imports. */
 export function instrumentClosure(declaration: InstrumentSource, read: PackSourceReader): Record<string, string> {
@@ -63,6 +67,7 @@ export function importClosure(module: string, read: PackSourceReader): Record<st
  const decoder = new TextDecoder();
  while (pending.length > 0) {
   const file = pending.pop()!;
+  if (file === GENERATED_LINK || file === GENERATED_RELEASE) continue;
   if (Object.hasOwn(hashes, file)) continue;
   const bytes = read(file);
   hashes[file] = createHash("sha256").update(bytes).digest("hex");

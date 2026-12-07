@@ -21,6 +21,31 @@ test("tracks pack and engine imports and detects changed dependency bytes", () =
  expect(after["engine:packages/core/src/check.ts"]).toBe(before["engine:packages/core/src/check.ts"]);
 });
 
+test("a pack index may import its generated release without making its digest self-referential", () => {
+ const sources: Record<string, string> = {
+  "pack:checks/entry.ts": 'import "../index.ts"; import "@baklot/pipeline/src/hosted/studio/graph.ts";',
+  "pack:index.ts": 'import "./release.json"; export const instrument = 1;',
+  "pack:release.json": '{"digest":"old"}',
+  "engine:packages/pipeline/src/hosted/studio/graph.ts": 'import "./pack-link.ts";',
+  "engine:packages/pipeline/src/hosted/studio/pack-link.ts": 'export const packRoot = "checkout-a";',
+ };
+ const read = (name: string) => {
+  if (!Object.hasOwn(sources, name)) throw new Error(`unexpected source ${name}`);
+  return Buffer.from(sources[name]!);
+ };
+ const before = importClosure("pack:checks/entry.ts", read);
+ expect(before["pack:index.ts"]).toBeDefined();
+ expect(before["pack:release.json"]).toBeUndefined();
+ expect(before["engine:packages/pipeline/src/hosted/studio/pack-link.ts"]).toBeUndefined();
+ sources["pack:release.json"] = JSON.stringify({ digest: studioDigest(before) });
+ sources["engine:packages/pipeline/src/hosted/studio/pack-link.ts"] = "a different checkout";
+ const regenerated = importClosure("pack:checks/entry.ts", read);
+ expect(regenerated).toEqual(before);
+ expect(JSON.stringify({ digest: studioDigest(regenerated) })).toBe(sources["pack:release.json"]!);
+ sources["pack:index.ts"] += "\nexport const changed = true;";
+ expect(importClosure("pack:checks/entry.ts", read)["pack:index.ts"]).not.toBe(before["pack:index.ts"]);
+});
+
 test("rejects relative imports escaping the pack root", () => {
  const read = () => Buffer.from('import "../../outside.ts";');
  expect(() => importClosure("pack:checks/entry.ts", read)).toThrow("import escapes pack root");
