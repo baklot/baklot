@@ -42,7 +42,7 @@ import {
   REPLICATE_SPEECH_DESCRIPTOR,
   REPLICATE_MUSIC_DESCRIPTOR,
 } from "./replicate.ts";
-import { OXEN_VIDEO_DESCRIPTOR } from "./oxen-video.ts";
+import { createOxenVideoDescriptor, type OxenPricedModelFacts } from "./oxen-video.ts";
 import {
   KieMusicGenerator,
   KieVideoGenerator,
@@ -152,6 +152,7 @@ export interface RegisteredProvider<T = unknown> {
 export interface RegistryDefaults {
   readonly providers?: readonly RegisteredProvider[] | undefined;
   readonly kieUploadPath?: string | undefined;
+  readonly oxenFacts?: readonly OxenPricedModelFacts[] | undefined;
 }
 
 /**
@@ -616,7 +617,7 @@ export function createDefaultRegistry(defaults: RegistryDefaults = {}): Provider
   // the legacy VideoGenerator route cannot represent that result safely.
   registry.registerDescriptor(ATLAS_VIDEO_DESCRIPTOR);
   // Oxen uses the same account-scoped executor shape; its descriptor lists only models with a documented first frame.
-  registry.registerDescriptor(OXEN_VIDEO_DESCRIPTOR);
+  registry.registerDescriptor(createOxenVideoDescriptor(defaults.oxenFacts ?? []));
   registry.registerProvider(KIE_VIDEO_DESCRIPTOR, new KieVideoGenerator());
   registry.registerProvider(KLING_VIDEO_DESCRIPTOR, new LazyKlingElementsVideoGenerator(defaults.kieUploadPath));
   registry.registerProvider(PEXELS_VIDEO_DESCRIPTOR, new PexelsVideoGenerator());

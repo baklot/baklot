@@ -5,15 +5,17 @@ import { grantTestSpend, withSpendGrant } from "../../core/src/spend-authority.t
 import type { HostedProviderOperation } from "../src/kie.ts";
 import { OxenError } from "../src/oxen-client.ts";
 import {
-  OXEN_VIDEO_DESCRIPTOR,
-  OXEN_VIDEO_MODEL_FACTS,
+  createOxenVideoDescriptor,
   OxenVideoGenerator,
   oxenOperationFolder,
 } from "../src/oxen-video.ts";
 import { createDefaultRegistry } from "../src/registry.ts";
 import { createOxenWireFake, OXEN_FAKE_KEY, type OxenWireFake } from "./wire-fakes/oxen.ts";
 
-const MODEL = "bytedance-seedance-2-0-image-to-video";
+const MODEL = "fake-video";
+const FACTS = [{ id: MODEL, minSeconds: 4, maxSeconds: 15, resolutions: ["720p", "1080p"], seedParameter: false, costPerSecond: 0.1, costPerSecondByResolution: null }];
+const FAKE_FACTS = { [MODEL]: { minimum: 4, maximum: 15, resolutions: ["720p", "1080p"], seedParameter: false } };
+const OXEN_VIDEO_DESCRIPTOR = createOxenVideoDescriptor(FACTS);
 const START_FRAME = "sha256:startframe" as ArtifactDigest;
 const START_URL = "https://assets.example/start.png";
 const TARGET_REPO = "backlot-studio";
@@ -37,6 +39,7 @@ function request(overrides: Partial<GenerationRequest> = {}): GenerationRequest 
 
 function generator(wire: OxenWireFake, operation?: HostedProviderOperation): OxenVideoGenerator {
   return new OxenVideoGenerator({
+    facts: FACTS,
     apiKey: OXEN_FAKE_KEY,
     targetRepo: TARGET_REPO,
     fetchFn: wire.fetch,
@@ -60,7 +63,7 @@ async function runToReady(adapter: OxenVideoGenerator, providerJobId: string) {
 
 describe("OxenVideoGenerator", () => {
   it("completes submit, poll to ready, and download against the fake for one documented image-to-video model, sending the start frame as input_image and a target_directory derived from the operation id", async () => {
-    const wire = createOxenWireFake();
+    const wire = createOxenWireFake({ facts: FAKE_FACTS });
     const adapter = generator(wire);
     const submission = await granted(() => adapter.submit(MODEL, request(), OPERATION_ID));
     const generation = wire.generations[0];
@@ -84,7 +87,7 @@ describe("OxenVideoGenerator", () => {
   });
 
   it("refuses a submission without a start frame before any request reaches the fake", async () => {
-    const wire = createOxenWireFake();
+    const wire = createOxenWireFake({ facts: FAKE_FACTS });
     const adapter = generator(wire);
     const error = await granted(() => adapter.submit(MODEL, request({ referenceImages: [] }), OPERATION_ID)).catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(OxenError);
@@ -94,7 +97,7 @@ describe("OxenVideoGenerator", () => {
   });
 
   it("refuses a model with no documented first-frame input, before any request", async () => {
-    const wire = createOxenWireFake();
+    const wire = createOxenWireFake({ facts: FAKE_FACTS });
     const adapter = generator(wire);
     const error = await granted(() => adapter.submit("wan-v2-7-reference-to-video", request(), OPERATION_ID)).catch((caught: unknown) => caught);
     expect(error).toBeInstanceOf(OxenError);
@@ -103,7 +106,7 @@ describe("OxenVideoGenerator", () => {
   });
 
   it("refuses a duration outside the model's documented bounds, before any request", async () => {
-    const wire = createOxenWireFake();
+    const wire = createOxenWireFake({ facts: FAKE_FACTS });
     const adapter = generator(wire);
     const tooShort = await granted(() => adapter.submit(MODEL, request({ frames: 24 }), OPERATION_ID)).catch((caught: unknown) => caught);
     expect((tooShort as OxenError).code).toBe("UNSUPPORTED_DURATION");
@@ -113,7 +116,7 @@ describe("OxenVideoGenerator", () => {
   });
 
   it("refuses a resolution the model does not document, before any request", async () => {
-    const wire = createOxenWireFake();
+    const wire = createOxenWireFake({ facts: FAKE_FACTS });
     const adapter = generator(wire);
     const error = await granted(() => adapter.submit(MODEL, request({ settings: { resolution: "8k" } }), OPERATION_ID)).catch((caught: unknown) => caught);
     expect((error as OxenError).code).toBe("UNSUPPORTED_RESOLUTION");
@@ -121,7 +124,7 @@ describe("OxenVideoGenerator", () => {
   });
 
   it("network_after_accept on enqueue throws, the fake shows one generation, and reconciliation by folder adopts it without a second enqueue", async () => {
-    const wire = createOxenWireFake();
+    const wire = createOxenWireFake({ facts: FAKE_FACTS });
     wire.inject("enqueue", { kind: "network_after_accept" });
     const adapter = generator(wire);
     const error = await granted(() => adapter.submit(MODEL, request(), OPERATION_ID)).catch((caught: unknown) => caught);
@@ -137,7 +140,7 @@ describe("OxenVideoGenerator", () => {
   });
 
   it("a retried submit for an operation whose generation exists adopts it and does not enqueue again", async () => {
-    const wire = createOxenWireFake();
+    const wire = createOxenWireFake({ facts: FAKE_FACTS });
     wire.inject("enqueue", { kind: "network_after_accept" });
     const adapter = generator(wire);
     await granted(() => adapter.submit(MODEL, request(), OPERATION_ID)).catch(() => undefined);
@@ -147,7 +150,7 @@ describe("OxenVideoGenerator", () => {
   });
 
   it("two generations in one operation folder is a hard failure naming both ids", async () => {
-    const wire = createOxenWireFake();
+    const wire = createOxenWireFake({ facts: FAKE_FACTS });
     const adapter = generator(wire);
     const first = await granted(() => adapter.submit(MODEL, request(), OPERATION_ID));
     const folder = oxenOperationFolder(OPERATION_ID);
@@ -167,7 +170,7 @@ describe("OxenVideoGenerator", () => {
   });
 
   it("a generation that fails at run time with a parameter error is terminal and carries the vendor's error_message, and is not resubmitted", async () => {
-    const wire = createOxenWireFake();
+    const wire = createOxenWireFake({ facts: FAKE_FACTS });
     wire.failNextRun("resolution 8k is not one of 480p, 720p, 1080p, 4k");
     const adapter = generator(wire);
     const submission = await granted(() => adapter.submit(MODEL, request(), OPERATION_ID));
@@ -182,7 +185,7 @@ describe("OxenVideoGenerator", () => {
   });
 
   it("cancel sends DELETE for the generation and reports a failed cancel instead of swallowing it", async () => {
-    const wire = createOxenWireFake();
+    const wire = createOxenWireFake({ facts: FAKE_FACTS });
     const adapter = generator(wire);
     const submission = await granted(() => adapter.submit(MODEL, request(), OPERATION_ID));
     await granted(() => adapter.cancel(submission.providerJobId));
@@ -197,8 +200,9 @@ describe("OxenVideoGenerator", () => {
   });
 
   it("a request without the credential is refused by the fake and surfaces as an authentication error from the adapter", async () => {
-    const wire = createOxenWireFake();
+    const wire = createOxenWireFake({ facts: FAKE_FACTS });
     const adapter = new OxenVideoGenerator({
+      facts: FACTS,
       apiKey: "wrong-key",
       targetRepo: TARGET_REPO,
       fetchFn: wire.fetch,
@@ -212,22 +216,22 @@ describe("OxenVideoGenerator", () => {
   });
 
   it("the descriptor offers only the documented first-frame models, and every row matches the facts file's model count", () => {
-    expect(OXEN_VIDEO_DESCRIPTOR.models.length).toBe(OXEN_VIDEO_MODEL_FACTS.length);
+    expect(OXEN_VIDEO_DESCRIPTOR.models.length).toBe(FACTS.length);
     expect(OXEN_VIDEO_DESCRIPTOR.models).toContain(MODEL);
     expect(OXEN_VIDEO_DESCRIPTOR.models).not.toContain("wan-v2-7-reference-to-video");
     expect(OXEN_VIDEO_DESCRIPTOR.credential).toEqual({ envVar: "OXEN_API_KEY", required: true });
   });
 
   it("the registry lists the Oxen descriptor and resolves its models", () => {
-    const registry = createDefaultRegistry();
+    const registry = createDefaultRegistry({ oxenFacts: FACTS });
     expect(registry.getProvider("oxen-video")).toEqual(OXEN_VIDEO_DESCRIPTOR);
     expect(registry.getProviderForModel(MODEL)?.id).toBe("oxen-video");
     expect(registry.getProviderForModel("wan-v2-7-reference-to-video")).toBeUndefined();
   });
 
   it("refuses a submission that would be unsafe under preparation-only mode, before any request", async () => {
-    const wire = createOxenWireFake();
-    const prepared = new OxenVideoGenerator({ credentialMode: "prepare", targetRepo: TARGET_REPO, resolveAssetUrl: async () => START_URL });
+    const wire = createOxenWireFake({ facts: FAKE_FACTS });
+    const prepared = new OxenVideoGenerator({ facts: FACTS, credentialMode: "prepare", targetRepo: TARGET_REPO, resolveAssetUrl: async () => START_URL });
     const error = await granted(() => prepared.submit(MODEL, request(), OPERATION_ID)).catch((caught: unknown) => caught);
     expect((error as OxenError).code).toBe("PREPARATION_ONLY");
     expect(wire.requests.length).toBe(0);

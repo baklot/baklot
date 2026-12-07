@@ -1,5 +1,6 @@
+import { loadStudioPack } from "./pack/load.ts";
 import { OPERATION_CLASSES, owningStation, type OperationClass } from "../../../../core/src/operation-classes.ts";
-import { categoryOfClass, PROVIDER_CATEGORIES, PROVIDER_RECORDS, type StudioCategoryId } from "../../../../core/src/provider-records.ts";
+import { categoryOfClass, type StudioCategoryId } from "../../../../core/src/provider-records.ts";
 import { productionBudgetPath, stationBudgetPath, type Budget } from "../budget-state.ts";
 import { readOperationLedger, type OperationLedgerLayer } from "../operation-ledger.ts";
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Production, type StateDatabase } from "../production-state.ts";
@@ -145,7 +146,7 @@ export function studioRunWhat(row: LedgerRow): string {
  return `${operationClass === null ? "Not recorded" : OPERATION_CLASSES[operationClass].job} · ${stage?.label ?? "Not recorded"}`;
 }
 export function studioProviderName(provider: string): string {
- return PROVIDER_RECORDS[provider]?.name ?? "Not recorded";
+ return loadStudioPack().code.providerData.records[provider]?.name ?? "Not recorded";
 }
 
 async function stageSpendFrom(db: StateDatabase, address: StudioAddress, stageId: StageId, rows: readonly LedgerRow[]): Promise<Figures & { limitMicros: number | null }> {
@@ -161,7 +162,7 @@ function categoryRows(rows: readonly LedgerRow[], headline: Figures): { rows: St
   const category = categoryOfClass(operationClass);
   amounts.set(category, add(amounts.get(category) ?? { spentMicros: 0, reservedMicros: 0 }, row));
  }
- const result: StudioCategorySpendRow[] = PROVIDER_CATEGORIES.flatMap(({ id, label }) => {
+ const result: StudioCategorySpendRow[] = loadStudioPack().code.providerData.categories.flatMap(({ id, label }) => {
   const amount = amounts.get(id);
   return amount === undefined || !nonzero(amount) ? [] : [{ category: id, label, ...figures(amount.spentMicros, amount.reservedMicros) }];
  });

@@ -1,3 +1,4 @@
+import { loadStudioPack } from "../../../packages/pipeline/src/hosted/studio/pack/load.ts";
 import { lookupTextModelFacts, type TextModelFacts, type TextProvider } from "../../../packages/providers/src/text-model-facts.ts";
 
 /** The providers whose models the studio reads with. */
@@ -12,6 +13,6 @@ export function textProviderOf(provider: string): provider is TextProvider {
  */
 export function textModelFactsOf(provider: string, model: string): TextModelFacts | null {
  if (!textProviderOf(provider)) return null;
- const result = lookupTextModelFacts(provider, model);
+ const result = lookupTextModelFacts(provider, model, loadStudioPack().code.providerData.text);
  return result.ok ? result.facts : null;
 }

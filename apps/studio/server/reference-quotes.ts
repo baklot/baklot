@@ -1,8 +1,9 @@
+import { loadStudioPack } from "../../../packages/pipeline/src/hosted/studio/pack/load.ts";
 import { quoteFromRate, SERVICE_CAPABILITY } from "../../../packages/cli/src/studio/quote-source.ts";
 import type { CatalogEntry, FactSource } from "../../../packages/core/src/provider-catalog-entry.ts";
 import { studioRouteFor } from "../../../packages/core/src/provider-endpoints.ts";
 import type { OperationClass } from "../../../packages/core/src/operation-classes.ts";
-import { categoryOfClass, PROVIDER_CATEGORIES } from "../../../packages/core/src/provider-records.ts";
+import { categoryOfClass } from "../../../packages/core/src/provider-records.ts";
 import { StateConflict } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { TariffRepository } from "../../../packages/pipeline/src/hosted/tariff-state.ts";
 import type { StudioGenerationRequest, StudioInputRef, StudioMediaRequest } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
@@ -17,7 +18,8 @@ function sourceOf(source: FactSource): StudioReferenceSource {
 
 /** Only fields consumed by quoteFromRate matter. No request leaves this process. */
 function referenceRequest(entry: CatalogEntry, cls: OperationClass): StudioGenerationRequest | StudioMediaRequest | null {
- const job = PROVIDER_CATEGORIES.find((category) => category.id === categoryOfClass(cls))!.referenceJob;
+ const job = loadStudioPack().code.providerData.categories.find((category) => category.id === categoryOfClass(cls))?.referenceJob;
+ if (job === undefined) return null;
  const common = { schemaVersion: 1 as const, operationClass: cls, provider: entry.provider, model: entry.model };
  const input: StudioInputRef = { artifactId: "reference", revision: 1, digest: "reference", mediaType: "video/mp4", durationSeconds: job.seconds ?? null };
  switch (cls) {
@@ -55,8 +57,8 @@ export function studioReferenceQuotes(deps: StudioServerDeps, accountId: string)
    }
    if (categoryOfClass(operationClass) === "language") {
     const facts = textModelFactsOf(entry.provider, entry.model);
-    const job = PROVIDER_CATEGORIES.find((category) => category.id === "language")!.referenceJob;
-    if (facts === null || job.inputTokens === undefined || job.outputTokens === undefined) return none();
+    const job = loadStudioPack().code.providerData.categories.find((category) => category.id === "language")?.referenceJob;
+    if (facts === null || job?.inputTokens === undefined || job.outputTokens === undefined) return none();
     const maximum = interpretationQuote(facts, { countedInput: job.inputTokens, outputCap: job.outputTokens, today: new Date(deps.clock.now()).toISOString().slice(0, 10) });
     if (maximum === null || maximum < 1) return none();
     return { ...common, basis: "token_rate", maximumMicroUsd: maximum, source: { label: facts.rateSource.url, url: facts.rateSource.url, observedAt: facts.rateSource.observedAt } };

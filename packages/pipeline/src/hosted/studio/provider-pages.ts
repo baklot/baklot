@@ -1,6 +1,7 @@
+import { loadStudioPack } from "./pack/load.ts";
 import type { CatalogEntry, Fact, ModelCapability } from "../../../../core/src/provider-catalog-entry.ts";
 import { OPERATION_CLASSES, type OperationClass } from "../../../../core/src/operation-classes.ts";
-import { categoryOfClass, PROVIDER_CATEGORIES, PROVIDER_RECORDS, type StudioCategoryId } from "../../../../core/src/provider-records.ts";
+import { categoryOfClass, type StudioCategoryId } from "../../../../core/src/provider-records.ts";
 import { studioRouteFor } from "../../../../core/src/provider-endpoints.ts";
 import { selectProvider, type CredentialState, type ProviderSelection, type SelectionInput } from "../../../../core/src/provider-selection.ts";
 import { hostedCredentialDocumentId } from "../credential-identity.ts";
@@ -10,7 +11,7 @@ import { readProviderProbe, probeCredentialState } from "./probe-record.ts";
 import { studioClassHold } from "./class-holds.ts";
 import { studioDayMonth, studioMoney } from "./stage-view.ts";
 import { studioAccountSpend, type StudioAccountSpend } from "./spend.ts";
-import { AFFILIATE_LINKS, type AffiliateLink } from "../../../../core/src/affiliate-links.ts";
+import { type AffiliateLink } from "../../../../core/src/affiliate-links.ts";
 import { probeDestinationOf } from "../../../../core/src/provider-probes.ts";
 import { STUDIO_KEY_PROVIDERS } from "../../../../core/src/provider-endpoints.ts";
 import { KIE_SHOT_VIDEO_MODEL } from "../../../../core/src/kie-request-shape.ts";
@@ -283,12 +284,13 @@ const CAPABILITY_LABELS: Readonly<Record<ModelCapability, string>> = {
  readsImages: "Looks at pictures", readsVideo: "Watches video", readsAudio: "Listens to sound", structuredOutput: "Answers in a form the studio can check",
 };
 
-const providerName = (id: string): string => PROVIDER_RECORDS[id]?.name ?? id;
+const providerName = (id: string): string => loadStudioPack().code.providerData.records[id]?.name ?? id;
 const identityOf = (entry: CatalogEntry): string | null => "value" in entry.identity ? entry.identity.value.id : null;
 const commercialOf = (entry: CatalogEntry): StudioModelRow["commercial"] =>
  "value" in entry.licence.commercialUse ? entry.licence.commercialUse.value === "allowed" ? "Allowed" : "Not allowed" : "Not cleared";
 function comparisonLine(category: StudioCategoryId): string {
- return `The studio picks from the prices quoted when the work runs. Listed prices are compared on ${PROVIDER_CATEGORIES.find((item) => item.id === category)!.referenceWords}.`;
+ const reference = loadStudioPack().code.providerData.categories.find((item) => item.id === category)?.referenceWords;
+ return reference === undefined ? "No reference job is configured." : `The studio picks from the prices quoted when the work runs. Listed prices are compared on ${reference}.`;
 }
 function commercialLine(entry: CatalogEntry): string {
  const fact = entry.licence.commercialUse;
@@ -381,7 +383,7 @@ function alsoOfferedByLineOf(names: readonly string[]): string | null {
 function modelRow(entry: CatalogEntry, catalog: ProviderCatalog, credentials: readonly CredentialState[], options: StudioProviderPageOptions): StudioModelRow {
  const cls = options.operationClass && entry.operationClasses.includes(options.operationClass) ? options.operationClass : entry.operationClasses[0]!;
  const category = categoryOfClass(cls);
- const categoryRecord = PROVIDER_CATEGORIES.find((item) => item.id === category)!;
+ const categoryRecord = loadStudioPack().code.providerData.categories.find((item) => item.id === category);
  const stands = studioEstimateSelection(catalog, credentials, entry.operationClasses, options.use === undefined ? options.commercial ?? true : options.use === "commercial", new Date(options.now ?? Date.now()).toISOString().slice(0, 10), options);
  const routed = entry.operationClasses.some((item) => {
   const hold = options.holdOf?.(entry.provider, item);
@@ -397,7 +399,7 @@ function modelRow(entry: CatalogEntry, catalog: ProviderCatalog, credentials: re
  const alsoOfferedBy = identity === null ? [] : catalog.entries.filter((other) => identityOf(other) === identity && other.provider !== entry.provider).map((other) => ({ provider: other.provider, providerName: providerName(other.provider) }));
  return {
   provider: entry.provider, providerName: providerName(entry.provider), model: entry.model, name: entry.name, path: `/account/providers/${encodeURIComponent(entry.provider)}/models/${encodeURIComponent(entry.model)}`, category, status, statusStamp,
-  facts: categoryRecord.facts.map((cap) => ({ phrase: CAPABILITY_LABELS[cap], value: !("value" in entry.capabilities[cap]) ? "Not confirmed" : entry.capabilities[cap].value ? "Yes" : "No" })),
+  facts: (categoryRecord?.facts ?? []).map((cap) => ({ phrase: CAPABILITY_LABELS[cap], value: !("value" in entry.capabilities[cap]) ? "Not confirmed" : entry.capabilities[cap].value ? "Yes" : "No" })),
   listed: listedRate(entry), referenceMicros: studioListedJobPrice(entry, cls).micros, commercial: commercialOf(entry),
   standing: stands.map((stand) => jobStanding(entry, stand, catalog, options)),
   language: category === "language" ? languageSummary(entry) : null,
@@ -417,7 +419,8 @@ export async function studioModelPageView(
  const operationClass = options.operationClass ?? entry.operationClasses[0];
  if (operationClass === undefined || !entry.operationClasses.includes(operationClass)) return null;
  const categoryId = categoryOfClass(operationClass);
- const category = PROVIDER_CATEGORIES.find((item) => item.id === categoryId)!;
+ const category = loadStudioPack().code.providerData.categories.find((item) => item.id === categoryId);
+ if (category === undefined) return null;
  const identity = identityOf(entry);
  const offers = identity === null ? [entry] : catalog.entries.filter((item) => identityOf(item) === identity);
  const credentials = await credentialsFor(db, accountId, offers.map((item) => item.provider));
@@ -433,7 +436,7 @@ export async function studioModelPageView(
  const chosen = selection?.status === "selected" ? selection.chosen : null;
  const selectedResult = selection?.status === "selected" ? selection.considered.find((item) =>
   item.provider === selection.chosen.provider && item.model === selection.chosen.model) : undefined;
- const providerName = (id: string) => PROVIDER_RECORDS[id]?.name ?? id;
+ const providerName = (id: string) => loadStudioPack().code.providerData.records[id]?.name ?? id;
  const rows = offers.map((item): StudioModelOffer => {
   const key = credentials.find((state) => state.provider === item.provider)?.state ?? "missing";
   const eligible = standing.eligibility.status === "refused" ? undefined : standing.eligibility.considered.find((candidate) => candidate.provider === item.provider && candidate.model === item.model);
@@ -516,8 +519,13 @@ async function keyState(db: StateDatabase, accountId: string, provider: string, 
 export async function studioProvidersView(db: StateDatabase, accountId: string, category: StudioCategoryId, options: StudioProviderPageOptions = {}): Promise<StudioProvidersView> {
  options = { ...options, draft: options.draft ?? "any" };
  const catalog = options.catalog ?? loadProviderCatalog();
- const selected = PROVIDER_CATEGORIES.find((item) => item.id === category);
- if (selected === undefined) throw new Error("unknown provider category");
+ const selected = loadStudioPack().code.providerData.categories.find((item) => item.id === category);
+ if (selected === undefined) return {
+  spend: await studioAccountSpend(db, accountId, options.now ?? Date.now(), options.timeZone),
+  categories: [],
+  category: { id: category, label: category, sentence: "No provider catalog is configured.", referenceJob: "No reference job configured." },
+  picks: [], pickLines: [], comparison: "No reference job is configured.", providers: [],
+ };
  const entries = catalog.entries.filter((entry) => entry.operationClasses.some((cls) => categoryOfClass(cls) === category));
  const credentials = await credentialsFor(db, accountId, catalog.entries.map((entry) => entry.provider));
  const classes = [...new Set(entries.flatMap((entry) => entry.operationClasses).filter((cls) => categoryOfClass(cls) === category))];
@@ -539,7 +547,7 @@ export async function studioProvidersView(db: StateDatabase, accountId: string, 
   return eligible.length === 0 ? `For ${lower}, nothing the studio can use is set up yet.` : `For ${lower}, the studio asks for a quote when the work runs: its listed prices cannot be compared.`;
  });
  const providers = await Promise.all([...new Set(entries.map((entry) => entry.provider))].map(async (id) => {
-  const record = PROVIDER_RECORDS[id]!;
+  const record = loadStudioPack().code.providerData.records[id]!;
   const models = entries.filter((entry) => entry.provider === id).map((entry) => modelRow(entry, catalog, credentials, { ...options, operationClass: entry.operationClasses.find((cls) => categoryOfClass(cls) === category)! }));
   const retired = models.filter((row) => row.status.startsWith("Retired.")).length;
   const used = models.filter((row) => row.status.startsWith("The studio uses this")).length;
@@ -558,21 +566,21 @@ export async function studioProvidersView(db: StateDatabase, accountId: string, 
   return { line, links: [{ text: entry.name, path: `/account/providers/${encodeURIComponent(entry.provider)}/models/${encodeURIComponent(entry.model)}` }, { text: providerName(entry.provider), path: `/account/providers/${encodeURIComponent(entry.provider)}` }] };
  });
  return {
-  spend: await studioAccountSpend(db, accountId, options.now ?? Date.now(), options.timeZone), categories: PROVIDER_CATEGORIES.map(({ id, label }) => ({ id, label })),
+  spend: await studioAccountSpend(db, accountId, options.now ?? Date.now(), options.timeZone), categories: loadStudioPack().code.providerData.categories.map(({ id, label }) => ({ id, label })),
   category: { id: selected.id, label: selected.label, sentence: selected.sentence, referenceJob: selected.referenceWords }, picks, pickLines, comparison: comparisonLine(category), providers
  };
 }
 
 export async function studioProviderPageView(db: StateDatabase, accountId: string, provider: string, options: StudioProviderPageOptions = {}): Promise<StudioProviderPageView | null> {
  options = { ...options, draft: options.draft ?? "any" };
- const record = PROVIDER_RECORDS[provider];
+ const record = loadStudioPack().code.providerData.records[provider];
  if (record === undefined) return null;
  const catalog = options.catalog ?? loadProviderCatalog();
  const entries = catalog.entries.filter((entry) => entry.provider === provider);
  if (options.quotes !== undefined) options = { ...options, referenceQuotes: await studioReferenceQuotesFor(catalog, [...new Set(entries.flatMap((item) => item.operationClasses))], options.quotes) };
  const credentials = await credentialsFor(db, accountId, catalog.entries.map((entry) => entry.provider));
  const key = await keyState(db, accountId, provider, options.timeZone ?? "UTC");
- const affiliate = (options.affiliates ?? AFFILIATE_LINKS)[provider];
+ const affiliate = (options.affiliates ?? loadStudioPack().code.providerData.affiliates)[provider];
  const href = affiliate?.link ?? ("value" in record.signUp ? record.signUp.value : null);
  const signUp = key.routed && key.stamp === "Not saved" && href !== null ? { href, referral: affiliate != null, disclosure: affiliate == null ? null : "Baklot may earn a referral fee if you sign up through this link. It never changes which model the studio picks.", attribution: affiliate?.attribution ?? null, question: `No ${record.name} account yet?`, text: `Get a key from ${record.name}` } : null;
  const trainingFact = entries.map((entry) => entry.licence.inputTraining).find((fact) => fact !== undefined && "value" in fact);
@@ -587,7 +595,7 @@ export async function studioProviderPageView(db: StateDatabase, accountId: strin
  return {
   id: provider, name: record.name, summary: record.summary, key, signUp, training,
   spend: { ...monthSpend, monthLabel: `Spent with ${record.name} this month` },
-  categories: PROVIDER_CATEGORIES.flatMap(({ id, label }) => {
+  categories: loadStudioPack().code.providerData.categories.flatMap(({ id, label }) => {
    const models = entries.filter((entry) => entry.operationClasses.some((cls) => categoryOfClass(cls) === id)).map((entry) => modelRow(entry, catalog, credentials, { ...options, operationClass: entry.operationClasses.find((cls) => categoryOfClass(cls) === id)! }));
    return models.length === 0 ? [] : [{ id, label, models }];
   }), ...sourceDetails(entries, options.timeZone ?? "UTC")

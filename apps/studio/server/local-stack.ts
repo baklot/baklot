@@ -136,6 +136,8 @@ export interface StudioLocalStackOptions {
   readonly recordings?: "open";
   /** The operator public key attestations are verified against. Without it no attestation opens a hold, as in a deployed process. */
   readonly holdAttestationPublicKey?: string;
+  readonly holdWriterInventory?: StudioServerDeps["holdWriterInventory"];
+  readonly holdAttestationSecretName?: string;
   /** Addresses allowed to sign in (STUDIO_ACCOUNTS). */
   readonly accounts?: readonly string[];
   /** In-process wire fakes, each serving one vendor host. */
@@ -233,6 +235,8 @@ export async function startStudioLocalStack(options: StudioLocalStackOptions = {
       databaseIdentity: STUDIO_LOCAL_DATABASE_IDENTITY,
       ...(options.testOnlySimulatedHoldWriterCutover === undefined ? {} : { testOnlySimulatedHoldWriterCutover: options.testOnlySimulatedHoldWriterCutover }),
       ...(options.holdAttestationPublicKey === undefined ? {} : { holdAttestationPublicKey: options.holdAttestationPublicKey }),
+      ...(options.holdWriterInventory === undefined ? {} : { holdWriterInventory: options.holdWriterInventory }),
+      ...(options.holdAttestationSecretName === undefined ? {} : { holdAttestationSecretName: options.holdAttestationSecretName }),
       clock: options.clock ?? { now: () => Date.now() },
       vendorFetch: guard.fetch,
       ...(sweeper === undefined ? {} : { sweeperEmail: sweeper.email, studioAccountsPage: (after, limit) => localAccountsPage(db, options.accounts ?? [], after, limit) }),

@@ -14,6 +14,12 @@ import type { SemanticGate } from "../../../../../core/src/ports.ts";
 import type { TwelveLabsClient } from "../../../../../providers/src/twelvelabs.ts";
 import type { StudioRenderJob } from "../../../../../core/src/studio/render-job.ts";
 import type { StudioToolCommand } from "../../../../../core/src/studio/tool-command.ts";
+import { z } from "zod";
+import { validateProviderRecords, validateProviderCategories, type ProviderRecord, type ProviderCategory } from "../../../../../core/src/provider-records.ts";
+import { validateAffiliateLinks, type AffiliateLink } from "../../../../../core/src/affiliate-links.ts";
+import type { TextModelDocument } from "../../../../../providers/src/text-model-facts.ts";
+import type { TextModelSource } from "../../../../../providers/src/text-model-source.ts";
+import type { OxenPricedModelFacts } from "../../../../../providers/src/oxen-video.ts";
 
 export const ENGINE_REFERENCED_TECHNIQUES: readonly string[] = [
  "speak-a-line", "compose-the-intro", "turntable", "grade-with-a-filter",
@@ -71,6 +77,14 @@ export interface StudioPackManifest {
  readonly instruments: Readonly<Record<string, { readonly module: string; readonly worker?: string }>>;
 }
 
+export interface StudioProviderData {
+ readonly records: Readonly<Record<string, ProviderRecord>>;
+ readonly categories: readonly ProviderCategory[];
+ readonly affiliates: Readonly<Record<string, AffiliateLink | null>>;
+ readonly oxen: readonly OxenPricedModelFacts[];
+ readonly text: { readonly candidates: readonly TextModelDocument[]; readonly sources: Readonly<Record<string, TextModelSource>> };
+}
+
 export interface StudioPackCode {
  readonly instruments: StudioInstrumentRegistry;
  readonly techniques: Readonly<Record<string, StudioTechniqueImplementation>>;
@@ -83,6 +97,7 @@ export interface StudioPackCode {
  readonly inspectionSkips: Readonly<Record<string, Readonly<Record<string, SkipRule>>>>;
  readonly decoder: Readonly<Record<string, StudioDecoderOperation>>;
  readonly render: Readonly<Record<string, StudioRenderCommand>>;
+ readonly providerData: StudioProviderData;
  readonly review: { readonly rubric: StudioReviewRubric | null; readonly semanticGate: StudioSemanticGatePolicy | null };
 }
 
@@ -152,6 +167,14 @@ function validatePackCode(code: Record<string, unknown>, root: string | undefine
  }
  if (!record(code.inspectionSkips)) throw new StudioPackInvalidError("inspection skips are missing");
  if (!record(code.review) || !("rubric" in code.review) || !("semanticGate" in code.review)) throw new StudioPackInvalidError("review policy is missing");
+ if (!record(code.providerData)) throw new StudioPackInvalidError("provider data is missing");
+ const providers = code.providerData;
+ if (!validateProviderRecords({ schemaVersion: 1, providers: providers.records }).valid) throw new StudioPackInvalidError("provider records are invalid");
+ if (!validateAffiliateLinks({ schemaVersion: 1, links: providers.affiliates }).valid) throw new StudioPackInvalidError("affiliate links are invalid");
+ if (!Array.isArray(providers.categories) || (providers.categories.length > 0 && !validateProviderCategories({ schemaVersion: 1, categories: providers.categories }).valid)) throw new StudioPackInvalidError("provider categories are invalid");
+ const oxen = z.array(z.object({ id: z.string().min(1), minSeconds: z.number().positive(), maxSeconds: z.number().positive(), resolutions: z.array(z.string()).nullable(), seedParameter: z.boolean(), costPerSecond: z.number().nonnegative(), costPerSecondByResolution: z.record(z.string(), z.number().nonnegative()).nullable() }).strict().refine(item => item.maxSeconds >= item.minSeconds));
+ const text = z.object({ candidates: z.array(z.object({ provider: z.enum(["openai", "gemini"]), model: z.string().min(1), page: z.string().url(), rates: z.string().url().optional(), guide: z.string().url() }).strict()), sources: z.record(z.string(), z.object({ url: z.string().url(), sha256: z.string(), observedAt: z.string(), text: z.string() }).strict()) }).strict();
+ if (!oxen.safeParse(providers.oxen).success || !text.safeParse(providers.text).success) throw new StudioPackInvalidError("provider model facts are invalid");
  if (code.review.semanticGate !== null && (!record(code.review.semanticGate) || typeof code.review.semanticGate.createGate !== "function")) throw new StudioPackInvalidError("semantic gate factory is invalid");
  if (!record(code.render)) throw new StudioPackInvalidError("render commands are missing");
  if (root === undefined) throw new StudioPackInvalidError("pack root is missing");

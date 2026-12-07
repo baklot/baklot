@@ -1,8 +1,9 @@
+import { loadStudioPack } from "./pack/load.ts";
 import { hostedProductionPath } from "../production-state.ts";
 import { productionBudgetPath, stationBudgetPath } from "../budget-state.ts";
 import { operationClassSettingsPath } from "../operation-class-settings.ts";
 import { creativeStationSchema } from "../../../../core/src/studio/common.ts";
-import { PROVIDER_RECORDS } from "../../../../core/src/provider-records.ts";
+
 import { hostedCredentialDocumentId } from "../credential-identity.ts";
 import { providerProbePath } from "./probe-record.ts";
 import { agentExecutorPath } from "./agent-records.ts";
@@ -30,7 +31,7 @@ export async function studioPriceFence(reader: StudioReader, address: StudioAddr
       const station = await reader.get<{ readonly limitMicros?: unknown } | null>(stationBudgetPath(address.accountId, address.productionId, stationId));
       return [stationId, station?.limitMicros ?? null] as const;
     })),
-    Promise.all(Object.keys(PROVIDER_RECORDS).sort().map(async (provider) => {
+    Promise.all(Object.keys(loadStudioPack().code.providerData.records).sort().map(async (provider) => {
       const credential = await reader.get<{ readonly schema?: unknown; readonly revision?: unknown; readonly state?: unknown } | null>(`providerCredentials/${hostedCredentialDocumentId(address.accountId, provider)}`);
       const probe = await reader.get<{ readonly credentialRevision?: unknown; readonly result?: unknown } | null>(providerProbePath(address.accountId, provider));
       return [provider, credential?.schema ?? null, credential?.revision ?? null, credential?.state ?? null, probe?.credentialRevision ?? null, probe?.result ?? null] as const;
