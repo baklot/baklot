@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "stage": "takes",
+  "make": null,
+  "revise": null,
+  "reads": [
+    {
+      "role": "picture-reviewer",
+      "medium": "text",
+      "task": "Review the takes stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}

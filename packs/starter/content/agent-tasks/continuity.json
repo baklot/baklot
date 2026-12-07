@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "stage": "continuity",
+  "make": null,
+  "revise": null,
+  "reads": [
+    {
+      "role": "continuity",
+      "medium": "text",
+      "task": "Review the continuity stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "id": "fit-music-to-picture",
+  "name": "fit music to picture",
+  "sentence": "Apply fit music to picture to the selected production.",
+  "kind": "tools_only",
+  "steps": [
+    {
+      "does": "Carry out fit music to picture.",
+      "tool": null,
+      "command": null,
+      "operationClass": null,
+      "person": false
+    }
+  ],
+  "guarantees": [
+    {
+      "id": "music-fits-picture",
+      "checkedBy": {
+        "kind": "instrument",
+        "id": "starter-fit-music-to-picture"
+      }
+    }
+  ],
+  "inputs": [],
+  "stages": [
+    "cut",
+    "picture",
+    "mix"
+  ],
+  "neverFor": [],
+  "owner": "l-edit",
+  "implementation": {
+    "module": "checks/techniques/fit-music-to-picture.ts",
+    "export": "run",
+    "asks": [
+      "fit-music-to-picture"
+    ]
+  }
+}

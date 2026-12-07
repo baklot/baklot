@@ -1,0 +1,69 @@
+{
+  "schemaVersion": 1,
+  "guarantees": {
+    "still-approved-first": {
+      "says": "The still approved first requirement applies.",
+      "check": "Check the recorded evidence for this requirement."
+    },
+    "starts-on-still": {
+      "says": "The starts on still requirement applies.",
+      "check": "Check the recorded evidence for this requirement."
+    },
+    "product-shape-exact": {
+      "says": "The product shape exact requirement applies.",
+      "check": "Check the recorded evidence for this requirement."
+    },
+    "product-pixels-unchanged": {
+      "says": "The product pixels unchanged requirement applies.",
+      "check": "Check the recorded evidence for this requirement."
+    },
+    "mark-exact": {
+      "says": "The mark exact requirement applies.",
+      "check": "Check the recorded evidence for this requirement."
+    },
+    "loop-seamless": {
+      "says": "The loop seamless requirement applies.",
+      "check": "Check the recorded evidence for this requirement."
+    },
+    "lines-land-on-shots": {
+      "says": "The lines land on shots requirement applies.",
+      "check": "Check the recorded evidence for this requirement."
+    },
+    "music-fits-picture": {
+      "says": "The music fits picture requirement applies.",
+      "check": "Check the recorded evidence for this requirement."
+    },
+    "edit-stays-in-place": {
+      "says": "The edit stays in place requirement applies.",
+      "check": "Check the recorded evidence for this requirement."
+    },
+    "same-every-episode": {
+      "says": "The same every episode requirement applies.",
+      "check": "Check the recorded evidence for this requirement."
+    },
+    "one-filter-every-shot": {
+      "says": "The one filter every shot requirement applies.",
+      "check": "Check the recorded evidence for this requirement."
+    },
+    "speech-matches-line": {
+      "says": "The speech matches line requirement applies.",
+      "check": "Check the recorded evidence for this requirement."
+    },
+    "model-size-measured": {
+      "says": "The model size measured requirement applies.",
+      "check": "Check the recorded evidence for this requirement."
+    },
+    "operation-exact": {
+      "says": "The operation exact requirement applies.",
+      "check": "Check the recorded evidence for this requirement."
+    },
+    "sketch-per-shot": {
+      "says": "The sketch per shot requirement applies.",
+      "check": "Check the recorded evidence for this requirement."
+    },
+    "sketch-keeps-the-look": {
+      "says": "The sketch keeps the look requirement applies.",
+      "check": "Check the recorded evidence for this requirement."
+    }
+  }
+}

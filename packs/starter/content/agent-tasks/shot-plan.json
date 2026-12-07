@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "stage": "shot-plan",
+  "make": {
+    "role": "art-director",
+    "returns": "document",
+    "targets": [
+      "shot-contract/*"
+    ],
+    "task": "Complete the shot list stage using its inputs and stated requirements.",
+    "maxOutputTokens": 2048,
+    "enabled": true,
+    "gate": false
+  },
+  "revise": null,
+  "reads": [
+    {
+      "role": "continuity",
+      "medium": "text",
+      "task": "Review the shot list stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ],
+  "media": {
+    "audio": {
+      "make": {
+        "role": "producer",
+        "returns": "document",
+        "targets": [
+          "recording-plan"
+        ],
+        "task": "Complete the shot list stage using its inputs and stated requirements.",
+        "maxOutputTokens": 2048,
+        "enabled": true,
+        "gate": false
+      },
+      "revise": null,
+      "reads": [
+        {
+          "role": "producer",
+          "medium": "text",
+          "task": "Review the shot list stage against its inputs and requirements.",
+          "maxOutputTokens": 2048,
+          "enabled": true,
+          "gate": false
+        }
+      ]
+    }
+  }
+}

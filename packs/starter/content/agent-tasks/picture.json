@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "stage": "picture",
+  "make": {
+    "role": "colorist",
+    "returns": "document",
+    "targets": [
+      "picture-treatment"
+    ],
+    "task": "Complete the color stage using its inputs and stated requirements.",
+    "maxOutputTokens": 2048,
+    "enabled": true,
+    "gate": false
+  },
+  "revise": null,
+  "reads": [
+    {
+      "role": "art-director",
+      "medium": "text",
+      "task": "Review the color stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}

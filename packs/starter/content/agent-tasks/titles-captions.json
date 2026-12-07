@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "stage": "titles-captions",
+  "make": {
+    "role": "caption",
+    "returns": "document",
+    "targets": [
+      "titles",
+      "captions"
+    ],
+    "task": "Complete the titles & captions stage using its inputs and stated requirements.",
+    "maxOutputTokens": 2048,
+    "enabled": true,
+    "gate": false
+  },
+  "revise": null,
+  "reads": [
+    {
+      "role": "voice-director",
+      "medium": "text",
+      "task": "Review the titles & captions stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}

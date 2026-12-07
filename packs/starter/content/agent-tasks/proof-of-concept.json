@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "stage": "proof-of-concept",
+  "make": null,
+  "revise": null,
+  "reads": [
+    {
+      "role": "art-director",
+      "medium": "text",
+      "task": "Review the proof of concept stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}

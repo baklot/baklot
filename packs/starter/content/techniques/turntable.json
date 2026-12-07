@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "turntable",
+  "name": "turntable",
+  "sentence": "Apply turntable to the selected production.",
+  "kind": "tools_only",
+  "steps": [
+    {
+      "does": "Carry out turntable.",
+      "tool": null,
+      "command": null,
+      "operationClass": null,
+      "person": false
+    }
+  ],
+  "guarantees": [],
+  "inputs": [],
+  "stages": [
+    "cut",
+    "picture",
+    "mix"
+  ],
+  "neverFor": [],
+  "owner": "l-edit",
+  "implementation": null
+}

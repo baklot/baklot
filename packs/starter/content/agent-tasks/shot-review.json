@@ -1,0 +1,24 @@
+{
+  "schemaVersion": 1,
+  "stage": "shot-review",
+  "make": {
+    "role": "picture-reviewer",
+    "returns": "read",
+    "targets": [],
+    "task": "Complete the shot review stage using its inputs and stated requirements.",
+    "maxOutputTokens": 2048,
+    "enabled": true,
+    "gate": false
+  },
+  "revise": null,
+  "reads": [
+    {
+      "role": "picture-reviewer",
+      "medium": "text",
+      "task": "Review the shot review stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}

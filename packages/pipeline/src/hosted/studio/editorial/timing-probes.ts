@@ -2,7 +2,7 @@ import type { StudioEditorialMediaFacts } from "../../../../../core/src/studio/e
 import type { StudioTechniqueRun } from "../../../../../core/src/studio/technique-run.ts";
 import type { StudioRuntime } from "../contract.ts";
 import type { StudioAddress } from "../controller-core.ts";
-import type { StudioTimingSheet } from "../techniques/time-cut-to-narration.ts";
+import type { StudioTimingSheet } from "./timing.ts";
 import { readEditorialRender } from "./render-read.ts";
 
 /** Preserve the worker's recorded probe argv and the exact facts used by the timing sheet. */

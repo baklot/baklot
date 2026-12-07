@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "stage": "directions",
+  "make": {
+    "role": "art-director",
+    "returns": "document",
+    "targets": [
+      "directions"
+    ],
+    "task": "Complete the creative directions stage using its inputs and stated requirements.",
+    "maxOutputTokens": 2048,
+    "enabled": true,
+    "gate": false
+  },
+  "revise": null,
+  "reads": [
+    {
+      "role": "art-director",
+      "medium": "text",
+      "task": "Review the creative directions stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}
