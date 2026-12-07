@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
@@ -571,7 +572,7 @@ describe("a call recorded by the engine", () => {
     await seedStudioStarter(db, where, owner, { clock });
     await ensureStudioTitle(db, where, "A production");
     const rt = {
-      db: live, agentReadiness: fixedAgentReadiness(), interpreter: null, isProven: createIsProvenFromRegistry(loadControlsRegistry()),
+      db: live, agentReadiness: fixedAgentReadiness(), interpreter: null, isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())),
       clock, leaseMs: 60_000, maxClockSkewMs: 1_000,
     } as StudioRuntime;
     const view = await readStudioStageCallView(rt, where, owner, "brief", viewOptions);

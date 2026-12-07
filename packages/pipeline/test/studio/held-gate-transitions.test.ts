@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 /**
  * #283 at the transitions: a held gate that has never run does not stop work the owner already authorized, and every other outstanding
  * action still does. The decision functions are pinned by held-inert-gate.test.ts; these tests drive a held gate through the real
@@ -30,7 +31,7 @@ const PERSON = { kind: "person" as const, accountId: ACCOUNT };
 const START_MS = Date.UTC(2026, 10, 24, 9);
 const SKEW_MS = 1_000;
 const LEASE_MS = 60_000;
-const isProven = createIsProvenFromRegistry(loadControlsRegistry());
+const isProven = createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir()));
 let now = START_MS;
 const clock = () => now;
 const RUNTIME: StudioAdvanceRuntime = { isProven, clock, leaseMs: LEASE_MS, maxClockSkewMs: SKEW_MS };

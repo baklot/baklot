@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -19,7 +20,7 @@ const ACCOUNT = "acct_facade_owner";
 const OWNER: StudioPerson = { kind: "person", accountId: ACCOUNT };
 const COMMISSION = { from: "brief", form: "film", medium: "picture", story: "factual essay", ask: "Make a short film.", choice: { client: { projectId: "own" }, part: null } } as const;
 const CLOCK_MS = Date.UTC(2026, 10, 12, 9, 0, 0);
-const isProven = createIsProvenFromRegistry(loadControlsRegistry());
+const isProven = createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir()));
 
 /** Runtime facade exports. Types are erased and not listed. */
 const M4_EXPORTS = [

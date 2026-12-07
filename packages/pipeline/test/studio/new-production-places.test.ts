@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { describe, expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
@@ -17,7 +18,7 @@ const OTHER = "acct_new_places_other";
 const OWNER: StudioPerson = { kind: "person", accountId: ACCOUNT };
 const STRANGER: StudioPerson = { kind: "person", accountId: OTHER };
 const CLOCK = Date.UTC(2026, 10, 23, 12);
-const isProven = createIsProvenFromRegistry(loadControlsRegistry());
+const isProven = createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir()));
 const OPTIONS: StudioStageViewOptions = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] } };
 
 type Form = "film" | "episodic" | "commercial" | "podcast";

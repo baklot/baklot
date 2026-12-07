@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import type { ArtifactDigest } from "../../../core/src/domain.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -698,7 +699,7 @@ describe("recovery, retries and fences: a provider answer is never lost or resen
     expect(planStatus(moved)).not.toBe("passed");
     await expect(enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: releaseB, clock })).rejects.toThrow(/intent has not passed/);
     expect(await readOperationLedger(w.db, ACCOUNT, PRODUCTION)).toEqual([]);
-    await afterStudioAct({ db: w.db, release: releaseB, clock, leaseMs: LEASE_MS, maxClockSkewMs: 0, agentReadiness: fixedAgentReadiness(), interpreter: null, isProven: createIsProvenFromRegistry(loadControlsRegistry()) }, ADDRESS, { kind: "commission" });
+    await afterStudioAct({ db: w.db, release: releaseB, clock, leaseMs: LEASE_MS, maxClockSkewMs: 0, agentReadiness: fixedAgentReadiness(), interpreter: null, isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())) }, ADDRESS, { kind: "commission" });
     const after = await loadStudioGenerationContext(w.db, ADDRESS, releaseB);
     const freeNodes = studioEvidenceNodes(after.state).filter((node) => node.unitKind === INTENT_UNIT.kind && node.gate === "plan" && node.authority === "instrument"
       && studioInstrumentCost({ node, state: after.state, unit: INTENT_UNIT, release: releaseB, registry: STUDIO_INSTRUMENTS }) === "free").map((node) => node.instrument);

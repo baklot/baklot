@@ -67,6 +67,10 @@ describe("studio pack seam", () => {
   const bytes = "print(1)\n"; writeFileSync(join(render, "run.py"), bytes);
   writeFileSync(join(render, "scripts.sha256"), `${createHash("sha256").update(bytes).digest("hex")}  run.py\n`);
   expect(() => validateStudioPack({ ...pack, code: { ...pack.code, render: { run: { scripts: ["run.py"] } } } }, undefined, root)).not.toThrow();
+  for (const field of ["prepare", "command", "validateRefusal"]) {
+   expect(() => validateStudioPack({ ...pack, code: { ...pack.code, render: { run: { scripts: [], [field]: 1 } } } }, undefined, root)).toThrow(`${field} is not callable`);
+  }
+  expect(() => validateStudioPack({ ...pack, code: { ...pack.code, render: { run: { scripts: [], measuredRefusal: { report: "report", output: "output" } } } } }, undefined, root)).toThrow("measured refusal is invalid");
  });
  test("refuses non-callable operations and decoder collisions", () => {
   const pack = fixture();

@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
@@ -28,7 +29,7 @@ import { jsonOf, latestCode, LISTED, OTHER_LISTED, recordingDb, requestCode, ses
 const ACCOUNT = "acct_commission_owner";
 const OWNER = { kind: "person", accountId: ACCOUNT } as const;
 const CLOCK = Date.UTC(2026, 10, 16, 12);
-const isProven = createIsProvenFromRegistry(loadControlsRegistry());
+const isProven = createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir()));
 const cases = [
  { form: "film", medium: "picture", story: "scripted fiction", container: "standalone", words: "Film, fiction" },
  { form: "commercial", medium: "picture", story: "factual essay", container: "standalone", words: "Commercial, factual essay" },

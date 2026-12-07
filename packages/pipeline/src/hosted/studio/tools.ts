@@ -252,7 +252,7 @@ function canonicalJson(value: unknown): string {
     : item);
 }
 /** Reject declarations whose dynamic positions have no reviewed tool grammar. */
-export function validateStudioCommandSafety(command: StudioToolCommand): void {
+export function validateStudioCommandSafety(command: StudioToolCommand, reviewedScripts: readonly string[] = []): void {
   const masterHash = MASTER_COMMANDS[`${command.tool}/${command.id}`];
   if (masterHash) {
     if (createHash("sha256").update(JSON.stringify(command)).digest("hex") !== masterHash) throw new Error("master command differs from reviewed declaration");
@@ -277,8 +277,11 @@ export function validateStudioCommandSafety(command: StudioToolCommand): void {
       "mark-sign": "mark_sign.py",
     };
     const script = scripts[command.id];
+    const declaredScript = command.argv[8];
+    const scriptPath = typeof declaredScript === "string" && reviewedScripts.includes(declaredScript) && declaredScript.endsWith(`/${script}`)
+      ? declaredScript : `/opt/render/blender/${script}`;
     const expected = script && ["blender", "--background", "--factory-startup", "--disable-autoexec", "-noaudio",
-      "--python-exit-code", "1", "--python", `/opt/render/blender/${script}`, "--", "__backlot_blender_job.json"];
+      "--python-exit-code", "1", "--python", scriptPath, "--", "__backlot_blender_job.json"];
     if (!expected || command.argv.length !== expected.length || command.argv.some((arg, index) => arg !== expected[index])) {
       throw new Error("Blender command must use its fixed reviewed script and job file");
     }

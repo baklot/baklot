@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 import type { StudioGateRelease } from "../../../core/src/studio/gate-release.ts";
@@ -45,7 +46,7 @@ async function stale(measure: StudioMeasurePort) {
  const seeded = await seedF3(db, { clock, generatedTakeFrames: FLOW_TAKE_FRAMES, generatedMeasures: MEASURES });
  await lockIntent(db, seeded.release);
  await generate(db, runtimeOf(seeded.release, async (run) => run()), "SH02", "shot-still");
- const runtime: StudioAdvanceRuntime = { isProven: createIsProvenFromRegistry(loadControlsRegistry()), clock, leaseMs: 60_000, maxClockSkewMs: 1_000, release: seeded.release, measure };
+ const runtime: StudioAdvanceRuntime = { isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())), clock, leaseMs: 60_000, maxClockSkewMs: 1_000, release: seeded.release, measure };
  return { db, runtime, release: seeded.release };
 }
 
@@ -203,7 +204,7 @@ test("[R4-6] a subject cut off while a sibling's request is still on the wire do
  } };
  const confirmed = await loadStudioCheckCalls(db, release, loadProviderCatalog().entries);
  let settled = false;
- const running = Promise.resolve(instrumentOutcome(state, shotUnit("SH02"), "still", "action", release, { isProven: createIsProvenFromRegistry(loadControlsRegistry()), catalog: loadProviderCatalog().entries },
+ const running = Promise.resolve(instrumentOutcome(state, shotUnit("SH02"), "still", "action", release, { isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())), catalog: loadProviderCatalog().entries },
   { confirmed, nodes: [node!], measure, registry: { ...STUDIO_INSTRUMENTS, [node!.instrument]: doubled } })).then(() => "recorded", (error: unknown) => error).finally(() => { settled = true; });
  // Let the second subject fail: the first is still on the wire, so nothing has been returned yet.
  for (let turn = 0; turn < 50; turn++) await Promise.resolve();

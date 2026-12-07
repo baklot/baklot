@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { describe, expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
@@ -18,7 +19,7 @@ import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/stu
 const address = { accountId: "acct_after_act", productionId: "studio-after-act" };
 const person = { kind: "person" as const, accountId: address.accountId };
 const clock = () => Date.UTC(2026, 10, 12, 9);
-const options = { isProven: createIsProvenFromRegistry(loadControlsRegistry()), clock, leaseMs: 60_000, maxClockSkewMs: 1_000 };
+const options = { isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())), clock, leaseMs: 60_000, maxClockSkewMs: 1_000 };
 const holdId = "03f16684-cb07-4897-82d8-0dbba29f369c";
 const held: StudioResumeHold = {
   format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: new Date(clock()).toISOString(), archivedBy: person,

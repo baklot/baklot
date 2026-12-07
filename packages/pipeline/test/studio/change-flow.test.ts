@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { describe, expect, test } from "bun:test";
 import { StudioChangeRefused, requestStudioChange, studioProposalPreview } from "../../src/hosted/studio/change.ts";
 import { studioAcceptProposal, studioProposalView } from "../../src/hosted/studio/front-door.ts";
@@ -311,7 +312,7 @@ describe("the proposal view (screen 8) reads its interpreter line from the propo
  test("a starter proposal after plan checks passed lists current plan evidence first", async () => {
   const db = new MemoryStateDatabase();
   const answered = scriptedInterpreter(() => literalReplace(TEXT, STARTER_SCRIPT));
-  const rt = { ...runtimeOver(db, answered), isProven: createIsProvenFromRegistry(loadControlsRegistry()) };
+  const rt = { ...runtimeOver(db, answered), isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())) };
   const productionId = await seedStarterFixture(rt, ACCOUNT, "Starter", "preview-evidence");
   const address = { accountId: ACCOUNT, productionId };
   const head = await readStudioHead(db, address);

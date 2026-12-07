@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
@@ -41,7 +42,7 @@ const PERSON = { kind: "person" as const, accountId: ACCOUNT };
 const SKEW_MS = 1_000;
 const LEASE_MS = 60_000;
 const START_MS = Date.UTC(2026, 10, 12, 9, 0, 0);
-const isProven = createIsProvenFromRegistry(loadControlsRegistry());
+const isProven = createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir()));
 
 /** The clock every test reads. A test moves it forward to expire a lease. */
 let now = START_MS;

@@ -1,6 +1,5 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { ShotContract } from "./domain.ts";
 import {
  GATE_MEASURES,
@@ -67,24 +66,16 @@ export interface GateControlManifest {
  readonly controls: readonly GateControl[];
 }
 
-export function defaultControlsRegistryDir(): string {
- const configured = process.env.BACKLOT_CONTROLS_DIR;
- if (configured !== undefined) {
-  if (!configured.trim()) throw new Error("BACKLOT_CONTROLS_DIR must not be empty");
-  return path.resolve(configured);
- }
- return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../manifests/gate-controls");
-}
 
 /**
- * Loads gate controls from a directory of JSON manifests (defaults to
- * manifests/gate-controls). A missing directory proves nothing, so every
+ * Loads gate controls from the caller's directory. A missing directory proves
+ * nothing, so every
  * gate reads as unproven. A manifest that cannot be read or does not hold a
  * `controls` array throws, naming the file: a broken registry must never be
  * read as a smaller one.
  */
 export function loadControlsRegistry(
- registryDir: string = defaultControlsRegistryDir(),
+ registryDir: string,
 ): readonly GateControl[] {
  const manifests = loadControlsManifests(registryDir);
  const controls: GateControl[] = [];
@@ -99,7 +90,7 @@ export function loadControlsRegistry(
  * Throws naming the file if any JSON manifest is unreadable or malformed.
  */
 export function loadControlsManifests(
- registryDir: string = defaultControlsRegistryDir(),
+ registryDir: string,
 ): readonly GateControlManifest[] {
  if (!fs.existsSync(registryDir)) {
   return [];
@@ -148,7 +139,7 @@ export function loadControlManifestFile(filePath: string): GateControlManifest {
  * Creates an IsProvenPredicate backed by a controls registry.
  */
 export function createIsProvenFromRegistry(
- controls: readonly GateControl[] = loadControlsRegistry(),
+ controls: readonly GateControl[],
 ): IsProvenPredicate {
  return (gate: GateId, kind: ClaimKind, medium: Medium) =>
   isProvenByControls(controls, gate, kind, medium);

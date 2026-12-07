@@ -1,5 +1,10 @@
 import { packCode, packManifest, packRelease, packRoot } from "../pack-link.ts";
 import { StudioPackNotLinkedError, validateStudioPack, type StudioPack } from "./api.ts";
+import { join } from "node:path";
+
+export function studioGateControlsDir(): string {
+ return join(packRoot(), "controls", "gate");
+}
 
 let loaded: StudioPack | undefined;
 

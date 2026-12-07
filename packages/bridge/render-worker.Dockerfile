@@ -32,13 +32,12 @@ WORKDIR /app
 COPY --from=dependencies /app/node_modules ./node_modules
 COPY --from=dependencies /app/packages ./packages
 COPY contracts/studio ./contracts/studio
-COPY packages/product3d/blender /opt/render/blender
 COPY packages/bridge/render-worker/check-tools /opt/render/check-tools
-RUN chmod 755 /opt/render/check-tools \
-    && find /opt/render/blender -type d -name __pycache__ -prune -exec rm -rf {} + \
-    && cd /opt/render && find blender -type f -name '*.py' -print0 | sort -z | xargs -0 sha256sum > scripts.sha256
+RUN chmod 755 /opt/render/check-tools
+COPY packs/starter ./packs/starter
 
 FROM render-root AS service
+LABEL org.baklot.pack.roots="/app,/sandbox-root/app" org.baklot.pack.layers="runtime,media"
 COPY --from=render-root / /sandbox-root/
 USER 1000:1000
 CMD ["bun", "run", "/app/packages/bridge/render-worker/server.ts"]
