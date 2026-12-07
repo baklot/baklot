@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { resolve } from "node:path";
+import { createSyntheticFactory } from "../../../core/test/synthetic-factory.ts";
 import type { EngineGate } from "../../../core/src/studio/common.ts";
 import { validateStudioPolicySnapshot, type StudioPolicySnapshot } from "../../../core/src/studio/policy.ts";
 import { buildStudioBindingState } from "../../src/hosted/studio/binding-state.ts";
@@ -38,7 +38,9 @@ const SHOTS = ["f1-s1", "f1-s2", "f1-s3"] as const;
 const INTENT_GATES = ["plan", "board", "greenlight", "animatic", "screening"] as const;
 const STILL = "shot-still/f1-s2/1";
 
-const loaded = loadPipeline(resolve(import.meta.dir, "../../../../factories/film"));
+const factory = createSyntheticFactory();
+const loaded = loadPipeline(factory.path);
+factory.cleanup();
 if (!loaded.ok) throw new Error(JSON.stringify(loaded.problems));
 const pipeline = loaded.spec;
 
