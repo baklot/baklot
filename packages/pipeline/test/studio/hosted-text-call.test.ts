@@ -17,7 +17,7 @@ import { callStudioModel } from "../../src/hosted/studio/model-call.ts";
 import { assertStudioWorkActive } from "../../src/hosted/studio/resume-hold.ts";
 import { ADDRESS, CLOCK_MS, clock, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
 
-const MODEL = { provider: "openai", model: "gpt-5.6-terra" } as const;
+const MODEL = { provider: "openai", model: "gpt-5.4-mini-2026-03-17" } as const;
 const LIMIT_MICROS = 1_000_000;
 const ACTION_ID = "hosted-text-call-action";
 const SCHEMA = { type: "object", properties: { status: { type: "string" } }, required: ["status"], additionalProperties: false };
