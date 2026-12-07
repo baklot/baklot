@@ -13,7 +13,7 @@ WORKDIR /app
 
 COPY package.json bun.lock tsconfig.json tsconfig.base.json ./
 COPY packages ./packages
-COPY manifests ./manifests
+COPY packs/starter ./packs/starter
 COPY contracts ./contracts
 COPY apps/studio ./apps/studio
 

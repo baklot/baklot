@@ -13,7 +13,7 @@ runs:
       [[ "$version" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "Invalid OTIO Python version"; exit 1; }
       printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
 
-  - uses: astral-sh/setup-uv@v5
+  - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
     with:
       python-version: ${{ steps.otio_python.outputs.version }}
 
@@ -69,7 +69,7 @@ runs:
   # whisper.cpp at the tag and SHA-256 inspection-worker.Dockerfile builds, and the same two calibrated models.
   - name: Restore whisper.cpp and the calibrated speech models
     id: speech_cache
-    uses: actions/cache@v4
+    uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
     with:
       path: |
         ~/.cache/whisper-models

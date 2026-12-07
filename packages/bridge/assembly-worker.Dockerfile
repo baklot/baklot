@@ -53,8 +53,7 @@ WORKDIR /app
 COPY package.json bun.lock tsconfig.json tsconfig.base.json ./
 COPY packages ./packages
 COPY contracts ./contracts
-COPY factories ./factories
-COPY manifests ./manifests
+COPY packs/starter ./packs/starter
 COPY packages/identity/assets/fonts/*.woff2 packages/identity/assets/fonts/OFL-*.txt /opt/l-edit/fonts/
 
 RUN bun install
