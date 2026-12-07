@@ -18,8 +18,8 @@ import { STUDIO_MAX_CLOCK_SKEW_MS } from "../../clock.ts";
 import { studioDeliveryJobRuntimeOf } from "../../delivery-runtime.ts";
 
 /**
- * The deployed delivery job's canary: a picture master and a sound master made from committed seeds (see
- * `delivery-canary-seeds.ts`, which regenerates them), through the job's own runtime, with the live inspection worker.
+ * The deployed delivery job's canary: a picture master and a sound master made from committed seeds,
+ * through the job's own runtime, with the live inspection worker.
  * It writes to a memory database and a memory bucket only, and each master must match its own specification. It then builds the audit export of
  * that production, in memory, and checks every file the export names against the bucket: the export engine runs on the deployed image with no
  * network and no new write site.

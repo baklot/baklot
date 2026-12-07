@@ -4,7 +4,7 @@ import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memor
 import { StudioAccessRefused, studioAccessOf, studioMemberProductions } from "../../../packages/pipeline/src/hosted/studio/access.ts";
 import { studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { seedStarterFixture } from "../../../packages/pipeline/test/studio/fixtures/starter-production.ts";
-import { operatorPasskeyOf, operatorProofRequest } from "../proof/operator-client.ts";
+import { operatorPasskeyOf, operatorProofRequest } from "./operator-signing.ts";
 import { studioRuntimeOf } from "../server/app.ts";
 import { readStudioConfig } from "../server/config.ts";
 import type { StudioServerDeps } from "../server/deps.ts";

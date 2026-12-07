@@ -365,7 +365,6 @@ describe("every opening of a production's review carries its notice (naming conv
       "apps/studio/proof/fixtures/delivery-production.ts", // fixture exception: opens a cut review on a seeded world
       "apps/studio/proof/lanes/l-prod.ts", // lane exception
       "apps/studio/proof/member-spend-authority.ts", // proof exception: opens the board review of a seeded production
-      "apps/studio/proof/paid-shots.ts", // fixture exception
       "apps/studio/proof/study-animatic.ts", // study exception: opens the board review of a seeded production
       `${STUDIO}controller.ts`,
       `${STUDIO}delivery/release.ts`, // the round adapter: the release description (opened with notify off, Release preparation sends nothing)

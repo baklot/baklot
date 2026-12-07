@@ -40,5 +40,5 @@ test("no environment variable names an interpreter for the shared launcher", () 
 
 test("the proof worker entry is the only file under apps/studio that passes the binding to an executor", () => {
   const passing = sources(join(ROOT, "apps/studio")).filter((file) => /pythonInterpreter\??\s*:/.test(readFileSync(file, "utf8"))).map((file) => relative(ROOT, file));
-  expect(passing.sort()).toEqual(["apps/studio/proof/fixtures/mechanical-fix.ts", "apps/studio/proof/fixtures/place-the-mark.ts", "apps/studio/proof/fixtures/render-worker-local.ts"].sort());
+  expect(passing.sort()).toEqual(["apps/studio/proof/fixtures/render-worker-local.ts"]);
 });
