@@ -40,6 +40,9 @@ export const renderData: StudioPackCode["render"] = {
  // t2-r1: probe command for render-worker request validation.
  "ffprobe/streams": { scripts: [] },
  "ffprobe/shared-picture-dimensions": { scripts: [] },
+ // t2-w1: synthetic passage render profiles use the test command registry.
+ "ffprobe/review-count": { scripts: [] },
+ "ffmpeg/passage-still": { scripts: [] },
  "imagemagick/shared-mark-raster": {
   scripts: [],
   prepare: async (job) => {

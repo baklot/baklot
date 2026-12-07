@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { Readable } from "node:stream";
 import { executeRenderJob } from "../../../../bridge/render-worker/execute.ts";
+import { renderFixtureRegistry } from "../../../../bridge/test/render-fixture-registry.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath } from "../../../src/hosted/artifact-grants.ts";
 import type { StateDatabase } from "../../../src/hosted/production-state.ts";
 import type { StudioRenderJob, StudioToolGrantGuard, StudioToolPort } from "../../../src/hosted/studio/agent-ports.ts";
@@ -59,7 +60,7 @@ export function localRenderTools(db: StateDatabase, artifacts: MemoryArtifacts):
         if (stored.bytes.byteLength !== input.bytes || stored.mediaType !== input.mediaType) throw new Error(`the worker was given ${input.name} with other bytes than its descriptor`);
         return framed(stored.bytes);
       });
-      const execution = await executeRenderJob(job, Readable.from(frames));
+      const execution = await executeRenderJob(job, Readable.from(frames), renderFixtureRegistry());
       try {
         for (const file of execution.files) {
           const output = execution.outcome.outputs.find((item) => item.digest === file.digest);
