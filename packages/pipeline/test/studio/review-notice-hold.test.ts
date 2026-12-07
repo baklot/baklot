@@ -348,8 +348,6 @@ describe("every opening of a production's review carries its notice (naming conv
 
   test("the raw version opener is named only by the review module that defines it, the six controller delegates, and the lane that drives review records directly (by name)", () => {
     expect(users(RAW)).toEqual([
-      "apps/studio/proof/lanes/l-f.ts", // lane exception: it writes review records with no mail to send
-      "apps/studio/proof/lanes/l-ij-passages.ts", // lane exception: it opens one review version on a seeded production with no mail to send
       `${STUDIO}controller.ts`, // the six delegates
       `${STUDIO}review.ts`, // the definition
     ]);
@@ -365,7 +363,6 @@ describe("every opening of a production's review carries its notice (naming conv
       "apps/studio/proof/fixtures/delivery-production.ts", // fixture exception: opens a cut review on a seeded world
       "apps/studio/proof/lanes/l-prod.ts", // lane exception
       "apps/studio/proof/member-spend-authority.ts", // proof exception: opens the board review of a seeded production
-      "apps/studio/proof/study-animatic.ts", // study exception: opens the board review of a seeded production
       `${STUDIO}controller.ts`,
       `${STUDIO}delivery/release.ts`, // the round adapter: the release description (opened with notify off, Release preparation sends nothing)
       `${STUDIO}greenlight.ts`, // the greenlight adapter

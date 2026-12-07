@@ -89,6 +89,29 @@ export const fixtureInstruments: StudioPackCode["instruments"] = {
  },
 };
 
+// t2-w3: resolve the synthetic shot still into a measurable image subject.
+import type { StudioBindingState, StudioUnitRef } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
+function fixtureStillSubject(state: StudioBindingState, unit: StudioUnitRef) {
+ const prefix = `shot-still/${unit.params.shotId}/`;
+ const artifact = [...state.artifacts.values()].filter((item) => item.artifactId.startsWith(prefix)).sort((a, b) => b.revision - a.revision)[0];
+ return { subjects: artifact ? [{ medium: "image" as const, files: [{ role: "still", digest: artifact.digest, label: artifact.artifactId, ref: { artifactId: artifact.artifactId, revision: artifact.revision } }], input: null, documents: [] }] : [] };
+}
+Object.assign(fixtureInstruments["still-decode-dimensions"]!, { subject: fixtureStillSubject });
+Object.assign(fixtureInstruments["still-forbidden-text"]!, { subject: fixtureStillSubject });
+Object.assign(fixtureInstruments["still-decode-dimensions"]!, { labels: { decodes: "Decodes" } });
+Object.assign(fixtureInstruments, {
+ "fixture-still": {
+  name: "Fixture still", labels: { spec: "Specification" }, controlsFile: "fixture-still.json", input: "state",
+  run: () => ({ instrument: "fixture-still", result: "pass", checks: [{ instrument: "fixture-still", check: "spec", result: "pass", reasons: [] }] }),
+  runControl: () => ({ instrument: "fixture-still", result: "pass", checks: [{ instrument: "fixture-still", check: "spec", result: "pass", reasons: [] }] }),
+ },
+ "fixture-technical": {
+  name: "Fixture technical", labels: { spec: "Specification" }, controlsFile: "fixture-technical.json", input: "state",
+  run: () => ({ instrument: "fixture-technical", result: "pass", checks: [{ instrument: "fixture-technical", check: "spec", result: "pass", reasons: [] }] }),
+  runControl: () => ({ instrument: "fixture-technical", result: "pass", checks: [{ instrument: "fixture-technical", check: "spec", result: "pass", reasons: [] }] }),
+ },
+});
+
 
 import starterManifest from "../../../../packs/starter/pack.json";
 export const fixtureManifest = {
