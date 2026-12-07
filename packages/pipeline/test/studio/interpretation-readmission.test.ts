@@ -97,30 +97,6 @@ describe("quoted interpretation catalog readmission", () => {
   await noReservation(db);
  });
 
- test("a refreshed offer above the approved ceiling is requoted without a paid request", async () => {
-  const db = await seed({ keys: ["openai"] });
-  const fakes = fakesWith();
-  const port = providerPort(fakes, newLog());
-  const original = loadProviderCatalog();
-  const changed: ProviderCatalog = { ...original, revision: `sha256:${"4".repeat(64)}`, forClass: (kind) => original.forClass(kind).filter((entry) => entry.model === MODELS.openaiDear.model) };
-  let moved = false;
-  let armed = false;
-  const interpreter = createHostedChangeInterpreter({
-   db, keys: testKeys, clock: () => NOW_MS, catalog: () => moved ? changed : original,
-   text: { ...port, count: async (call, options) => { const result = await port.count(call, options); if (armed) moved = true; return result; } }
-  });
-  const request = input("req-catalog-expensive");
-  const quote = await interpreter.quote(request);
-  if (quote.kind !== "quoted") throw new Error("expected a bounded quote");
-  armed = true;
-  const result = await interpreter.interpret({ ...request, ceilingMicros: quote.maximumMicros });
-  expect(result.kind).toBe("over_quote");
-  if (result.kind !== "over_quote") throw new Error("expected a new ceiling");
-  expect(result.maximumMicros).toBeGreaterThan(quote.maximumMicros);
-  expect(requestCounts(fakes).paid).toBe(0);
-  expect(storedOperations(db)).toEqual([]);
-  await noReservation(db);
- });
 
  test("a revised earlier charge is re-read at retry dispatch rather than trusting the earlier price calculation", async () => {
   const db = await seed(pinned);

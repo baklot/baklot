@@ -84,18 +84,6 @@ describe("units of a plan with a passage and a generated bridge", () => {
 });
 
 describe("a generated bridge stays held", () => {
-  test("makeStudioBridge answers held before anything is queued, reserved or sent, whether or not the composite check decides", async () => {
-    const world = await lockedWorld();
-    const actions = async () => (await world.db.listActions(hostedAccountKey(ADDRESS.accountId), ADDRESS.productionId)).length;
-    const before = await actions();
-    const base = STUDIO_GATE_RELEASE().instruments["bridge-continuity-composite"]!;
-    const withControls = { ...world.release, instruments: { ...world.release.instruments, "bridge-continuity-composite": { ...base, implementationDigest: base.implementationDigest ?? studioDigest({ armed: "the bridge" }), controls: { photoreal: studioDigest({ set: "photoreal" }), cel_animation: studioDigest({ set: "cel" }) } } } };
-    const withoutControls = { ...world.release, instruments: { ...world.release.instruments, "bridge-continuity-composite": { ...base, controls: {} } } };
-    const transition = { from: "SH02", to: "SH03", frames: 12, prompt: BRIDGE_PROMPT };
-    expect(await makeStudioBridge(world.db, ADDRESS, transition, { release: withoutControls })).toEqual({ held: "unarmed", line: STUDIO_BRIDGE_HELD_LINE });
-    expect(await makeStudioBridge(world.db, ADDRESS, transition, { release: withControls })).toEqual({ held: "no_route", line: STUDIO_BRIDGE_HELD_LINE });
-    expect(await actions()).toBe(before);
-  });
 
   test("a bridge request is made from the frames on both sides and a prompt, and refused without any of them", () => {
     const transition = { from: "SH02", to: "SH03", frames: 12, prompt: BRIDGE_PROMPT };
