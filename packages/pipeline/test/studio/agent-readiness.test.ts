@@ -7,19 +7,23 @@ import { providersAgentReadinessOver } from "../../src/hosted/studio/agent-readi
 import { ADDRESS, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
 
 /**
- * The providers readiness port on its production path: the real catalog entries, the real cap record and a real saved
- * Gemini key decide the answer. Test-only: it reads records and the committed model facts, and sends no request.
+ * The providers readiness port uses synthetic catalog facts, the account cap and saved Gemini key.
  */
 
 const VIDEO_READ = { stageId: "pages", operationClass: "model-review", medium: "video", maxOutputTokens: 1024 } as const;
-/** Gemini video models whose committed facts state they are deprecated or shut down. */
-const DEPRECATED_VIDEO_MODELS = ["gemini-2.0-flash", "gemini-2.0-flash-lite"];
-const CONTROL_MODEL = "gemini-2.5-flash-lite";
+/** Synthetic retired models exercise catalog deprecation without relying on house facts. */
+const DEPRECATED_VIDEO_MODELS = ["synthetic-retired-one", "synthetic-retired-two"];
+const CONTROL_MODEL = "gemini-3.5-flash-lite";
 
-/** The real catalog narrowed to the named Gemini models. Each entry and its class membership are the real ones. */
+/** Narrow the fixture catalog and add retired controls derived from its synthetic model. */
 function geminiCatalog(models: readonly string[]): ProviderCatalog {
   const real = loadProviderCatalog();
-  const entries = real.entries.filter((entry) => entry.provider === "gemini" && models.includes(entry.model));
+  const control = real.entry("gemini", CONTROL_MODEL);
+  if (!control || !("source" in control.deprecation)) throw new Error("missing synthetic control model");
+  const source = control.deprecation.source;
+  const entries = models.map((model) => model === CONTROL_MODEL ? control : {
+    ...control, model, deprecation: { value: { status: "deprecated" as const }, source },
+  });
   return {
     revision: real.revision,
     entries,
@@ -58,7 +62,7 @@ describe("the providers agent readiness port, on its production path", () => {
       .toEqual({ state: "held", reason: "route_unavailable", cause: "model_unavailable" });
   });
 
-  test("the control model gemini-2.5-flash-lite is ready under the same cap and key", async () => {
+  test("the synthetic control model is ready under the same cap and key", async () => {
     const db = await startedProduction();
     await seedAccount(db, { cap: true, key: true });
     expect(await providersAgentReadinessOver(() => geminiCatalog([CONTROL_MODEL]))(runtimeOver(db, null), ADDRESS, VIDEO_READ))
