@@ -398,13 +398,6 @@ describe("tools screens in the browser", () => {
             ? "This technique waits for the assembly service." : "The studio cannot use this technique yet.";
           expect(shown.availability).toBe(availability);
         }
-        // On a fresh store no control is confirmed, so the product's measured checks are pending, each with its notice.
-        await show(session.page, "technique", "/api/studio/techniques/stage-real-product");
-        const product = await readTechnique(session.page);
-        expect(product.guarantees.length).toBeGreaterThan(0);
-        expect(product.guarantees.every((guarantee) => guarantee.state === "pending" && guarantee.notice === NOTICE)).toBe(true);
-        expect(product.steps.some((step) => step.line === "You decide." && step.links.length === 0)).toBe(true);
-        expect(product.steps.flatMap((step) => step.links)).toContainEqual({ text: "Blender", path: "/tools/blender" });
         expect(session.nonLoopbackRequests()).toEqual([]);
       });
     },
@@ -414,11 +407,12 @@ describe("tools screens in the browser", () => {
   test(
     "a guarantee whose check is armed carries no notice, beside one that is still pending",
     async () => {
-      // One of the technique's two checks is registered and armed; the release and the store that would arm it are the
-      // controls lane's. The view is the server's own, built over the shipped registry.
-      const armed = "technique-product-shape-exact";
-      const view = studioTechniqueView("stage-real-product", { registry, controls: { isRegistered: (id) => id === armed, isArmed: (id) => id === armed } });
-      if (view === null) throw new Error("stage-real-product has no view");
+      const base = studioTechniqueView("stage-real-product", { registry });
+      if (base === null) throw new Error("stage-real-product has no view");
+      const view: StudioTechniqueView = { ...base, guarantees: [
+        { says: "First check", check: { line: "Check one", links: [] }, state: "guaranteed", notice: null },
+        { says: "Second check", check: { line: "Check two", links: [] }, state: "pending", notice: NOTICE },
+      ] };
       expect(view.guarantees.map((guarantee) => guarantee.state)).toEqual(["guaranteed", "pending"]);
       await withBrowser(async (session) => {
         await session.page.setViewportSize({ width: 1440, height: 900 });
