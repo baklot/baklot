@@ -39,6 +39,15 @@ export function createFixturePack(): { root: string; cleanup: () => void } {
    else task.make = { ...task.make, gate: true };
    writeFileSync(path, `${JSON.stringify(task, null, 2)}\n`);
   }
+  // t2-s1: exercise editorial send-back for picture and sound.
+  {
+   const path = join(pack, "content/agent-tasks/cut.json");
+   const task = JSON.parse(readFileSync(path, "utf8"));
+   const revise = { role: task.make.role, returns: "document", at: null, task: "Revise the synthetic cut.", maxOutputTokens: 2048, enabled: true };
+   task.revise = revise;
+   task.media.audio.revise = revise;
+   writeFileSync(path, `${JSON.stringify(task, null, 2)}\n`);
+  }
   writeFileSync(join(pack, "release.json"), `${JSON.stringify(fixtureRelease(), null, 2)}\n`);
   const files = { "catalog/openai.json": textCatalogFile(), ...mediaCatalogFiles(), ...audioCatalogFiles() };
   const folder = join(pack, "catalog/catalog");
