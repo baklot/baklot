@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { deliveryWorkHeadSchema, deliveryWorkId, validateDeliveryWork, type DeliveryWork, type DeliveryWorkHead } from "../../../../../core/src/studio/delivery-work.ts";
+import { deliveryWorkHeadSchema, deliveryWorkId, validateDeliveryWork, type DeliveryWork, type DeliveryWorkHead, type StudioExportState } from "../../../../../core/src/studio/delivery-work.ts";
 import type { CreativeStation } from "../../../../../core/src/studio/common.ts";
 import { hostedProductionPath, StateConflict, type Production, type StateDatabase, type StateTransaction } from "../../production-state.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
@@ -137,7 +137,7 @@ function failureLine(failure: NonNullable<DeliveryWork["failure"]>): string {
     default: return failure.detail;
   }
 }
-export type StudioExportState = "none" | "running" | "stale" | "failed" | "finished";
+export type { StudioExportState } from "../../../../../core/src/studio/delivery-work.ts";
 /** Where the latest audit export stands. The Archive page words it and its view digest keys it, so a page that was read before the state moved meets view_changed. */
 export async function readStudioExportState(db: Reader, address: StudioAddress, now: number): Promise<{ readonly state: StudioExportState; readonly work: DeliveryWork | null }> {
   const work = await readLatestStudioDeliveryWork(db, address, "export");

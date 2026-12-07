@@ -12,6 +12,8 @@
 
 import type { ProviderDescriptor } from "./registry.ts";
 import { paidFetch } from "../../core/src/spend-authority.ts";
+import type { PegasusReferenceImage, PegasusVideoSource, PegasusAnalyzeRequest, PegasusAnalyzeResponse, PegasusVerdictPayload, PegasusVerdictRequest, PegasusVerdictResult } from "../../core/src/studio/pack-provider-types.ts";
+export type { PegasusReferenceImage, PegasusVideoSource, PegasusAnalyzeRequest, PegasusAnalyzeResponse, PegasusVerdictPayload, PegasusVerdictRequest, PegasusVerdictResult } from "../../core/src/studio/pack-provider-types.ts";
 
 export const TWELVELABS_REVIEW_DESCRIPTOR: ProviderDescriptor = {
  id: "twelvelabs-pegasus",
@@ -70,73 +72,6 @@ export class TwelveLabsValidationError extends TwelveLabsError {
  }
 }
 
-export interface PegasusReferenceImage {
- /**
-  * Reference image identifier referenced inside prompt_v2 as <@name>.
-  */
- readonly name: string;
- readonly url?: string | undefined;
- readonly base64?: string | undefined;
-}
-
-/** Exactly one video source must be supplied. */
-export type PegasusVideoSource =
- | { readonly videoUrl: string; readonly videoBase64?: never }
- | { readonly videoUrl?: never; readonly videoBase64: string };
-
-export type PegasusAnalyzeRequest<TSchema = Record<string, unknown>> = PegasusVideoSource & {
- /** Evaluation prompt text */
- readonly prompt: string;
- /** Up to 4 reference images with names referenced in prompt as <@name> */
- readonly referenceImages?: readonly PegasusReferenceImage[] | undefined;
- /** JSON schema for structured output enforcement */
- readonly responseSchema?: TSchema | undefined;
- /** Optional temperature (default: 0.0) */
- readonly temperature?: number | undefined;
- /** Optional maximum output tokens */
- readonly maxTokens?: number | undefined;
-};
-
-export interface PegasusAnalyzeResponse<T = unknown> {
- readonly id?: string | undefined;
- readonly finishReason?: string | undefined;
- readonly rawText: string;
- /** Parsed structured data conforming to responseSchema */
- readonly data: T;
- readonly usage?: {
-  readonly inputTokens?: number | undefined;
-  readonly outputTokens?: number | undefined;
- } | undefined;
-}
-
-export interface PegasusVerdictPayload {
- readonly result: "pass" | "fail";
- readonly confidence: number;
- readonly reason: string;
- readonly detectedDefects?: readonly string[] | undefined;
-}
-
-export type PegasusVerdictRequest = PegasusVideoSource & {
- readonly prompt: string;
- readonly passCriteria: string;
- readonly failIndicators?: readonly string[] | undefined;
- readonly referenceImages?: readonly PegasusReferenceImage[] | undefined;
- readonly minConfidence?: number | undefined;
- readonly temperature?: number | undefined;
- readonly maxTokens?: number | undefined;
-};
-
-export interface PegasusVerdictResult {
- readonly ok: boolean;
- readonly passed: boolean;
- readonly status: "pass" | "reject";
- readonly confidence: number;
- readonly reason: string;
- readonly detectedDefects: readonly string[];
- readonly failures: readonly string[];
- readonly rawText: string;
- readonly id?: string | undefined;
-}
 
 export interface TwelveLabsConfig {
  readonly apiKey?: string | undefined;

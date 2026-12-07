@@ -11,15 +11,12 @@ import type { EditJudge } from "../edit-judge.ts";
 import type { StudioTechniqueImplementation } from "../techniques.ts";
 import type { MeasureOperation, SkipRule } from "../instruments/media/port.ts";
 import type { SemanticGate } from "../../../../../core/src/ports.ts";
-import type { TwelveLabsClient } from "../../../../../providers/src/twelvelabs.ts";
 import type { StudioRenderJob } from "../../../../../core/src/studio/render-job.ts";
 import type { StudioToolCommand } from "../../../../../core/src/studio/tool-command.ts";
 import { z } from "zod";
 import { validateProviderRecords, validateProviderCategories, type ProviderRecord, type ProviderCategory } from "../../../../../core/src/provider-records.ts";
 import { validateAffiliateLinks, type AffiliateLink } from "../../../../../core/src/affiliate-links.ts";
-import type { TextModelDocument } from "../../../../../providers/src/text-model-facts.ts";
-import type { TextModelSource } from "../../../../../providers/src/text-model-source.ts";
-import type { OxenPricedModelFacts } from "../../../../../providers/src/oxen-video.ts";
+import type { TwelveLabsTransport, OxenPricedModelFacts, TextModelDocument, TextModelSource } from "../../../../../core/src/studio/pack-provider-types.ts";
 import { readPackPipeline } from "./pipeline-spec.ts";
 
 export const ENGINE_REFERENCED_TECHNIQUES: readonly string[] = [
@@ -93,7 +90,7 @@ export type StudioJoinSoundTiming = {
  readonly toleranceFrames: number;
 };
 export type StudioReviewRubric = RubricPack;
-export type StudioSemanticGatePolicy = { readonly createGate: (transport: TwelveLabsClient) => SemanticGate };
+export type StudioSemanticGatePolicy = { readonly createGate: (transport: TwelveLabsTransport) => SemanticGate };
 export type { MeasureOperation, SkipRule };
 
 /** The engine API version understood by this part of the pack contract. */
@@ -147,12 +144,7 @@ export interface StudioPack {
  readonly code: StudioPackCode;
 }
 
-export class StudioPackNotLinkedError extends Error {
- constructor() {
-  super("studio pack is not linked; link a pack before starting the studio");
-  this.name = "StudioPackNotLinkedError";
- }
-}
+export { StudioPackNotLinkedError } from "./errors.ts";
 
 export class StudioPackInvalidError extends Error {
  constructor(message: string) {

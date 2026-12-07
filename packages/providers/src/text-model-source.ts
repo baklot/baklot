@@ -1,9 +1,5 @@
-export interface TextModelSource {
-  readonly url: string;
-  readonly sha256: string;
-  readonly observedAt: string;
-  readonly text: string;
-}
+import type { TextModelSource } from "../../core/src/studio/pack-provider-types.ts";
+export type { TextModelSource } from "../../core/src/studio/pack-provider-types.ts";
 
 /** No captured provider documents are bundled with the engine. */
 export const TEXT_MODEL_SOURCES: Readonly<Record<string, TextModelSource>> = {};

@@ -1,13 +1,12 @@
 import { createHash } from "node:crypto";
 import { artifactTypeSchema } from "../../../../../core/src/studio/common.ts";
-import type { DeliveryWork, ExportOutputs } from "../../../../../core/src/studio/delivery-work.ts";
+import type { DeliveryWork, ExportOutputs, StudioExportState } from "../../../../../core/src/studio/delivery-work.ts";
 import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../../core/src/studio/revision.ts";
 import type { StateDatabase } from "../../production-state.ts";
 import type { StudioAddress } from "../controller-core.ts";
 import { studioArtifactIndexPath, studioArtifactPointerPath, studioArtifactRevisionPath, type StudioArtifactIndex } from "../contract.ts";
 import { readStudioDeliveryLinkItems } from "../delivery/links.ts";
 import { readStudioReleaseState } from "../delivery/release.ts";
-import type { StudioExportState } from "../delivery/work.ts";
 import { loadStudioStageRegistry } from "../stage-registry.ts";
 import {
   STUDIO_DELIVERY_MEMBER_WHY, STUDIO_DELIVERY_NO_SIGNER_WHY, studioNothingMade, studioStagePatternMatches,
