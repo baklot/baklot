@@ -24,6 +24,21 @@ export function createFixturePack(): { root: string; cleanup: () => void } {
   copyTree(resolve(repo, "packs/starter"), pack);
   writeFileSync(join(pack, "pack.json"), `${JSON.stringify(fixtureManifest, null, 2)}\n`);
   writeFileSync(join(pack, "content/evidence.json"), `${JSON.stringify(fixtureEvidence, null, 2)}\n`);
+  // t2-s1: give the synthetic sound-only production its editorial makers.
+  for (const stage of ["mix", "titles-captions"]) {
+   const path = join(pack, "content/agent-tasks", `${stage}.json`);
+   const task = JSON.parse(readFileSync(path, "utf8"));
+   task.media = { ...task.media, audio: { make: task.make, revise: task.revise, reads: task.reads } };
+   writeFileSync(path, `${JSON.stringify(task, null, 2)}\n`);
+  }
+  // t2-s1: the fixture exercises revision and a gate-enabled review, not house task policy.
+  for (const stage of ["pages", "script-review"]) {
+   const path = join(pack, "content/agent-tasks", `${stage}.json`);
+   const task = JSON.parse(readFileSync(path, "utf8"));
+   if (stage === "pages") task.revise = { role: task.make.role, returns: "document", at: null, task: "Revise the synthetic script.", maxOutputTokens: 2048, enabled: true };
+   else task.make = { ...task.make, gate: true };
+   writeFileSync(path, `${JSON.stringify(task, null, 2)}\n`);
+  }
   writeFileSync(join(pack, "release.json"), `${JSON.stringify(fixtureRelease(), null, 2)}\n`);
   const files = { "catalog/openai.json": textCatalogFile(), ...mediaCatalogFiles(), ...audioCatalogFiles() };
   const folder = join(pack, "catalog/catalog");
