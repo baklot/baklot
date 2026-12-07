@@ -3,7 +3,7 @@ import { readFile, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import type { StudioToolCommand } from "../../core/src/studio/tool-command.ts";
-import type { StudioRenderCommand, StudioRenderFinishRequest } from "../../pipeline/src/hosted/studio/pack/api.ts";
+import type { StudioRenderCommand, StudioRenderFinishRequest, StudioRenderFinishResult } from "../../pipeline/src/hosted/studio/pack/api.ts";
 import { loadStudioPack } from "../../pipeline/src/hosted/studio/pack/load.ts";
 import { loadStudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
 import { executeRenderJob } from "../render-worker/execute.ts";
@@ -17,16 +17,18 @@ const command: StudioToolCommand = {
 const registry = { ...base, commands: [...base.commands, command], commandsById: { ...base.commandsById, "ffmpeg/fixture-frames": command } };
 const job = { schemaVersion: 1, jobId: "finish_test", command: "ffmpeg/fixture-frames", params: { output: "result.mp4" }, inputs: [], deadlineMs: 20000 };
 const render = loadStudioPack().code.render as Record<string, StudioRenderCommand>;
-async function execute(finish: NonNullable<StudioRenderCommand["finish"]>) {
- render[job.command] = { scripts: [], finish };
+async function execute(finish: NonNullable<StudioRenderCommand["finish"]>, values?: StudioRenderCommand["values"]) {
+ render[job.command] = { scripts: [], finish, ...(values ? { values } : {}) };
  try { return await executeRenderJob(job, Readable.from([]), registry); }
  finally { delete render[job.command]; }
 }
 
 describe("render finish", () => {
  test("encodes command-produced frames into the declared output", async () => {
+  let receipt: StudioRenderFinishResult | undefined;
   const result = await execute(async (_job, { directory, outputs, run }) => {
    const encoded = await run({ tool: "ffmpeg", input: join(directory, "frame-%d.png"), output: outputs.output!, frames: 24, fps: 24 });
+   receipt = encoded;
    expect(encoded.tool).toEqual({ id: "ffmpeg", version: base.byId.ffmpeg!.version });
    expect(encoded.argv).toEqual(["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", "-f", "image2", "-c:v", "png", "-framerate", "24", "-start_number", "0", "-i", join(directory, "frame-%d.png"), "-frames:v", "24", "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-f", "mp4", outputs.output!]);
    expect(encoded.stdout).toBe("");
@@ -37,8 +39,16 @@ describe("render finish", () => {
    expect(probe.tool).toEqual({ id: "ffprobe", version: base.byId.ffprobe!.version });
    expect(probe.argv).toEqual(["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe", "-show_format", "-show_streams", "-of", "json", outputs.output!]);
    expect(JSON.parse(probe.stdout).streams[0].codec_name).toBe("h264");
+  }, async (_job, { directory, outputs, report }) => {
+   expect(directory).toBeTruthy();
+   expect(outputs.output).toBe(join(directory, "result.mp4"));
+   expect(report).toBeUndefined();
+   return { codeDigest: "sha256:example", reportJson: "{}", encoder: { tool: receipt!.tool, argv: receipt!.argv } };
   });
-  try { expect(result.outcome.outputs[0]).toMatchObject({ name: "result.mp4", mediaType: "video/mp4" }); }
+  try {
+   expect(result.outcome.outputs[0]).toMatchObject({ name: "result.mp4", mediaType: "video/mp4" });
+   expect(result.outcome.values).toEqual({ codeDigest: "sha256:example", reportJson: "{}", encoder: { tool: receipt!.tool, argv: receipt!.argv } });
+  }
   finally { await result.dispose(); }
  });
  test("refuses unlisted tools and paths outside the job", async () => {
@@ -49,6 +59,16 @@ describe("render finish", () => {
   await expect(execute(async (_job, { directory, outputs, run }) => { await symlink("/tmp/outside.png", join(directory, "linked-0.png")); await run({ tool: "ffmpeg", input: join(directory, "linked-%d.png"), output: outputs.output!, frames: 1, fps: 2 }); })).rejects.toThrow();
  });
  test("refuses missing output", async () => {
-  await expect(execute(async () => {})).rejects.toThrow();
+  let called = false;
+  await expect(execute(async () => {}, async () => { called = true; return {}; })).rejects.toThrow();
+  expect(called).toBe(false);
+ });
+ test("refuses reserved and invalid success values", async () => {
+  const finish: NonNullable<StudioRenderCommand["finish"]> = async (_job, { directory, outputs, run }) => {
+   await run({ tool: "ffmpeg", input: join(directory, "frame-%d.png"), output: outputs.output!, frames: 24, fps: 24 });
+  };
+  await expect(execute(finish, async () => ({ runtime: "spoofed" }))).rejects.toThrow("reserved render value: runtime");
+  await expect(execute(finish, async () => ({ bad: Number.NaN }))).rejects.toThrow("invalid render values");
+  await expect(execute(finish, async () => ({ bad: "x".repeat(256 * 1024) }))).rejects.toThrow("size limit");
  });
 });

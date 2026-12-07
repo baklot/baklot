@@ -27,6 +27,14 @@ export const ENGINE_REFERENCED_TECHNIQUES: readonly string[] = [
  "fit-music-to-picture", "time-cut-to-narration", "place-the-mark",
  "composite-real-product", "stage-real-product", "edit-by-note", "make-a-loop",
 ];
+/** Digest the named, already verified script files in canonical name order. */
+export function renderScriptsDigest(scripts: Readonly<Record<string, string>>): string {
+ const canonical = Object.keys(scripts).sort().map(name => `${name}\0sha256:${createHash("sha256").update(readFileSync(scripts[name]!)).digest("hex")}\n`).join("");
+ return `sha256:${createHash("sha256").update(canonical, "utf8").digest("hex")}`;
+}
+
+export type StudioRenderJson = string | number | boolean | null | readonly StudioRenderJson[] | { readonly [key: string]: StudioRenderJson };
+
 
 export type StudioRenderFinishRequest =
  | { readonly tool: "ffmpeg"; readonly input: string; readonly output: string; readonly frames: number; readonly fps: number }
@@ -54,6 +62,13 @@ export interface StudioRenderCommand {
   readonly scripts: Readonly<Record<string, string>>;
   readonly run: (request: StudioRenderFinishRequest) => Promise<StudioRenderFinishResult>;
  }) => Promise<void>;
+ /** Reserved keys: runtime, stdout, prototype-related keys, and keys already supplied by the engine or tool. */
+ readonly values?: (job: StudioRenderJob, context: {
+  readonly directory: string;
+  readonly outputs: Readonly<Record<string, string>>;
+  readonly scripts: Readonly<Record<string, string>>;
+  readonly report: string | undefined;
+ }) => Promise<Readonly<Record<string, StudioRenderJson>>>;
 
  readonly validateRefusal?: (report: unknown, job: StudioRenderJob) => boolean;
  readonly measuredRefusal?: { readonly report: string; readonly output: string };
@@ -221,7 +236,7 @@ function validatePackCode(code: Record<string, unknown>, root: string | undefine
  const renderRoot = resolve(root, "checks/render");
  for (const [command, entry] of Object.entries(code.render)) {
   if (!record(entry) || !Array.isArray(entry.scripts)) throw new StudioPackInvalidError(`render command ${command} scripts are missing`);
-  for (const field of ["prepare", "command", "finish", "validateRefusal"]) {
+  for (const field of ["prepare", "command", "finish", "values", "validateRefusal"]) {
    if (entry[field] !== undefined && typeof entry[field] !== "function") throw new StudioPackInvalidError(`render command ${command} ${field} is not callable`);
   }
   if (entry.measuredRefusal !== undefined && (!record(entry.measuredRefusal) ||
