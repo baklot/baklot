@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { ProductionPlanV3 } from "../../../core/src/production-plan-v3.ts";
-import { INTENT_UNIT, studioDigest, studioMissingJoinUnits, studioProduceRefs, type StudioArtifactSnapshot } from "../../src/hosted/studio/contract.ts";
+import { studioDigest, studioMissingJoinUnits, studioProduceRefs, type StudioArtifactSnapshot } from "../../src/hosted/studio/contract.ts";
 import { checkEditorialCandidate } from "../../src/hosted/studio/editorial/candidate-check.ts";
 import { studioCutJoinsOf } from "../../src/hosted/studio/editorial/cut-joins.ts";
 import { canMakeEditorial, editorialAgentContext } from "../../src/hosted/studio/editorial/cut-sheet.ts";
@@ -9,7 +9,7 @@ import { STUDIO_STARTER } from "../../src/hosted/studio/starter.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { readStudioProductionView } from "../../src/hosted/studio/controller.ts";
 import { lockStudioIntent } from "../../src/hosted/studio/lock.ts";
-import { ADDRESS, OPTIONS, lockIntent, runGate, writeDocument } from "./fixtures/produce-flow.ts";
+import { ADDRESS, OPTIONS, lockIntent, writeDocument } from "./fixtures/produce-flow.ts";
 import { BRIDGE_ID, seedJoinsProduction } from "./fixtures/joins-world.ts";
 import { editorialFixture } from "./fixtures/editorial-engine.ts";
 
@@ -133,7 +133,6 @@ describe("a working join replaces only a held contract bridge", () => {
       schemaVersion: 1, id: BRIDGE_ID, from: "SH02", to: "SH03", intent: "Cut between the shots.",
       method: "cut", frames: 0, audioRelation: "none",
     }, "Use a cut instead of the held bridge");
-    await runGate(db, release, INTENT_UNIT, "animatic", "instrument");
     await lockStudioIntent(db, ADDRESS, { ...OPTIONS, release });
     const after = await readStudioProductionView(db, ADDRESS, release);
     expect(after.run!.run.stations.find((station) => station.slug === "produce")!.units.map((unit) => unit.id)).not.toContain(`bridge/${BRIDGE_ID}`);
