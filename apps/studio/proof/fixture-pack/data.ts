@@ -30,6 +30,43 @@ export const renderData: StudioPackCode["render"] = {
  "ffmpeg/version": { scripts: [] },
 };
 
+// t2-a1: synthetic checks used by the public Checks and delivery fixtures.
+export const fixtureInstruments: StudioPackCode["instruments"] = {
+ "still-decode-dimensions": {
+  kind: "media", name: "Fixture dimensions", labels: { size: "Size" }, judged: [],
+  subject: () => ({ subjects: [] }),
+  operation: (subject, run) => run.measure.measure({ operation: "fixture-dimensions", subject, checks: run.checks, judge: run.judge, scope: run.scope }),
+ },
+ "still-forbidden-text": {
+  kind: "media", name: "Fixture text", labels: { text: "Text" }, judged: ["text"], meter: "gate-instrument",
+  reads: { image: {
+   instructions: "Classify visible text.", reasons: ["text_present"], maxOutputTokens: 256,
+   classified: {
+    answerSchema: { type: "object", properties: { classification: { type: "string" }, confidence: { type: "number" }, explanation: { type: "string" } }, required: ["classification", "confidence", "explanation"], additionalProperties: false },
+    question: () => "Is text visible?",
+    classify: (answer, _input, checks) => {
+     if (typeof answer !== "object" || answer === null || Array.isArray(answer) || typeof answer.classification !== "string") return { unavailable: "invalid answer" };
+     const present = answer.classification !== "none";
+     return checks.map((check) => ({ check, result: present ? "fail" as const : "pass" as const, reasons: present ? ["text_present"] : [], values: {} }));
+    },
+   },
+  } },
+  subject: () => ({ subjects: [] }),
+  operation: (subject, run) => run.measure.measure({ operation: "fixture-text", subject, checks: run.checks, judge: run.judge, meter: "gate-instrument", scope: run.scope }),
+ },
+ "package-inspection": {
+  name: "Fixture package", labels: { spec: "Specification" }, controlsFile: "fixture-package.json", input: "state",
+  run: () => ({ instrument: "package-inspection", result: "pass", checks: [{ instrument: "package-inspection", check: "spec", result: "pass", reasons: [] }] }),
+  runControl: () => ({ instrument: "package-inspection", result: "pass", checks: [{ instrument: "package-inspection", check: "spec", result: "pass", reasons: [] }] }),
+ },
+};
+
+
+import starterManifest from "../../../../packs/starter/pack.json";
+export const fixtureManifest = {
+ ...starterManifest,
+ instruments: { ...starterManifest.instruments, ...Object.fromEntries(Object.keys(fixtureInstruments).map((id) => [id, { module: "index.ts" }])) },
+};
 /** A deliberately synthetic, fake-only model and its complete fact derivations. */
 export function textCatalogFile() {
  const base = {
@@ -157,6 +194,9 @@ export function fixtureRelease() {
    implementationDigest: hostedContentDigest({ fixtureInstrument: node.instrument }),
    controls: Object.fromEntries(node.media.map((medium) => [medium, hostedContentDigest({ fixtureInstrument: node.instrument, medium })])),
   };
+ }
+ for (const instrument of Object.keys(fixtureInstruments)) {
+  instruments[instrument] ??= { implementationDigest: hostedContentDigest({ fixtureInstrument: instrument }), controls: Object.fromEntries(["document", "image"].map((medium) => [medium, hostedContentDigest({ fixtureInstrument: instrument, medium })])) };
  }
  return { ...starterRelease, gate: { ...starterRelease.gate, graphSha256: sha256, instruments } };
 }
