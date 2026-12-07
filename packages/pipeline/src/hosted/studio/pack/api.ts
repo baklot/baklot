@@ -31,6 +31,13 @@ export const ENGINE_REFERENCED_TECHNIQUES: readonly string[] = [
 export type StudioRenderFinishRequest =
  | { readonly tool: "ffmpeg"; readonly input: string; readonly output: string; readonly frames: number; readonly fps: number }
  | { readonly tool: "ffprobe"; readonly input: string };
+export type StudioRenderFinishResult = {
+ readonly tool: { readonly id: string; readonly version: string };
+ readonly argv: readonly string[];
+ readonly stdout: string;
+ readonly stderr: string;
+};
+
 
 export interface StudioRenderCommand {
  readonly scripts: readonly string[];
@@ -45,7 +52,7 @@ export interface StudioRenderCommand {
   readonly directory: string;
   readonly outputs: Readonly<Record<string, string>>;
   readonly scripts: Readonly<Record<string, string>>;
-  readonly run: (request: StudioRenderFinishRequest) => Promise<{ readonly stdout: string; readonly stderr: string }>;
+  readonly run: (request: StudioRenderFinishRequest) => Promise<StudioRenderFinishResult>;
  }) => Promise<void>;
 
  readonly validateRefusal?: (report: unknown, job: StudioRenderJob) => boolean;

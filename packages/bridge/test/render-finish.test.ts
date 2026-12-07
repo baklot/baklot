@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { symlink } from "node:fs/promises";
+import { readFile, symlink } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import type { StudioToolCommand } from "../../core/src/studio/tool-command.ts";
@@ -26,8 +26,16 @@ async function execute(finish: NonNullable<StudioRenderCommand["finish"]>) {
 describe("render finish", () => {
  test("encodes command-produced frames into the declared output", async () => {
   const result = await execute(async (_job, { directory, outputs, run }) => {
-   await run({ tool: "ffmpeg", input: join(directory, "frame-%d.png"), output: outputs.output!, frames: 24, fps: 24 });
+   const encoded = await run({ tool: "ffmpeg", input: join(directory, "frame-%d.png"), output: outputs.output!, frames: 24, fps: 24 });
+   expect(encoded.tool).toEqual({ id: "ffmpeg", version: base.byId.ffmpeg!.version });
+   expect(encoded.argv).toEqual(["ffmpeg", "-nostdin", "-v", "error", "-protocol_whitelist", "file,pipe", "-f", "image2", "-c:v", "png", "-framerate", "24", "-start_number", "0", "-i", join(directory, "frame-%d.png"), "-frames:v", "24", "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-f", "mp4", outputs.output!]);
+   expect(encoded.stdout).toBe("");
+   const bytes = await readFile(outputs.output!);
+   expect(bytes.indexOf("moov")).toBeGreaterThan(-1);
+   expect(bytes.indexOf("mdat")).toBeGreaterThan(bytes.indexOf("moov"));
    const probe = await run({ tool: "ffprobe", input: outputs.output! });
+   expect(probe.tool).toEqual({ id: "ffprobe", version: base.byId.ffprobe!.version });
+   expect(probe.argv).toEqual(["ffprobe", "-v", "error", "-protocol_whitelist", "file,pipe", "-show_format", "-show_streams", "-of", "json", outputs.output!]);
    expect(JSON.parse(probe.stdout).streams[0].codec_name).toBe("h264");
   });
   try { expect(result.outcome.outputs[0]).toMatchObject({ name: "result.mp4", mediaType: "video/mp4" }); }
