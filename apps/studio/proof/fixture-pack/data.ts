@@ -111,12 +111,14 @@ const fixtureEvidenceNodes = [
  ["storyboard", "intent", "intent", "board", "board-index", "board"],
  ["storyboard", "intent", "intent", "greenlight", "fixture-greenlight", "production-plan"],
  ["animatic", "intent", "intent", "animatic", "fixture-animatic", "animatic"],
+ ["animatic", "intent", "intent", "animatic", "animatic-render-otio", "animatic"],
  ["screening", "intent", "intent", "screening", "fixture-screening", "animatic"],
  ["sources", "shot", "shot/{shotId}", "still", "fixture-still", "shot-still/{shotId}/{n}"],
  ["shot-review", "shot", "shot/{shotId}", "technical", "fixture-technical", "take/{shotId}/{n}"],
  ["cut-review", "cut", "cut", "review", "fixture-cut", "cut-proxy"],
  ["bridges", "passage", "passage/{passageId}", "bridge_continuity", "passage-join-instruments", "passage/{passageId}"],
  ["package", "deliver", "deliver", "package", "fixture-package", "production-plan"],
+ ["package", "deliver", "deliver", "package", "package-inspection", "production-plan"],
 ] as const;
 
 export const fixtureEvidence = {
