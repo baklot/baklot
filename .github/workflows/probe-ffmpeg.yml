@@ -1,0 +1,36 @@
+name: Probe FFmpeg master
+on:
+  push:
+    branches: [probe/ffmpeg-master]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile
+      - name: Compare source, master encode and measurement
+        run: |
+          set -eu
+          ffmpeg -version
+          ffmpeg -v error -y -f lavfi -i 'sine=frequency=440:sample_rate=48000:duration=3' -af 'atrim=end_sample=144000' -c:a alac -ac 1 mix.m4a
+          ffmpeg -v error -xerror -nostdin -y -i mix.m4a -map 0:a:0 -vn -c:a pcm_s24le -ar 44100 -ac 1 -af volume=-2dB -map_metadata -1 -fflags +bitexact -f wav master.wav
+          ffmpeg -v error -xerror -nostdin -y -i mix.m4a -map 0:a:0 -vn -c:a pcm_s24le -ar 44100 -ac 1 -map_metadata -1 -fflags +bitexact -f wav no-gain.wav
+          ffmpeg -v error -xerror -nostdin -y -i mix.m4a -map 0:a:0 -vn -c:a pcm_s24le -ar 44100 -ac 1 -af 'volume=-2dB,aresample=44100,atrim=end_sample=132300' -map_metadata -1 -fflags +bitexact -f wav trimmed.wav
+          for file in mix.m4a master.wav no-gain.wav trimmed.wav; do
+            echo "=== $file stream ==="
+            ffprobe -v error -select_streams a:0 -count_frames -show_entries stream=sample_rate,channels,time_base,duration_ts,nb_read_frames -of default=nw=1 "$file"
+            echo "=== decoded s24le bytes (3 per mono sample) ==="
+            ffmpeg -v error -i "$file" -map 0:a:0 -f s24le -acodec pcm_s24le - | wc -c
+            echo "=== direct astats ==="
+            ffmpeg -nostdin -v info -nostats -i "$file" -map 0:a:0 -af 'astats=measure_perchannel=none:measure_overall=Number_of_samples' -f null - 2>&1 | grep 'Number of samples:'
+            echo "=== master loudness measurement ==="
+            ffmpeg -nostdin -v info -nostats -i "$file" -map 0:a:0 -filter_complex '[0:a:0]ebur128=peak=true,astats=measure_perchannel=none:measure_overall=Number_of_samples' -f null - 2>&1 | grep 'Number of samples:'
+          done
+      - name: Exercise master worker
+        run: bun test packages/bridge/test/master.test.ts
