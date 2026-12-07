@@ -25,7 +25,7 @@ const geminiPricingText = `## Synthetic {% id="${geminiModel}" %}\n{% tab title=
 const geminiGuideText = "max_output_tokens applies to the combined total of thinking tokens and output tokens";
 const record = (name: string) => ({ name, summary: "Synthetic wire fixture", site: unknown, signUp: unknown, keysPage: unknown, priceIndexRoutes: [] });
 export const providerData: StudioPackCode["providerData"] = {
- records: { openai: record("OpenAI"), gemini: record("Gemini"), fal: record("fal"), kie: record("KIE"), oxen: record("Oxen"), atlasCloud: record("Atlas Cloud") },
+ records: { openai: record("OpenAI"), gemini: record("Gemini"), fal: record("fal"), kie: record("KIE"), oxen: record("Oxen"), atlasCloud: record("Atlas Cloud"), elevenLabs: record("ElevenLabs") },
  affiliates: {}, oxen: [{ id: "wan-v3-0-video", minSeconds: 1, maxSeconds: 30, resolutions: null, seedParameter: false, costPerSecond: 0.01, costPerSecondByResolution: null }],
  categories: PROVIDER_CATEGORIES.map(({ id, serviceCapabilities }) => ({ id, label: id, sentence: "Synthetic wire fixture.", serviceCapabilities, referenceJob: { inputTokens: 100, outputTokens: 100 }, referenceWords: "Synthetic test request", facts: ["structuredOutput"] })),
  text: { candidates: [{ provider: "openai", model, page, guide }, { provider: "gemini", model: geminiModel, page: geminiPage, guide: geminiGuide, rates: geminiPricing }], sources: { [page]: document(page, pageText), [guide]: document(guide, guideText), [geminiPage]: document(geminiPage, geminiPageText), [geminiGuide]: document(geminiGuide, geminiGuideText), [geminiPricing]: document(geminiPricing, geminiPricingText) } },
