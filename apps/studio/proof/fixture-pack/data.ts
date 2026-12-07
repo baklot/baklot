@@ -135,7 +135,10 @@ export function textCatalogFile() {
  base.operationClasses.push("model-review");
  const entry = { ...base, revision: hostedContentDigest(base) };
  const pointers = ["/quoteRate", "/capabilities/structuredOutput", "/licence/commercialUse", "/deprecation", "/listPrice", ...["protocols", "inputModalities", "outputModalities", "contextTokens", "inputTokens", "outputTokens", "rateCard"].map((key) => `/language/${key}`)];
- return { schemaVersion: 1, provider: "openai", entries: [entry], derivations: { [model]: pointers.map((pointer) => ({ fact: pointer, from: ["synthetic"] })) }, findings: [] };
+ // t2-x4: a model with an unknown listed price exercises the unpriced provider page.
+ const unpricedBase = { ...base, model: "synthetic-unpriced", name: "Synthetic unpriced model", listPrice: unknown };
+ const unpriced = { ...unpricedBase, revision: hostedContentDigest(unpricedBase) };
+ return { schemaVersion: 1, provider: "openai", entries: [entry, unpriced], derivations: { [model]: pointers.map((pointer) => ({ fact: pointer, from: ["synthetic"] })), [unpriced.model]: pointers.filter((pointer) => pointer !== "/listPrice").map((pointer) => ({ fact: pointer, from: ["synthetic"] })) }, findings: [] };
 }
 
 // t2-a1: a fake-priced image reader for checks against the in-process Gemini transport.

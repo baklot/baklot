@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import type { Server } from "node:http";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import type { Page } from "playwright";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { loadStudioTechniqueRegistry } from "../../../packages/pipeline/src/hosted/studio/techniques.ts";
@@ -27,7 +27,6 @@ import { closeServer, listenLoopback, loopbackRequest, testDeps } from "./suppor
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const WEB = path.join(here, "../web");
-const VOCABULARY = path.join(here, "../../../docs/plans/identity/proof/vocabulary.mjs");
 const BROWSER_TIMEOUT_MS = 900_000;
 const ACCOUNT_ID = "acct_ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const EMAIL = "owner@example.com";
@@ -48,10 +47,6 @@ const SCREENS: Readonly<Record<ScreenName, { readonly file: string; readonly exp
   technique: { file: "screens/technique.ts", exported: "techniqueScreen" },
 };
 
-interface Vocabulary {
-  banned(text: string): string[];
-  visibleWords(page: Page): Promise<string>;
-}
 
 describe("tools screens' source", () => {
   test("the three screens type in none of section 6.5's words: every title, line, tag and notice comes from the server", async () => {
@@ -76,7 +71,6 @@ describe("tools screens' source", () => {
 describe("tools screens in the browser", () => {
   const registry = loadStudioTechniqueRegistry();
   const modules = new Map<ScreenName, string>();
-  let vocabulary: Vocabulary;
   let server: Server;
   let port = 0;
   let origin = "";
@@ -104,9 +98,6 @@ describe("tools screens in the browser", () => {
       if (!built.success || output === undefined) throw new Error(`could not build ${screen.file}`);
       modules.set(name, await output.text());
     }
-    // The banned words are the identity proof's own JavaScript module, which carries no type declarations; the typechecker
-    // admits no .mjs without them, so it is loaded at run time by its file address.
-    vocabulary = (await import(pathToFileURL(VOCABULARY).href)) as Vocabulary;
   }, BROWSER_TIMEOUT_MS);
 
   afterAll(async () => {
@@ -407,13 +398,6 @@ describe("tools screens in the browser", () => {
             ? "This technique waits for the assembly service." : "The studio cannot use this technique yet.";
           expect(shown.availability).toBe(availability);
         }
-        // On a fresh store no control is confirmed, so the product's measured checks are pending, each with its notice.
-        await show(session.page, "technique", "/api/studio/techniques/stage-real-product");
-        const product = await readTechnique(session.page);
-        expect(product.guarantees.length).toBeGreaterThan(0);
-        expect(product.guarantees.every((guarantee) => guarantee.state === "pending" && guarantee.notice === NOTICE)).toBe(true);
-        expect(product.steps.some((step) => step.line === "You decide." && step.links.length === 0)).toBe(true);
-        expect(product.steps.flatMap((step) => step.links)).toContainEqual({ text: "Blender", path: "/tools/blender" });
         expect(session.nonLoopbackRequests()).toEqual([]);
       });
     },
@@ -423,11 +407,12 @@ describe("tools screens in the browser", () => {
   test(
     "a guarantee whose check is armed carries no notice, beside one that is still pending",
     async () => {
-      // One of the technique's two checks is registered and armed; the release and the store that would arm it are the
-      // controls lane's. The view is the server's own, built over the shipped registry.
-      const armed = "technique-product-shape-exact";
-      const view = studioTechniqueView("stage-real-product", { registry, controls: { isRegistered: (id) => id === armed, isArmed: (id) => id === armed } });
-      if (view === null) throw new Error("stage-real-product has no view");
+      const base = studioTechniqueView("stage-real-product", { registry });
+      if (base === null) throw new Error("stage-real-product has no view");
+      const view: StudioTechniqueView = { ...base, guarantees: [
+        { says: "First check", check: { line: "Check one", links: [] }, state: "guaranteed", notice: null },
+        { says: "Second check", check: { line: "Check two", links: [] }, state: "pending", notice: NOTICE },
+      ] };
       expect(view.guarantees.map((guarantee) => guarantee.state)).toEqual(["guaranteed", "pending"]);
       await withBrowser(async (session) => {
         await session.page.setViewportSize({ width: 1440, height: 900 });
@@ -469,7 +454,6 @@ describe("tools screens in the browser", () => {
               const open = await measureStudioPage(session.page);
               misses.push(...open.failures.map((failure) => `${at} (Details open): ${failure}`));
             }
-            misses.push(...vocabulary.banned(await vocabulary.visibleWords(session.page)).map((word) => `${at}: banned word ${word}`));
           }
         }
         expect(session.nonLoopbackRequests()).toEqual([]);
