@@ -13,7 +13,7 @@ import { packRoot } from "./studio/pack-link.ts";
  * exactly one derivation. Nothing here defaults a fact: a fact that is not sourced is unknown.
  */
 
-/** Every fact a catalog entry carries, as a JSON pointer inside the entry. Equal to FACT_POINTERS in the house catalog generator (packs/house/catalog/build/generate.ts). */
+/** Every fact a catalog entry carries, as a JSON pointer inside the entry. */
 export const KNOWN_FACT_POINTERS: readonly string[] = [
   "/identity",
   "/quoteRate",

@@ -163,9 +163,8 @@ export function assertCoverageFloorBase(current: CoverageFloor, base: CoverageFl
  assertCoverageFloor(current, baseMedia);
 }
 
-/** Where a base commit from before the floor and the media sets moved into the house pack kept them. */
+/** Earlier public releases stored their floor alongside the engine contracts. */
 const LEGACY_COVERAGE_FLOOR_PATH = "contracts/studio/coverage-floor.json";
-const LEGACY_MEDIA_CONTROLS_DIR = "manifests/studio-controls/media";
 
 /** Read only the trusted commit's floor, or its media sets during the one-time bootstrap. */
 export function floorAtRef(ref: string, git: (args: readonly string[]) => string = (args) =>
@@ -177,7 +176,7 @@ export function floorAtRef(ref: string, git: (args: readonly string[]) => string
   if (git(["ls-tree", "--name-only", commit, "--", path]).trim() === path) return { floor: parseCoverageFloor(JSON.parse(git(["show", `${commit}:${path}`]))) };
  }
  const media: { file: string; bytes: Buffer }[] = [];
- for (const directory of [relative(REPO_ROOT, MEDIA_CONTROLS_DIR), LEGACY_MEDIA_CONTROLS_DIR]) {
+ for (const directory of [relative(REPO_ROOT, MEDIA_CONTROLS_DIR)]) {
   const names = git(["ls-tree", "-r", "--name-only", "-z", commit, "--", directory]).split("\0")
    .filter((path) => path.startsWith(`${directory}/`) && /^[^/]+\.json$/.test(path.slice(directory.length + 1))).sort();
   for (const path of names) media.push({ file: `${MEDIA_CONTROLS_DIR}/${path.slice(directory.length + 1)}`, bytes: Buffer.from(git(["show", `${commit}:${path}`])) });

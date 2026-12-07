@@ -121,6 +121,8 @@ describe("starter pack seam", () => {
   for (const name of ["pack.json", "release.json"]) copyFileSync(join(starter, name), join(fixture, name));
   mkdirSync(join(fixture, "content"));
   mkdirSync(join(fixture, "controls"));
+  mkdirSync(join(fixture, "checks"));
+  copyFileSync(join(starter, "checks/plan-schema.ts"), join(fixture, "checks/plan-schema.ts"));
   copyFileSync(join(starter, "content/evidence.json"), join(fixture, "content/evidence.json"));
   writeFileSync(join(fixture, "index.ts"), [
    'import { packManifest, packRoot } from "../link.ts";',
@@ -159,6 +161,8 @@ describe("starter pack seam", () => {
   for (const name of ["pack.json", "release.json", "index.ts"]) copyFileSync(join(starter, name), join(fixture, name));
   mkdirSync(join(fixture, "content"));
   mkdirSync(join(fixture, "controls"));
+  mkdirSync(join(fixture, "checks"));
+  copyFileSync(join(starter, "checks/plan-schema.ts"), join(fixture, "checks/plan-schema.ts"));
   copyFileSync(join(starter, "content/evidence.json"), join(fixture, "content/evidence.json"));
   const out = join(dir, "out.ts");
   writeFileSync(out, "unchanged");

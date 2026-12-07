@@ -44,7 +44,7 @@ const LOCAL_HOST = "127.0.0.1";
 export const STUDIO_LOCAL_DATABASE_IDENTITY = "local:memory";
 
 /**
- * The quote age the stock local stack gives a quote: the one infra/studio/apphosting.tf sets for the deployed studio (a test keeps them equal).
+ * The quote age the stock local stack gives a quote.
  * A lane that needs another value passes `pricing`.
  */
 export const STUDIO_LOCAL_QUOTE_MAX_AGE_MS = 600_000;
