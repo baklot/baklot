@@ -99,26 +99,23 @@ it("masters a lavfi picture and rejects enlargement", async () => {
   await expect(runMaster(source, { ...req, master: { ...req.master, width: 3840, height: 2160 } })).rejects.toMatchObject({ code: "cannot_upscale" });
   await expect(client.master({ ...req, sourceDigest: input.digest, master: { ...req.master, fps: 25 } }, store)).rejects.toMatchObject({ code: "rate_differs" });
   await expect(client.master({ ...req, sourceDigest: input.digest, master: { ...req.master, width: 1280, height: 700 } }, store)).rejects.toMatchObject({ code: "aspect_differs" });
+  // Lossless, so the decoded program is exactly 3 s on every ffmpeg build (an AAC encoder's priming and padding differ between builds).
   const mix = join(dir, "mix.m4a");
-  const makeMix = spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3", "-c:a", "aac", "-ac", "1", mix]);
+  const makeMix = spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3", "-c:a", "alac", "-ac", "1", mix]);
   if (makeMix.status !== 0) throw new Error(makeMix.stderr.toString());
   const mixInput = await store.put(mix, "audio/mp4");
   const sound = await client.master({ ...req, sourceDigest: mixInput.digest, master: { ...req.master, kind: "sound", container: "wav", codec: "pcm_s24le", width: null, height: null, fps: null, sampleRate: 44100, channels: 1 } }, store);
   expect(sound.output.facts.sampleRate).toBe(44100);
   expect(sound.output.facts.channels).toBe(1);
-  // AAC priming and padding differ between ffmpeg builds, so the program length is bounded by one AAC frame and the master is checked against the decoded source, not a literal.
-  expect(Math.abs(sound.probe.sampleCount! - 144000)).toBeLessThanOrEqual(1152);
-  const expectedMasterSamples = (sourceSamples: number) => Math.round(sourceSamples * 44100 / 48000);
-  expect(Math.abs(sound.output.facts.sampleCount! - expectedMasterSamples(sound.probe.sampleCount!))).toBeLessThanOrEqual(1);
+  expect(sound.output.facts.sampleCount).toBe(132300);
   for (const [container, codec] of [["m4a", "aac"], ["mp3", "mp3"]] as const) {
    const encoded = await client.master({ ...req, sourceDigest: mixInput.digest, master: { ...req.master, kind: "sound", container, codec, width: null, height: null, fps: null, sampleRate: 44100, channels: 1 } }, store);
    expect(encoded.output.facts.audioCodec).toBe(codec);
    expect(encoded.output.facts.sampleCount).not.toBeNull();
    // The source's playable samples are decoded (a 3 s, 48 kHz program), and the master's are checked against them in the worker.
-   expect(Math.abs(encoded.probe.sampleCount! - 144000)).toBeLessThanOrEqual(1152);
-   const expectedSamples = expectedMasterSamples(encoded.probe.sampleCount!);
-   if (container === "mp3") expect(Math.abs(encoded.output.facts.sampleCount! - expectedSamples)).toBeLessThanOrEqual(MASTER_MP3_SAMPLE_ALLOWANCE);
-   else expect(Math.abs(encoded.output.facts.sampleCount! - expectedSamples)).toBeLessThanOrEqual(1);
+   expect(encoded.probe.sampleCount).toBe(144000);
+   if (container === "mp3") expect(Math.abs(encoded.output.facts.sampleCount! - 132300)).toBeLessThanOrEqual(MASTER_MP3_SAMPLE_ALLOWANCE);
+   else expect(encoded.output.facts.sampleCount).toBe(132300);
   }
   const silentPicture = join(dir, "silent.mp4");
   const makeSilent = spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "color=black:s=320x180:r=30:d=1", "-an", "-c:v", "libx264", silentPicture]);
