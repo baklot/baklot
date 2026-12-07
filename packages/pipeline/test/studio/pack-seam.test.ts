@@ -113,29 +113,37 @@ describe("studio pack seam", () => {
  });
 });
 
-test("loads a pack whose instrument module imports engine graph and binding state", () => {
+test("loads a pack whose instruments import graph consumers in either order", () => {
  const repo = resolve(import.meta.dir, "../../../..");
  const studio = join(repo, "packages/pipeline/src/hosted/studio");
  const starter = join(repo, "packs/starter");
  const instrument = join(root, "instrument.ts");
- writeFileSync(instrument, `import ${JSON.stringify(join(studio, "graph.ts"))};
-import ${JSON.stringify(join(studio, "binding-state.ts"))};
-export { pack } from ${JSON.stringify(join(starter, "index.ts"))};
-`);
+ const consumers = [...new Bun.Glob("**/*.ts").scanSync(studio)]
+  .filter((file) => /from\s+["'][^"']*dependency-graph\.ts["']/.test(readFileSync(join(studio, file), "utf8")));
+ consumers.push("dependency-graph.ts");
+ expect(consumers).toContain("audio/consent.ts");
  const link = `export { default as packManifest } from ${JSON.stringify(join(starter, "pack.json"))};
 export { default as packRelease } from ${JSON.stringify(join(starter, "release.json"))};
 export { default as packEvidence } from ${JSON.stringify(join(starter, "content/evidence.json"))};
 export { pack as packCode } from ${JSON.stringify(instrument)};
 export function packRoot() { return ${JSON.stringify(starter)}; }`;
- const script = `Bun.plugin({ name: "synthetic-pack", setup(build) {
-  build.onLoad({ filter: /pack-link\\.ts$/ }, () => ({ contents: ${JSON.stringify(link)}, loader: "ts" }));
-} });
-const { loadStudioPack } = await import(${JSON.stringify(join(studio, "pack/load.ts"))});
-if (!loadStudioPack().code.instruments["basic-plan-schema"]) throw new Error("instrument missing");`;
- const result = Bun.spawnSync([process.execPath, "-e", script], { cwd: repo, stdout: "pipe", stderr: "pipe" });
- expect(result.stderr.toString()).toBe("");
- expect(result.exitCode).toBe(0);
-});
+ for (const consumer of consumers) {
+  const module = join(studio, consumer);
+  writeFileSync(instrument, `import ${JSON.stringify(module)};
+export { pack } from ${JSON.stringify(join(starter, "index.ts"))};`);
+  for (const first of [module, join(studio, "pack/load.ts")]) {
+   // Install the link before importing either side of the intentionally cyclic module graph.
+   const script = `Bun.plugin({ name: "synthetic-pack", setup(build) {
+    build.onLoad({ filter: /pack-link\\.ts$/ }, () => ({ contents: ${JSON.stringify(link)}, loader: "ts" }));
+   } });
+   await import(${JSON.stringify(first)});
+   const { loadStudioPack } = await import(${JSON.stringify(join(studio, "pack/load.ts"))});
+   if (!loadStudioPack().code.instruments["basic-plan-schema"]) throw new Error("instrument missing");`;
+   const result = Bun.spawnSync([process.execPath, "-e", script], { cwd: repo, stdout: "pipe", stderr: "pipe" });
+   if (result.exitCode !== 0) throw new Error(`${consumer}, first ${first}: ${result.stderr.toString()}`);
+  }
+ }
+}, 120_000);
 
 test("referenced technique list follows engine references", () => {
  const repo = resolve(import.meta.dir, "../../../..");
