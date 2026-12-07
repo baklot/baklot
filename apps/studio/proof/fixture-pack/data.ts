@@ -268,6 +268,8 @@ export const fixtureEvidence = {
     ...(instrument === "fixture-animatic" ? [{ selector: "production-plan", edge: "binds" }] : []),
     ...(instrument === "fixture-technical" ? [{ selector: "shot-still/{shotId}@approved", edge: "binds" }] : []),
     ...(instrument === "fixture-cut-lock" ? [{ selector: "sound-edit", edge: "binds" }] : []),
+    // t2-x1: caption revisions invalidate the synthetic assembly check.
+    ...(instrument === "fixture-assembly" ? [{ selector: "captions", edge: "binds" }] : []),
    ] },
   })),
   ...["still-decode-dimensions", "still-forbidden-text"].map((instrument) => ({
