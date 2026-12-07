@@ -56,7 +56,7 @@ it("refuses a probe with no container", async () => {
     stderr: Buffer.from("[Parsed_ebur128_0 @ 0x1] t: 3.0  TARGET:-23 LUFS    M: -20.0 S: -20.0     I: -20.0 LUFS       LRA:   0.0 LU  FTPK: -2.0 dBFS  TPK: -2.0 dBFS\nSummary:\n I: -20 LUFS\n LRA: 1 LU\n Peak: -2 dBFS")
    };
   })).rejects.toMatchObject({ code: "source_unreadable", detail: "Program container is unavailable" });
-  expect(calls).toEqual(["ffprobe/master-facts", "ffmpeg/loudness", "ffmpeg/loudness-range"]);
+  expect(calls).toEqual(["ffprobe/master-facts"]);
  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 

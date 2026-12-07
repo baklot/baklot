@@ -43,14 +43,23 @@ const PRODUCTION_GRAPHS: Readonly<Record<string, true>> = {
 function safeFilter(command: string, name: string, value: string): boolean {
   if (command.startsWith("master-")) {
     if (name === "gain-filter") {
-      const match = /^volume=(-?\d+(?:\.\d+)?)dB$/.exec(value);
-      return match !== null && Math.abs(Number(match[1])) <= 100;
+      const match = /^(?:atrim=end_sample=([1-9]\d*),)?volume=(-?\d+(?:\.\d+)?)dB$/.exec(value);
+      return match !== null && (match[1] === undefined || Number.isSafeInteger(Number(match[1]))) && Math.abs(Number(match[2])) <= 100;
     }
     if (name === "picture-filter" && command === "master-picture") {
       const match = /^scale=([1-9]\d{0,3}):([1-9]\d{0,3}):flags=lanczos,format=yuv420p$/.exec(value);
       return match !== null && Number(match[1]) <= 8192 && Number(match[2]) <= 8192;
     }
     return false;
+  }
+  if (command === "loudness" || command === "loudness-range") {
+    if (name !== "graph") return false;
+    const trim = "(?:atrim=end_sample=([1-9]\\d*),)?";
+    const expression = command === "loudness"
+      ? `^\\[0:a:0\\]asplit=2\\[count_in\\]\\[loud_in\\];\\[count_in\\]astats=measure_perchannel=none:measure_overall=Number_of_samples\\[count\\];\\[loud_in\\]${trim}ebur128=peak=true\\[loud\\]$`
+      : `^\\[0:a:0\\]${trim}apad=pad_dur=1\\.5,ebur128$`;
+    const match = new RegExp(expression).exec(value);
+    return match !== null && (match[1] === undefined || Number.isSafeInteger(Number(match[1])));
   }
   if (command === "review-audio-concat") {
     const match = /concat=n=([1-9]\d*):v=0:a=1\[out\]$/.exec(value);

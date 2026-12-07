@@ -66,6 +66,8 @@
         "+bitexact",
         "-flags:a",
         "+bitexact",
+        "-movie_timescale",
+        "48000",
         "-movflags",
         "+faststart",
         "-f",
@@ -89,7 +91,7 @@
         },
         "gain-filter": {
           "kind": "filter",
-          "pattern": "^volume=-?[0-9]+(?:\\.[0-9]+)?dB$",
+          "pattern": "^(?:atrim=end_sample=[1-9][0-9]*,)?volume=-?[0-9]+(?:\\.[0-9]+)?dB$",
           "min": null,
           "max": null
         },
@@ -147,6 +149,8 @@
         "+bitexact",
         "-flags:a",
         "+bitexact",
+        "-movie_timescale",
+        "48000",
         "-movflags",
         "+faststart",
         "-f",
@@ -164,7 +168,7 @@
         },
         "gain-filter": {
           "kind": "filter",
-          "pattern": "^volume=-?[0-9]+(?:\\.[0-9]+)?dB$",
+          "pattern": "^(?:atrim=end_sample=[1-9][0-9]*,)?volume=-?[0-9]+(?:\\.[0-9]+)?dB$",
           "min": null,
           "max": null
         },
@@ -266,6 +270,10 @@
         "-1",
         "-fflags",
         "+bitexact",
+        "-movie_timescale",
+        {
+          "param": "sample-rate"
+        },
         "-movflags",
         "+faststart",
         "-f",
@@ -295,7 +303,7 @@
         },
         "gain-filter": {
           "kind": "filter",
-          "pattern": "^volume=-?[0-9]+(?:\\.[0-9]+)?dB$",
+          "pattern": "^(?:atrim=end_sample=[1-9][0-9]*,)?volume=-?[0-9]+(?:\\.[0-9]+)?dB$",
           "min": null,
           "max": null
         },
@@ -377,7 +385,7 @@
         },
         "gain-filter": {
           "kind": "filter",
-          "pattern": "^volume=-?[0-9]+(?:\\.[0-9]+)?dB$",
+          "pattern": "^(?:atrim=end_sample=[1-9][0-9]*,)?volume=-?[0-9]+(?:\\.[0-9]+)?dB$",
           "min": null,
           "max": null
         },
@@ -453,7 +461,7 @@
         },
         "gain-filter": {
           "kind": "filter",
-          "pattern": "^volume=-?[0-9]+(?:\\.[0-9]+)?dB$",
+          "pattern": "^(?:atrim=end_sample=[1-9][0-9]*,)?volume=-?[0-9]+(?:\\.[0-9]+)?dB$",
           "min": null,
           "max": null
         },
@@ -473,6 +481,7 @@
       "argv": [
         "ffmpeg",
         "-nostdin",
+        "-xerror",
         "-v",
         "info",
         "-nostats",
@@ -480,10 +489,12 @@
         {
           "param": "input"
         },
-        "-map",
-        "0:a:0",
         "-filter_complex",
-        "[0:a:0]ebur128=peak=true,astats=measure_perchannel=none:measure_overall=Number_of_samples",
+        { "param": "graph" },
+        "-map",
+        "[count]",
+        "-map",
+        "[loud]",
         "-f",
         "null",
         "-"
@@ -492,6 +503,12 @@
         "input": {
           "kind": "input",
           "pattern": null,
+          "min": null,
+          "max": null
+        },
+        "graph": {
+          "kind": "filter",
+          "pattern": "^.+$",
           "min": null,
           "max": null
         }
@@ -505,6 +522,7 @@
       "argv": [
         "ffmpeg",
         "-nostdin",
+        "-xerror",
         "-v",
         "info",
         "-nostats",
@@ -515,7 +533,7 @@
         "-map",
         "0:a:0",
         "-filter_complex",
-        "[0:a:0]apad=pad_dur=1.5,ebur128",
+        { "param": "graph" },
         "-f",
         "null",
         "-"
@@ -524,6 +542,12 @@
         "input": {
           "kind": "input",
           "pattern": null,
+          "min": null,
+          "max": null
+        },
+        "graph": {
+          "kind": "filter",
+          "pattern": "^.+$",
           "min": null,
           "max": null
         }
