@@ -24,7 +24,7 @@ bun run pack:link packs/starter
 bun run studio:path
 ```
 
-`studio:path` builds the studio, links a temporary copy of the starter pack with a fictional catalog that local fakes answer, and drives the real studio in a headless browser. It signs in with an emailed code, enrols a passkey, sets spending limits, asks for a change to the script, accepts it, runs the plan instrument, and reloads against a second server. It spends nothing and sends no request off your machine. The last lines of a passing run include:
+`studio:path` builds the studio, links a temporary copy of the starter pack with a fictional catalog that local fakes answer, and drives the real studio in a headless browser. It signs in with an emailed code, enrolls a passkey, sets spending limits, asks for a change to the script, accepts it, runs the plan instrument, and reloads against a second server. Vendor calls go to the local fakes, so no money moves, and a passing run reports `0 non-loopback requests`. Its last lines include:
 
 ```
 STUDIO PATH plan instruments: plan revision 2: basic-plan-schema passed
@@ -106,6 +106,6 @@ The full suite, `bun run test`, needs the native media tools listed in `.github/
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately as described in [SECURITY.md](SECURITY.md), not in a public issue.
 
-## Licence
+## License
 
 Baklot is licensed under the [Functional Source License 1.1 with an Apache 2.0 future grant](LICENSE) (FSL-1.1-ALv2). Two years after each release, that release is also available under the Apache License 2.0. See [NOTICE](NOTICE) for third-party notices. The typefaces in `packages/identity/assets/fonts` are under the SIL Open Font License.
