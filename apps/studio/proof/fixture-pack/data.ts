@@ -327,3 +327,5 @@ export function audioCatalogFiles() {
 
 // t2-y1: the synthetic text route accepts the larger output-cap fixture.
 Object.assign(providerData.text.sources, { [page]: document(page, pageText.replace("10,000 max output tokens", "20,000 max output tokens")) });
+// t2-y2: both checks are exercised by independent synthetic controls.
+Object.assign(fixtureInstruments["still-decode-dimensions"]!, { labels: { decodes: "Decodes", size: "Size" } });

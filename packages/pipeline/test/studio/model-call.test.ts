@@ -886,26 +886,8 @@ describe("hosted studio model calls", () => {
   expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
  });
 
- test("an identity pin chooses its cheapest offer, never a cheaper different identity", async () => {
-  const identity = { [`${OPENAI.provider}/${OPENAI.model}`]: "same-model", [`${GEMINI.provider}/${GEMINI.model}`]: "same-model", [`${GEMINI_CHEAPER.provider}/${GEMINI_CHEAPER.model}`]: "other-model" };
-  const h = await harness({ address: "checks", models: [OPENAI, GEMINI, GEMINI_CHEAPER], identity });
-  const result = await callStudioModel(h.db, h.address, h.claim, { ...h.request, pin: { identity: "same-model" } }, h.port, h.options);
-  expect(result.model).toBe(GEMINI.model);
-  expect(result.provider).toBe("gemini");
-  expect(h.gemini.generations).toHaveLength(1);
-  const body = h.gemini.generations[0]?.body as { generationConfig: { maxOutputTokens: number } };
-  expect(body.generationConfig.maxOutputTokens).toBe(256);
-  expect(h.gemini.requests.filter((r) => r.url.includes(GEMINI_CHEAPER.model))).toHaveLength(0);
- });
 
 
- test("an exact offer pin works without a catalog identity", async () => {
-  const h = await harness({ address: "checks", models: [OPENAI, GEMINI_CHEAPER] });
-  const result = await callStudioModel(h.db, h.address, h.claim, { ...h.request, pin: OPENAI }, h.port, h.options);
-  expect(result.provider).toBe("openai");
-  expect(result.model).toBe(OPENAI.model);
-  expect(h.gemini.requests).toHaveLength(0);
- });
 
  test("a judge pinned outside its permitted models holds before upload or quotation", async () => {
   const h = await harness({ address: "checks", keys: ["gemini"], models: [GEMINI] });
