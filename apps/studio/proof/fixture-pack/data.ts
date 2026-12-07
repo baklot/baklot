@@ -121,6 +121,10 @@ export const fixtureEvidence = {
    afterBase: 0,
    node: { station, unitKind, unit, gate, instrument, authority: "instrument" as const, decides: "required" as const, media: ["document"], inputs: [{ selector, edge: "binds" }] },
   })),
+  ...["still-decode-dimensions", "still-forbidden-text"].map((instrument) => ({
+   afterBase: 0,
+   node: { station: "sources", unitKind: "shot", unit: "shot/{shotId}", gate: "still", instrument, authority: "instrument" as const, decides: "required" as const, media: ["image"], inputs: [{ selector: "shot-still/{shotId}/{n}", edge: "binds" }] },
+  })),
  ],
 };
 
