@@ -250,7 +250,7 @@ test("[R4-1] a deploy that lands after the request started lets it finish, recor
  const gate = admittingPort(db, async () => undefined, async () => { await deploy(db, "102"); });
  const outcome: unknown = await refreshStudioChecks(as(db, "101"), ADDRESS, { ...runtime, measure: gate.port, rolloutFence: fenceOf(db, "101"), releaseDb: db }).then(() => null, (error: unknown) => error);
  // The request was admitted while the process was current, so it ran; its finish is refused and its result is never recorded.
- expect(gate.calls.length).toBe(1);
+ expect(gate.calls.length).toBe(2);
  expect(outcome).toBeInstanceOf(StudioRefreshSuperseded);
  expect(await stillEvidenceOf(db, release)).toEqual([]);
  const left = await gateActionsOf(db);

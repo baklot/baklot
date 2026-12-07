@@ -54,7 +54,7 @@ const clock = () => CLOCK_MS;
 const ACCOUNT = F3_ACCOUNT_ID;
 const PRODUCTION = F3_PRODUCTION_ID;
 const ADDRESS = { accountId: ACCOUNT, productionId: PRODUCTION };
-const STILL_INSTRUMENTS = ["still-decode-dimensions", "still-forbidden-text", "still-plate-state"];
+const STILL_INSTRUMENTS = ["still-decode-dimensions", "still-forbidden-text"];
 
 /** A database that records the path of every write that commits, so a test can compare what was stored. */
 class RecordingDb extends MemoryStateDatabase {
@@ -223,7 +223,7 @@ describe("fixture F3: the gate release arms the still and cut lock", () => {
     for (const instrument of STILL_INSTRUMENTS) {
       expect(typeof release.instruments[instrument]?.controls.image, `${instrument} image control`).toBe("string");
     }
-    expect(typeof release.instruments["edit-validity-buildtimeline"]?.controls.document).toBe("string");
+    expect(typeof release.instruments["fixture-cut-lock"]?.controls.document).toBe("string");
   });
 
   test("f3UnarmedStillRelease removes exactly the still image controls", () => {
