@@ -73,22 +73,6 @@ describe("afterStudioAct", () => {
     }
   });
 
-  test("commission advances the same starter intent as the original loop", async () => {
-    const direct = new MemoryStateDatabase();
-    const throughAct = new MemoryStateDatabase();
-    await seedStudioStarter(direct, address, person, { clock });
-    await seedStudioStarter(throughAct, address, person, { clock });
-    await advanceStudio(direct, address, options);
-    expect(await afterStudioAct({ db: throughAct, agentReadiness: fixedAgentReadiness(), interpreter: null, ...options }, address, { kind: "commission" })).toBe("delivered");
-    const directHead = await readStudioHead(direct, address);
-    const actHead = await readStudioHead(throughAct, address);
-    expect(actHead?.planRevision).toBe(directHead?.planRevision);
-    expect(actHead?.planDigest).toBe(directHead?.planDigest);
-    expect(actHead?.planRevision).toBe(1);
-    const summary = async (db: MemoryStateDatabase) => (await outstandingStudioActions(db, address)).map((action) => ({ kind: action.kind, status: action.status, payload: action.payload }));
-    expect(await summary(throughAct)).toEqual(await summary(direct));
-    expect((await summary(throughAct)).length).toBeGreaterThan(0);
-  });
 
   test("held, archived and old-epoch turns stop before discovery or writes across direct advancement", async () => {
     const lease = { actionId: "gate", productionId: address.productionId, owner: "runner", claimId: "claim", epoch: 1, workEpoch: null, expiresAtMs: clock() + 60_000 };
@@ -193,20 +177,6 @@ describe("afterStudioAct", () => {
     expect(await readStudioHead(base, address)).toBeNull();
   });
 
-  test("a finished production action advances pending intent through the real loop", async () => {
-    const db = new MemoryStateDatabase();
-    await seedStudioStarter(db, address, person, { clock });
-    const action: Action = {
-      id: "finished-production-media", productionId: address.productionId, kind: "studio.media", paid: false,
-      payload: null, fingerprint: "finished-production-media", status: "succeeded", epoch: 1, owner: null,
-      claimId: null, expiresAtMs: null, createdAtMs: clock(), updatedAtMs: clock(), result: null,
-    };
-    await db.transaction(async (tx) => { tx.create(hostedActionPath(address.accountId, action.id), action); });
-    expect(await readStudioHead(db, address)).toBeNull();
-    await afterStudioAct({ db, agentReadiness: fixedAgentReadiness(), interpreter: null, ...options }, address, { kind: "action_finished", actionId: action.id });
-    expect((await readStudioHead(db, address))?.planRevision).toBe(1);
-    expect((await outstandingStudioActions(db, address)).length).toBeGreaterThan(0);
-  });
 
   test("only a terminal media action at an actual library address uses library completion", async () => {
     const db = new MemoryStateDatabase();

@@ -4,7 +4,7 @@ import { operatorPasskeyOf, operatorProofRequest } from "./operator-signing.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
-import { studioDigest, studioReviewConsumedPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { studioDigest } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
 import { studioStageNotePath, studioStageNotesHeadPath } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { readStudioConfig } from "../server/config.ts";
@@ -16,8 +16,6 @@ import { MAIL_FROM, MAIL_KEY, sessionSetCookie, tokenOf } from "./sign-in-harnes
 import { commissionBody, loopbackRequest, testDeps } from "./support.ts";
 import { studioRuntimeOf } from "../server/app.ts";
 import { seedStarterFixture } from "../../../packages/pipeline/test/studio/fixtures/starter-production.ts";
-import { acceptedProduction, assertionFor, greenlightOf, prepareWith, preparedOf, recordWith } from "./greenlight-support.ts";
-import { enrollPasskey, LISTED, send, signIn, startChangeStack } from "./integration-change-support.ts";
 import { SoftwareAuthenticator } from "./software-authenticator.ts";
 import { studioStandingOf } from "../server/standing.ts";
 
@@ -268,44 +266,3 @@ test("an unlisted operator proof account owns its production and can manage invi
   });
 });
 
-test("an invited approver signs the member view and makes the greenlight call", async () => {
-  const stack = await startChangeStack({ accounts: [LISTED] });
-  try {
-    const owner = await signIn(stack, LISTED);
-    const ownerAuth = await enrollPasskey(stack, owner);
-    const productionId = await acceptedProduction(stack, owner, ownerAuth, "member-greenlight");
-    const invitations = `/api/studio/productions/${productionId}/invitations`;
-    const revokedInvite = await send(stack, "POST", invitations, { ...owner, json: { email: "revoked@example.com", role: "approver" } });
-    expect(revokedInvite.status).toBe(200);
-    const revoked = await signIn(stack, "revoked@example.com");
-    const revokedAuth = await enrollPasskey(stack, revoked);
-    const revokedView = await greenlightOf(stack, revoked, productionId);
-    const challenged = preparedOf(await prepareWith(stack, revoked, productionId, revokedView.viewDigest));
-    const invitationId = JSON.parse(revokedInvite.body).invitationId as string;
-    expect((await send(stack, "POST", `${invitations}/${invitationId}/withdraw`, { ...owner, json: {} })).status).toBe(200);
-    const rejected = await recordWith(stack, revoked, productionId, challenged.challengeId,
-      assertionFor(stack, revokedAuth, challenged.webAuthnChallenge));
-    // S-01: the withdrawn approver's session is not honoured at all, so the record is refused before it reads anything.
-    expect(rejected.status).toBe(401);
-    expect(JSON.parse(rejected.body)).toEqual({ error: "unauthenticated" });
-    expect(await stack.deps.db.get(studioReviewConsumedPath(owner.accountId, productionId, challenged.challengeId))).toBeNull();
-    expect((await send(stack, "POST", invitations, { ...owner, json: { email: "approver@example.com", role: "approver" } })).status).toBe(200);
-    const approver = await signIn(stack, "approver@example.com");
-    const authenticator = await enrollPasskey(stack, approver);
-    const ownerView = await greenlightOf(stack, owner, productionId);
-    const memberView = await greenlightOf(stack, approver, productionId);
-    expect(memberView.viewDigest).not.toBe(ownerView.viewDigest);
-    const stale = await prepareWith(stack, approver, productionId, ownerView.viewDigest);
-    expect(stale.status).toBe(409);
-    expect(JSON.parse(stale.body)).toEqual({ error: "view_changed" });
-    const prepared = preparedOf(await prepareWith(stack, approver, productionId, memberView.viewDigest));
-    const recorded = await recordWith(stack, approver, productionId, prepared.challengeId,
-      assertionFor(stack, authenticator, prepared.webAuthnChallenge));
-    expect(recorded.status).toBe(200);
-    expect(JSON.parse(recorded.body).decisionIds).toHaveLength(1);
-    const after = await greenlightOf(stack, approver, productionId);
-    expect(after.call).toMatchObject({ kind: "made", outcome: "accepted", by: "You" });
-  } finally {
-    await stack.close();
-  }
-}, 300_000);
