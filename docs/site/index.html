@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Baklot: a production engine for planning and assembling media</title>
+<meta name="description" content="Baklot moves a production from intent to cut to delivered package, and checks each station's gates before the work moves on. Your studio's pipelines, checks and providers live in a pack.">
+<meta property="og:title" content="Baklot">
+<meta property="og:description" content="A production engine for planning and assembling media, with a gate at every station.">
+<meta property="og:image" content="images/og.jpg">
+<meta property="og:type" content="website">
+<meta name="theme-color" content="#0b0d11">
+<link rel="icon" href="brand/gate.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/atkinson-hyperlegible-next-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="site.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="rail">
+  <a class="home" href="./" aria-current="page"><img src="brand/wordmark.svg" alt="Baklot home" width="120" height="30"></a>
+  <nav aria-label="Site">
+    <ul>
+      <li><a href="guide/getting-started.html">Get started</a></li>
+      <li><a href="guide/stations-and-gates.html">Stations and gates</a></li>
+      <li><a href="guide/packs.html">Packs</a></li>
+      <li><a href="guide/catalog.html">Catalog</a></li>
+      <li><a href="https://github.com/baklot/baklot">Source</a></li>
+    </ul>
+  </nav>
+</header>
+
+<main id="main">
+  <section class="door" aria-labelledby="door-title">
+    <img src="images/backlot-door.webp" width="1536" height="1024" alt="A soundstage door stands half open on a studio lot at night, warm light from the set spilling across wet asphalt." fetchpriority="high">
+    <div class="words">
+      <img class="mark" src="brand/wordmark.svg" alt="Baklot" width="420" height="104">
+      <h1 id="door-title">Plan, make and deliver media, with a gate at every station.</h1>
+      <p class="lede">Baklot is a production engine. A production moves from intent to a cut to a delivered package, and each station holds until its gates are answered by an instrument you wrote or a person you named. Everything particular to your studio, from its pipelines to the providers it may call, lives in a pack.</p>
+      <div class="slate" role="group" aria-label="Commands to run the starter">
+        <div>$ bun install
+$ bun run pack:link packs/starter
+$ bun run studio:path
+<span class="ok">STUDIO PATH OK</span></div>
+      </div>
+      <p class="slate-note">The starter path drives the real studio in a headless browser against local fakes. It spends nothing and sends no request off your machine.</p>
+    </div>
+  </section>
+
+  <section class="line" aria-labelledby="line-title">
+    <figure>
+      <img src="images/light-box.webp" width="1200" height="800" alt="A strip of film negative lies across a lit light box, a brass loupe resting on one frame.">
+    </figure>
+    <div class="text">
+      <h2 id="line-title">Three stations, in one direction</h2>
+      <p>Intent locks the plan. Produce locks the cut. Deliver locks the package. Each station runs every unit of work through make, challenge and resolve: one worker makes it, another argues with it, the last settles what the station keeps.</p>
+      <p>The pack names the gates. These are the starter's, for a film:</p>
+      <ol class="track">
+        <li>
+          <h3>intent</h3>
+          <p class="locks">locks the intent</p>
+          <ul class="gates"><li>plan</li><li>board</li><li>greenlight</li><li>animatic</li><li>screening</li></ul>
+        </li>
+        <li>
+          <h3>produce</h3>
+          <p class="locks">locks the cut</p>
+          <ul class="gates"><li>technical</li><li>review</li><li>assembly</li></ul>
+        </li>
+        <li>
+          <h3>deliver</h3>
+          <p class="locks">locks the package</p>
+          <ul class="gates"><li>package</li></ul>
+        </li>
+      </ol>
+    </div>
+  </section>
+
+  <section class="ledger-band" aria-labelledby="ledger-title">
+    <div class="text">
+      <h2 id="ledger-title">A gate that could not run has not failed</h2>
+      <p>A missing tool or an unreachable reviewer leaves the work unjudged. Baklot records that as its own outcome, so a shot never spends a retry on a problem it does not have, and nothing ships because a check quietly did not run.</p>
+      <div class="ledger">
+        <table>
+          <thead><tr><th scope="col">Outcome</th><th scope="col">Meaning</th><th scope="col">Effect</th></tr></thead>
+          <tbody>
+            <tr><td><code>pass</code></td><td>Judged and satisfied</td><td>The unit may advance</td></tr>
+            <tr><td><code>fail</code></td><td>Judged and found wanting</td><td>Spends a retry</td></tr>
+            <tr><td><code>env_blocked</code></td><td>The gate could not run</td><td>The unit holds; no retry spent</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>A gate with no recorded outcome blocks. <a href="guide/stations-and-gates.html">How gates are decided</a></p>
+    </div>
+    <figure>
+      <img src="images/review-room.webp" width="1200" height="800" alt="A dark review room: a monitor shows a harbor at dawn above a waveform scope, an empty chair in the foreground.">
+    </figure>
+  </section>
+
+  <section class="case" aria-labelledby="case-title">
+    <div class="text">
+      <h2 id="case-title">Your studio travels in a pack</h2>
+      <p>The engine runs one pack, linked at build time through a single generated file. Swap the pack and the engine source stays the same.</p>
+      <p>The starter is complete and fictional: a harbor at dawn, seventeen agent charters, forty-four agent tasks, eleven techniques, one instrument with its controls, and an empty catalog.</p>
+      <dl class="tree">
+        <dt>pack.json</dt><dd>id, engine API version, the files the image carries, the instruments it declares</dd>
+        <dt>index.ts</dt><dd>the code the engine calls: instruments, techniques, hooks, render, review</dd>
+        <dt>content/</dt><dd>pipelines, evidence, techniques, agents, the starter brief</dd>
+        <dt>controls/</dt><dd>inputs each instrument must pass and must refuse</dd>
+        <dt>catalog/</dt><dd>the providers and models the studio may call, locked</dd>
+        <dt>release.json</dt><dd>digests of every check and technique the gate trusts</dd>
+      </dl>
+      <p class="figure-note"><a href="guide/packs.html">Write your own pack</a></p>
+    </div>
+    <figure>
+      <img src="images/road-case.webp" width="1200" height="800" alt="An open road case seen from above, packed in foam: three film cans, a coiled cable, a drive and a lens wrapped in cloth.">
+    </figure>
+  </section>
+
+  <section class="run" aria-labelledby="run-title">
+    <div class="text">
+      <h2 id="run-title">One run, start to finish</h2>
+      <p>Lines from <code>bun run studio:path</code> on this repository, with ids trimmed. The path signs in, enrols a passkey, refuses to spend before a limit exists, quotes a change to the script before sending it, accepts it as a new revision, runs the plan instrument, then proves the state survives a second server.</p>
+    </div>
+    <pre aria-label="Excerpt of studio path output">STUDIO PATH sign-in: reader@example.com signed in with an emailed code
+STUDIO PATH passkey: enrolled
+STUDIO PATH starter: seeded with SAMPLE-SH01, script revision 1, plan revision 1
+STUDIO PATH spend: No spending limit set. Nothing can be spent until you set one.
+STUDIO PATH limits: one passkey-confirmed act set the production, pages and change caps
+STUDIO PATH ask: Replace "Morning reaches the harbor." with "Daylight reaches the harbor."
+STUDIO PATH quote: nothing spent, reserved or sent before Send
+STUDIO PATH accept: script revision 2, origin change_request
+STUDIO PATH plan instruments: plan revision 2: basic-plan-schema passed
+STUDIO PATH screens: 13 section 7 passed on 11 screens at 5 viewports
+STUDIO PATH reload: durable after a new browser context and a second server instance
+STUDIO PATH network: 0 non-loopback requests
+<b>STUDIO PATH OK</b></pre>
+  </section>
+
+  <section class="index" aria-labelledby="index-title">
+    <h2 id="index-title">Read the guide</h2>
+    <ol>
+      <li><a href="guide/getting-started.html">Getting started</a><p>From a fresh clone to the studio path passing, and the checks CI runs.</p></li>
+      <li><a href="guide/stations-and-gates.html">Stations and gates</a><p>How a production moves, what the pass loop is, and what a gate can answer.</p></li>
+      <li><a href="guide/packs.html">Packs</a><p>The seam between engine and studio, using the starter as the worked example.</p></li>
+      <li><a href="guide/catalog.html">The catalog</a><p>How a pack names the providers and models the studio may call, and locks them.</p></li>
+    </ol>
+  </section>
+</main>
+
+<footer class="foot">
+  <p>Baklot is licensed under the Functional Source License 1.1 with an Apache 2.0 future grant (FSL-1.1-ALv2): each release becomes Apache 2.0 two years after it ships. See <a href="https://github.com/baklot/baklot/blob/main/LICENSE">LICENSE</a> and <a href="https://github.com/baklot/baklot/blob/main/NOTICE">NOTICE</a>.</p>
+  <p>Set in Atkinson Hyperlegible Next and Mono, under the SIL Open Font License. <a href="https://github.com/baklot/baklot">Source on GitHub</a></p>
+</footer>
+</body>
+</html>

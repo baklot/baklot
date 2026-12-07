@@ -48,6 +48,7 @@ function violations(name: string, source: string): string[] {
       if ((typeof permissions === "string" && (permissions === "write-all" || permissions === "write")) ||
           Object.entries(object(permissions)).some(([key, level]) => level === "write" &&
             !(name === "ci.yml" && job && key === "id-token") &&
+            !(name === "pages.yml" && job === "deploy" && (key === "pages" || key === "id-token")) &&
             !(name === "release.yml" && job === "images" && ["packages", "id-token", "attestations"].includes(key)))) errors.push("write permission");
     }
     for (const child of Object.values(record)) check(child, job);
@@ -70,6 +71,10 @@ describe("workflow policy", () => {
   const release = `on:\n  push:\n    tags: [v*.*.*]\npermissions: {}\njobs:\n  gate:\n    permissions: {contents: read, actions: read, checks: read}\n  images:\n    permissions: {contents: read, packages: write, id-token: write, attestations: write}\n`;
   test("rejects release dispatch", () => expect(violations("release.yml", release.replace("  push:", "  workflow_dispatch:\n  push:"))).toContain("unexpected release trigger"));
   test("rejects release write access outside image job", () => expect(violations("release.yml", release.replace("checks: read", "checks: write"))).toContain("write permission"));
+  const pages = `on:\n  push:\n    branches: [main]\npermissions:\n  contents: read\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    permissions:\n      pages: write\n      id-token: write\n    steps:\n      - uses: actions/deploy-pages@0123456789012345678901234567890123456789\n`;
+  test("allows the Pages deploy job to write Pages", () => expect(violations("pages.yml", pages)).toEqual([]));
+  test("rejects Pages write outside the deploy job", () => expect(violations("pages.yml", pages.replace("  deploy:", "  build:"))).toContain("write permission"));
+  test("rejects contents write in the Pages deploy job", () => expect(violations("pages.yml", pages.replace("pages: write", "contents: write"))).toContain("write permission"));
 });
 
 describe("release gate", () => {
