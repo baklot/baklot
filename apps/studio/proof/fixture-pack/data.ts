@@ -180,6 +180,7 @@ export const fixtureEvidence = {
     ...(instrument === "board-index" ? [{ selector: "shot-contract", edge: "binds" }] : []),
     ...(instrument === "fixture-animatic" ? [{ selector: "production-plan", edge: "binds" }] : []),
     ...(instrument === "fixture-technical" ? [{ selector: "shot-still/{shotId}@approved", edge: "binds" }] : []),
+    ...(instrument === "fixture-cut-lock" ? [{ selector: "sound-edit", edge: "binds" }] : []),
    ] },
   })),
   ...["still-decode-dimensions", "still-forbidden-text"].map((instrument) => ({
