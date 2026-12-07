@@ -30,7 +30,8 @@ function violations(name: string, source: string): string[] {
     if (record.permissions) {
       const permissions = record.permissions;
       if ((typeof permissions === "string" && (permissions === "write-all" || permissions === "write")) ||
-          Object.entries(object(permissions)).some(([key, level]) => level === "write" && !(name === "ci.yml" && job && key === "id-token"))) {
+          Object.entries(object(permissions)).some(([key, level]) => level === "write" && !(name === "ci.yml" && job && key === "id-token")
+            && !(name === "pages.yml" && job === "deploy" && (key === "pages" || key === "id-token")))) {
         if (name !== "release.yml") errors.push("write permission");
       }
     }
@@ -51,4 +52,8 @@ describe("workflow policy", () => {
   test("rejects an unpinned action", () => expect(violations("ci.yml", valid.replace(/0123456789012345678901234567890123456789/, "v4"))).toContain("unpinned uses"));
   test("rejects pull_request_target", () => expect(violations("ci.yml", valid.replace("pull_request,", "pull_request_target,"))).toContain("forbidden trigger"));
   test("rejects a write permission", () => expect(violations("ci.yml", valid.replace("contents: read", "contents: write"))).toContain("write permission"));
+  const pages = `on:\n  push:\n    branches: [main]\npermissions:\n  contents: read\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    permissions:\n      pages: write\n      id-token: write\n    steps:\n      - uses: actions/deploy-pages@0123456789012345678901234567890123456789\n`;
+  test("allows the Pages deploy job to write Pages", () => expect(violations("pages.yml", pages)).toEqual([]));
+  test("rejects Pages write outside the deploy job", () => expect(violations("pages.yml", pages.replace("  deploy:", "  build:"))).toContain("write permission"));
+  test("rejects contents write in the Pages deploy job", () => expect(violations("pages.yml", pages.replace("pages: write", "contents: write"))).toContain("write permission"));
 });

@@ -36,13 +36,13 @@ Each fact with a value has exactly one row in the file's `derivations`, keyed by
 4. Recompute the entry's `revision`: the `hostedContentDigest` of the entry without its `revision` field.
 5. Lock the catalog (below).
 
-You can write the files by hand, or write a generator that builds them. The house pack's generator is in `packs/house/catalog/build/`; it writes the provider files and nothing else.
+You can write the files by hand, or write a generator that builds them. A generator writes the provider files and nothing else. If you keep it in the catalog folder, the lock pins it as an input like any other file there.
 
 ## Lock it
 
 ```
-bun run catalog:lock packs/<id>            writes packs/<id>/catalog/catalog-lock.json
-bun run catalog:lock packs/<id> --check    exits 1 when the lock differs from the catalog
+bun scripts/catalog/lock.ts packs/<id>            writes packs/<id>/catalog/catalog-lock.json
+bun scripts/catalog/lock.ts packs/<id> --check    exits 1 when the lock differs from the catalog
 ```
 
 The tool refuses a catalog that does not verify: a file that fails its schema mirror, an entry whose revision does not recompute, or a fact with a value and no single derivation. It then pins:
