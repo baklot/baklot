@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "proposalId": "prop_2123456789abcdef0123456789abcdef",
+  "asset": {
+    "projectId": "f1-series",
+    "type": "direction-book",
+    "key": "direction-book"
+  },
+  "maker": {
+    "kind": "system",
+    "component": "studio.share"
+  },
+  "summary": "Share the sample direction.",
+  "writes": [
+    {
+      "layer": {
+        "kind": "production",
+        "productionId": "f1-e01"
+      },
+      "artifactId": "direction-book",
+      "type": "direction-book",
+      "baseRevision": 1,
+      "baseDigest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "remove": true,
+      "after": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ],
+  "request": null,
+  "createdAt": "2026-01-01T00:00:00Z"
+}

@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "roles": {
+    "producer": {
+      "label": "Producer agent",
+      "does": "Organizes the production brief."
+    },
+    "story-editor": {
+      "label": "Story editor agent",
+      "does": "Develops the story outline."
+    },
+    "art-director": {
+      "label": "Art director agent",
+      "does": "Plans the visual style."
+    },
+    "music": {
+      "label": "Music agent",
+      "does": "Reviews the musical direction."
+    },
+    "continuity": {
+      "label": "Continuity agent",
+      "does": "Tracks narrative consistency."
+    },
+    "casting": {
+      "label": "Casting agent",
+      "does": "Coordinates roles and performers."
+    },
+    "fact-checker": {
+      "label": "Fact checker agent",
+      "does": "Checks claims against sources."
+    },
+    "voice-director": {
+      "label": "Voice director agent",
+      "does": "Guides spoken delivery."
+    },
+    "editor": {
+      "label": "Editor agent",
+      "does": "Arranges picture and sound."
+    },
+    "picture-reviewer": {
+      "label": "Picture reviewer agent",
+      "does": "Reviews the picture."
+    },
+    "sound-reviewer": {
+      "label": "Sound reviewer agent",
+      "does": "Reviews the audio."
+    },
+    "colorist": {
+      "label": "Colorist agent",
+      "does": "Adjusts the color treatment."
+    },
+    "mix": {
+      "label": "Mix agent",
+      "does": "Balances audio tracks."
+    },
+    "caption": {
+      "label": "Caption agent",
+      "does": "Prepares timed captions."
+    },
+    "audience": {
+      "label": "Audience agent",
+      "does": "Reviews the viewing experience."
+    },
+    "rights": {
+      "label": "Rights agent",
+      "does": "Tracks permissions for materials."
+    },
+    "brand": {
+      "label": "Brand agent",
+      "does": "Checks supplied brand assets."
+    },
+    "invented": {
+      "label": "Producer agent",
+      "does": "Organizes the production brief."
+    }
+  }
+}

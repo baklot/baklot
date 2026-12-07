@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "proposalId": "prop_0123456789abcdef0123456789abcdef",
+  "asset": {
+    "projectId": "f1-series",
+    "type": "cast",
+    "key": "narrator"
+  },
+  "maker": {
+    "kind": "system",
+    "component": "studio.share"
+  },
+  "summary": "Share the sample cast.",
+  "writes": [],
+  "request": null,
+  "createdAt": "2026-01-01T00:00:00Z"
+}

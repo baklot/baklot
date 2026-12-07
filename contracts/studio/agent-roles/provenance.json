@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "valid-roles.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-roles.schema.json"],
+      "assumptions": [],
+      "dropped": []
+    },
+    "invalid-missing-role.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-roles/valid-roles.json"],
+      "assumptions": ["The required rights role is removed from the synthetic example."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/roles", "keyword": "required" }
+    },
+    "invalid-unknown-role.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-roles/valid-roles.json"],
+      "assumptions": ["An unknown role is added to the synthetic example."],
+      "dropped": [],
+      "rejects": { "layer": "schema", "instancePath": "/roles", "keyword": "additionalProperties" }
+    },
+    "invalid-missing-label.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-roles/valid-roles.json#/roles/producer"],
+      "assumptions": ["The label is removed from the producer role."],
+      "dropped": [],
+      "target": "#/$defs/roleRecord",
+      "rejects": { "layer": "schema", "instancePath": "", "keyword": "required" }
+    },
+    "invalid-blank-does.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-roles/valid-roles.json#/roles/producer"],
+      "assumptions": ["The producer role's description is replaced with whitespace."],
+      "dropped": [],
+      "target": "#/$defs/roleRecord",
+      "rejects": { "layer": "schema", "instancePath": "/does", "keyword": "pattern" }
+    },
+    "invalid-extra-field.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-roles/valid-roles.json#/roles/producer"],
+      "assumptions": ["An extra field is added to the producer role."],
+      "dropped": [],
+      "target": "#/$defs/roleRecord",
+      "rejects": { "layer": "schema", "instancePath": "", "keyword": "additionalProperties" }
+    },
+    "invalid-label-type.json": {
+      "class": "synthetic",
+      "sources": ["contracts/studio/agent-roles/valid-roles.json#/roles/producer"],
+      "assumptions": ["The producer role's label is replaced with a number."],
+      "dropped": [],
+      "target": "#/$defs/roleRecord",
+      "rejects": { "layer": "schema", "instancePath": "/label", "keyword": "type" }
+    }
+  },
+  "external": [
+    "packs/starter/content/agent-roles.json"
+  ]
+}

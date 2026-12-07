@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "sample-whole",
+  "intent": "One fictional harbor shot.",
+  "segments": [
+    "SH01",
+    "SH02"
+  ],
+  "construction": "whole",
+  "continuity": {
+    "subjects": [
+      "lantern"
+    ],
+    "geography": "A pier extends over water.",
+    "lighting": "Dawn light.",
+    "cameraPath": "Locked wide.",
+    "audioBed": "Soft waves."
+  }
+}

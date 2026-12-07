@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "instrument": "plan-preflight",
+  "medium": "document",
+  "controls": [
+    {
+      "id": "sample-hold",
+      "label": "A missing measure holds the plan",
+      "expect": "not_pass",
+      "input": {
+        "schemaVersion": 3,
+        "shots": []
+      },
+      "provenance": {
+        "class": "synthetic",
+        "sources": [
+          "contracts/studio/document-controls.schema.json"
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "artifactId": "shot-contract/SH01",
+  "type": "shot-contract",
+  "revision": 2,
+  "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "parentRevision": 1,
+  "baseDigest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "schemaVersion": 1,
+  "createdAt": "2026-01-01T00:00:00Z",
+  "author": {
+    "kind": "person",
+    "accountId": "acct-example"
+  },
+  "origin": "agent_proposal",
+  "proposalId": "prop_0009",
+  "summary": "Updated a fictional shot."
+}
