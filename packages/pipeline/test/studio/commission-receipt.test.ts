@@ -187,6 +187,8 @@ describe("a new production's readiness receipt", () => {
         writtenBy: "github-actions:test", at: new Date(CLOCK).toISOString(),
       }, OPERATOR.privateKey));
     });
+    const { holdWriterInventory: _inventory, ...withoutInventory } = IDENTITY;
+    await expect(archiveStudioProduction(runtime(db, withoutInventory), address, OWNER)).rejects.toMatchObject({ code: "not_ready" });
     expect(await archiveStudioProduction(runtime(db), address, OWNER)).toEqual({ changed: true });
     expect(await restoreStudioProduction(runtime(db), address, OWNER)).toEqual({ changed: true });
   });
