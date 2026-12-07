@@ -1,8 +1,6 @@
-import { resolve } from "node:path";
-import { getDefaultPipelineSpec } from "../../../src/gates.ts";
 import { hostedGatePolicies } from "../../../src/hosted/controller-bootstrap.ts";
 import type { GatePolicy, HumanReviewBinding, WorkflowBinding, WorkflowEvidence, WorkflowGraphInput, WorkflowHumanReview, WorkflowUnitInput } from "../../../src/hosted/workflow-graph.ts";
-import { loadPipeline } from "../../../src/load.ts";
+import type { PipelineSpec } from "../../../src/schema.ts";
 import type { BacklotRunState } from "../../../src/run.ts";
 
 /*
@@ -20,9 +18,19 @@ const binding: WorkflowBinding = {
  configDigest: digest("d"), controlDigest: digest("e"), implementationDigest: digest("f"),
 };
 
-const filmLoaded = loadPipeline(resolve(import.meta.dir, "../../../../../factories/film"));
-if (!filmLoaded.ok) throw new Error(JSON.stringify(filmLoaded.problems));
-const pipeline = filmLoaded.spec;
+const station = (slug: "intent" | "produce" | "deliver", label: string, lockedArtifact: string, gates: readonly string[]) => ({
+ slug, label, lockedArtifact, gates, description: "Synthetic station", kills: "fixture", inputs: [], workers: [], reviewers: [],
+});
+export const fixturePipeline: PipelineSpec = {
+ id: "film", description: "Synthetic workflow fixture", defaultRubricPack: "fixture",
+ scaleGuidance: { spot: "shot", episode: "scene", feature: "sequence" },
+ stations: [
+  station("intent", "Intent", "intent.json", ["plan", "board", "greenlight", "animatic", "screening"]),
+  station("produce", "Produce", "cut_manifest.json", ["technical", "review", "assembly"]),
+  station("deliver", "Deliver", "delivery_manifest.json", ["package"]),
+ ],
+};
+const pipeline = fixturePipeline;
 
 function fixture(): WorkflowGraphInput {
  const units: WorkflowUnitInput[] = [];
@@ -108,7 +116,7 @@ interface BootstrapOptions {
 
 /** Shape of controller-bootstrap-v2.ts: pending units with no bindings and no evidence, then the passed graph when `passed`. */
 function bootstrapInput(options: BootstrapOptions): WorkflowGraphInput {
- const spec = getDefaultPipelineSpec();
+ const spec = fixturePipeline;
  const policy = { ...bootstrapPolicy, minimumScreeners: options.minimumScreeners ?? bootstrapPolicy.minimumScreeners };
  const policies = hostedGatePolicies(spec, policy);
  const evidence: WorkflowEvidence[] = [];

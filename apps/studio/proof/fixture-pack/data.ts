@@ -28,8 +28,49 @@ export const renderData: StudioPackCode["render"] = {
  "ffmpeg/image-to-video": { scripts: [] },
  "ffmpeg/transcribe-audio": { scripts: [] },
  "ffmpeg/version": { scripts: [] },
+ // t2-r1: probe command for render-worker request validation.
+ "ffprobe/streams": { scripts: [] },
+ "ffprobe/shared-picture-dimensions": { scripts: [] },
+ "imagemagick/shared-mark-raster": { scripts: [] },
 };
 
+// t2-a1: synthetic checks used by the public Checks and delivery fixtures.
+export const fixtureInstruments: StudioPackCode["instruments"] = {
+ "still-decode-dimensions": {
+  kind: "media", name: "Fixture dimensions", labels: { size: "Size" }, judged: [],
+  subject: () => ({ subjects: [] }),
+  operation: (subject, run) => run.measure.measure({ operation: "fixture-dimensions", subject, checks: run.checks, judge: run.judge, scope: run.scope }),
+ },
+ "still-forbidden-text": {
+  kind: "media", name: "Fixture text", labels: { text: "Text" }, judged: ["text"], meter: "gate-instrument",
+  reads: { image: {
+   instructions: "Classify visible text.", reasons: ["text_present"], maxOutputTokens: 256,
+   classified: {
+    answerSchema: { type: "object", properties: { classification: { type: "string" }, confidence: { type: "number" }, explanation: { type: "string" } }, required: ["classification", "confidence", "explanation"], additionalProperties: false },
+    question: () => "Is text visible?",
+    classify: (answer, _input, checks) => {
+     if (typeof answer !== "object" || answer === null || Array.isArray(answer) || typeof answer.classification !== "string") return { unavailable: "invalid answer" };
+     const present = answer.classification !== "none";
+     return checks.map((check) => ({ check, result: present ? "fail" as const : "pass" as const, reasons: present ? ["text_present"] : [], values: {} }));
+    },
+   },
+  } },
+  subject: () => ({ subjects: [] }),
+  operation: (subject, run) => run.measure.measure({ operation: "fixture-text", subject, checks: run.checks, judge: run.judge, meter: "gate-instrument", scope: run.scope }),
+ },
+ "package-inspection": {
+  name: "Fixture package", labels: { spec: "Specification" }, controlsFile: "fixture-package.json", input: "state",
+  run: () => ({ instrument: "package-inspection", result: "pass", checks: [{ instrument: "package-inspection", check: "spec", result: "pass", reasons: [] }] }),
+  runControl: () => ({ instrument: "package-inspection", result: "pass", checks: [{ instrument: "package-inspection", check: "spec", result: "pass", reasons: [] }] }),
+ },
+};
+
+
+import starterManifest from "../../../../packs/starter/pack.json";
+export const fixtureManifest = {
+ ...starterManifest,
+ instruments: { ...starterManifest.instruments, ...Object.fromEntries(Object.keys(fixtureInstruments).map((id) => [id, { module: "index.ts" }])) },
+};
 /** A deliberately synthetic, fake-only model and its complete fact derivations. */
 export function textCatalogFile() {
  const base = {
@@ -43,6 +84,8 @@ export function textCatalogFile() {
   licence: { commercialUse: fact("allowed") }, deprecation: fact({ status: "active" }),
   listPrice: fact({ amountMicroUsd: 100000, outputAmountMicroUsd: 200000, unit: "per_million_input_tokens" }),
  };
+ // t2-s1: let the synthetic text model serve agent review as well as authoring.
+ base.operationClasses.push("model-review");
  const entry = { ...base, revision: hostedContentDigest(base) };
  const pointers = ["/quoteRate", "/capabilities/structuredOutput", "/licence/commercialUse", "/deprecation", "/listPrice", ...["protocols", "inputModalities", "outputModalities", "contextTokens", "inputTokens", "outputTokens", "rateCard"].map((key) => `/language/${key}`)];
  return { schemaVersion: 1, provider: "openai", entries: [entry], derivations: { [model]: pointers.map((pointer) => ({ fact: pointer, from: ["synthetic"] })) }, findings: [] };
@@ -54,6 +97,8 @@ export function mediaCatalogFiles() {
  const models = [
   { provider: "fal", model: "fal-ai/flux/dev", classes: ["poc-study", "board-study", "shot-still"], unit: "per_image", capabilities: [] },
   { provider: "fal", model: "fal-ai/flux-pro/kontext", classes: ["still-edit"], unit: "per_image", capabilities: ["imageEdit"] },
+  // t2-s2: alternate still route for synthetic escalation tests.
+  { provider: "atlasCloud", model: "atlas:black-forest-labs/flux-dev", classes: ["poc-study", "board-study", "shot-still"], unit: "per_image", capabilities: [] },
   { provider: "atlasCloud", model: "kwaivgi/kling-v3.0-pro/image-to-video", classes: ["shot-video"], unit: "per_second_output", capabilities: ["startFrame", "imageToVideo"] },
   { provider: "atlasCloud", model: "suno/chirp-v6", classes: ["temp-score", "score"], unit: "per_request", capabilities: [] },
   { provider: "kie", model: "kling-3.0/video", classes: ["shot-video"], unit: "per_second_output", capabilities: ["startFrame", "imageToVideo"] },
@@ -73,6 +118,10 @@ export function mediaCatalogFiles() {
    licence: { commercialUse: fact("allowed") }, deprecation: fact({ status: "active" }),
    listPrice: fact({ amountMicroUsd: 10000, unit }),
   };
+  // t2-s1: cover the synthetic production's full-HD request as well as 720p.
+  base.limits.resolutions.value.push({ width: 1920, height: 1080 });
+  // t2-s2: the F3 production renders small synthetic stills.
+  base.limits.resolutions.value.push({ width: 320, height: 180 });
   const entry = { ...base, revision: hostedContentDigest(base) };
   const pointers = ["/quoteRate", "/limits/durationSeconds", "/limits/aspectRatios", "/limits/resolutions", "/licence/commercialUse", "/deprecation", "/listPrice", ...capabilities.map((key) => `/capabilities/${key}`)];
   let file = byProvider.get(provider);
@@ -83,8 +132,104 @@ export function mediaCatalogFiles() {
   file.entries.push(entry);
   file.derivations[model] = pointers.map((pointer) => ({ fact: pointer, from: ["synthetic"] }));
  }
+ // t2-s1: a synthetic conversion rate for testing credit settlement, not a vendor price.
+ Object.assign(byProvider.get("kie")!, {
+  units: { credit: { value: { amountMicroUsd: 1000, unit: "credit" }, source } },
+ });
  return Object.fromEntries([...byProvider].map(([provider, file]) => {
   file.entries.sort((a, b) => a.model < b.model ? -1 : a.model > b.model ? 1 : 0);
   return [`catalog/${provider}.json`, file];
  }));
+}
+
+// t2-s3: synthetic graph evidence for engine gate and binding tests.
+import starterEvidence from "../../../../packs/starter/content/evidence.json";
+
+const fixtureEvidenceNodes = [
+ ["shot-plan", "intent", "intent", "plan", "plan-preflight", "production-plan"],
+ ["shot-plan", "intent", "intent", "plan", "plan-preflight-new-checks", "production-plan"],
+ ["shot-plan", "intent", "intent", "plan", "canon-guard", "production-plan"],
+ ["shot-plan", "intent", "intent", "plan", "series-inheritance-digest", "production-plan"],
+ ["shot-plan", "intent", "intent", "plan", "shared-inheritance-digest", "production-plan"],
+ ["shot-plan", "intent", "intent", "plan", "authoring-checks", "production-plan"],
+ ["shot-plan", "intent", "intent", "plan", "intro-conformance", "production-plan"],
+ ["storyboard", "intent", "intent", "board", "board-index", "board"],
+ ["storyboard", "intent", "intent", "greenlight", "fixture-greenlight", "production-plan"],
+ ["animatic", "intent", "intent", "animatic", "fixture-animatic", "animatic"],
+ ["animatic", "intent", "intent", "animatic", "animatic-render-otio", "animatic"],
+ ["screening", "intent", "intent", "screening", "fixture-screening", "animatic"],
+ ["sources", "shot", "shot/{shotId}", "still", "fixture-still", "shot-still/{shotId}/{n}"],
+ ["voice", "audio", "audio", "technical", "fixture-audio-technical", "voice-take"],
+ ["voice", "audio", "audio", "review", "fixture-audio-review", "voice-take"],
+ ["shot-review", "shot", "shot/{shotId}", "technical", "fixture-technical", "take/{shotId}/{n}"],
+ ["cut-review", "cut", "cut", "review", "fixture-cut", "cut-proxy"],
+ ["cut-review", "cut", "cut", "cut_lock", "fixture-cut-lock", "cut-proxy"],
+ ["qc", "cut", "cut", "assembly", "fixture-assembly", "cut-proxy"],
+ ["bridges", "passage", "passage/{passageId}", "bridge_continuity", "passage-join-instruments", "passage/{passageId}"],
+ ["package", "deliver", "deliver", "package", "fixture-package", "production-plan"],
+ ["package", "deliver", "deliver", "package", "package-inspection", "production-plan"],
+] as const;
+
+export const fixtureEvidence = {
+ ...starterEvidence,
+ nodes: [
+  ...starterEvidence.nodes,
+  ...fixtureEvidenceNodes.map(([station, unitKind, unit, gate, instrument, selector]) => ({
+   afterBase: 0,
+   node: { station, unitKind, unit, gate, instrument, authority: "instrument" as const, decides: "required" as const, media: [unitKind === "audio" ? "audio" : "document"], inputs: [
+    { selector, edge: "binds" },
+    ...(instrument === "board-index" ? [{ selector: "shot-contract", edge: "binds" }] : []),
+    ...(instrument === "fixture-animatic" ? [{ selector: "production-plan", edge: "binds" }] : []),
+    ...(instrument === "fixture-technical" ? [{ selector: "shot-still/{shotId}@approved", edge: "binds" }] : []),
+    ...(instrument === "fixture-cut-lock" ? [{ selector: "sound-edit", edge: "binds" }] : []),
+   ] },
+  })),
+  ...["still-decode-dimensions", "still-forbidden-text"].map((instrument) => ({
+   afterBase: 0,
+   node: { station: "sources", unitKind: "shot", unit: "shot/{shotId}", gate: "still", instrument, authority: "instrument" as const, decides: "when_armed" as const, media: ["image"], inputs: [{ selector: "shot-still/{shotId}/{n}", edge: "binds" }] },
+  })),
+ ],
+};
+
+import starterRelease from "../../../../packs/starter/release.json";
+import { composeStudioGraph } from "../../../../packages/pipeline/src/hosted/studio/pack/graph-compose.ts";
+
+/** A synthetic release closes over exactly the graph installed by the fixture. */
+export function fixtureRelease() {
+ const { graph, sha256 } = composeStudioGraph(fixtureEvidence);
+ const instruments: Record<string, { implementationDigest: string | null; controls: Record<string, string> }> = { ...starterRelease.gate.instruments };
+ for (const node of graph.evidence) {
+  if (node.authority === "human" || instruments[node.instrument] !== undefined) continue;
+  instruments[node.instrument] = {
+   implementationDigest: hostedContentDigest({ fixtureInstrument: node.instrument }),
+   controls: Object.fromEntries(node.media.map((medium) => [medium, hostedContentDigest({ fixtureInstrument: node.instrument, medium })])),
+  };
+ }
+ for (const instrument of Object.keys(fixtureInstruments)) {
+  instruments[instrument] ??= { implementationDigest: hostedContentDigest({ fixtureInstrument: instrument }), controls: Object.fromEntries(["document", "image"].map((medium) => [medium, hostedContentDigest({ fixtureInstrument: instrument, medium })])) };
+ }
+ return { ...starterRelease, gate: { ...starterRelease.gate, graphSha256: sha256, instruments } };
+}
+
+// t2-s3: fake-priced speech and effects models for audio engine tests.
+export function audioCatalogFiles() {
+ const specs = [
+  { model: "eleven_text_to_sound_v2", classes: ["sound-effect"], unit: "per_second_output" },
+  { model: "eleven_v4", classes: ["scratch-narration", "final-voice"], unit: "per_1k_characters" },
+ ] as const;
+ const entries = specs.map(({ model, classes, unit }) => {
+  const base = {
+   schemaVersion: 1, provider: "elevenLabs", model, name: "Synthetic audio model", identity: unknown,
+   quoteRate: fact({ amountMicroUsd: 10000, unit, tier: "synthetic" }),
+   operationClasses: classes,
+   capabilities: Object.fromEntries(MODEL_CAPABILITIES.map((key) => [key, unknown])),
+   limits: { durationSeconds: fact({ min: 1, max: 30 }), aspectRatios: unknown, resolutions: unknown, inputBytes: unknown, promptChars: unknown },
+   outputHosts: unknown, rate: { requestsPerMinute: unknown, concurrentJobs: unknown }, region: unknown,
+   licence: { commercialUse: fact("allowed") }, deprecation: fact({ status: "active" }),
+   listPrice: fact({ amountMicroUsd: 10000, unit }),
+  };
+  return { ...base, revision: hostedContentDigest(base) };
+ });
+ const pointers = ["/quoteRate", "/limits/durationSeconds", "/licence/commercialUse", "/deprecation", "/listPrice"];
+ return { "catalog/elevenLabs.json": { schemaVersion: 1, provider: "elevenLabs", entries, derivations: Object.fromEntries(entries.map(({ model }) => [model, pointers.map((pointer) => ({ fact: pointer, from: ["synthetic"] }))])), findings: [] } };
 }
