@@ -18,6 +18,7 @@ export interface StudioCommandWorkspace {
   /** The worker binds input names to authorized stored digests and local copies. */
   readonly resolveInput: (name: string) => Promise<StudioCommandInput | null>;
   readonly deadlineMs?: number;
+  readonly reviewedScripts?: readonly string[];
 }
 export type StudioCommandInput = { readonly path: string; readonly digest: string; readonly mediaType?: string } | { readonly sequence: readonly { readonly path: string; readonly digest: string; readonly mediaType?: string }[] };
 export interface StudioCommandResult {
@@ -271,7 +272,7 @@ export async function buildToolCommand(registry: StudioToolRegistry, toolId: str
   const references = validateStudioToolCommandReferences({ schemaVersion: 1, lane: "job", commands: [declared] }, [tool]);
   if (!references.valid) throw new Error(`invalid tool command: ${JSON.stringify(references.failures)}`);
   const command = references.value.commands[0]!;
-  validateStudioCommandSafety(command);
+  validateStudioCommandSafety(command, workspace.reviewedScripts);
   const internalTurntable = toolId === "ffmpeg" && commandId === "encode-turntable";
   const markRaster = toolId === "imagemagick" && (commandId === "shared-mark-raster" || commandId === "mark-raster-transparent");
   if (internalTurntable && !internalTurntableWorkspaces.has(workspace)) throw new Error("turntable encoding is internal only");

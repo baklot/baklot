@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
 import { open, type FileHandle } from "node:fs/promises";
-import type * as yauzl from "yauzl";
+import * as yauzl from "yauzl";
 
 async function readAt(file: FileHandle, position: number, length: number): Promise<Buffer> {
  const bytes = Buffer.alloc(length);
@@ -63,4 +65,53 @@ export async function validateZipLayout(path: string, size: number, entries: rea
   for (const range of ranges) { if (range.start !== cursor || range.end <= range.start) throw new Error("Package local entries overlap or contain gaps"); cursor = range.end; }
   if (cursor !== centralStart) throw new Error("Package directory is not contiguous");
  } finally { await file.close(); }
+}
+
+/** Read bounded entries without extracting archive paths to disk. */
+export async function readZipEntries(
+ path: string,
+ expectedDigest: string,
+ options: { readonly maxArchiveBytes: number; readonly maxEntries: number; readonly maxEntryBytes: number; readonly maxTotalBytes: number; readonly maxExpansionRatio: number; readonly collect: Readonly<Record<string, number>> },
+): Promise<readonly { readonly name: string; readonly bytes: number; readonly digest: string; readonly content?: Buffer }[]> {
+ const hash = createHash("sha256"); let archiveBytes = 0;
+ for await (const chunk of createReadStream(path)) {
+  archiveBytes += chunk.length;
+  if (archiveBytes > options.maxArchiveBytes) throw new Error("Archive exceeds byte limit");
+  hash.update(chunk);
+ }
+ if (archiveBytes < 1 || `sha256:${hash.digest("hex")}` !== expectedDigest) throw new Error("Archive digest mismatch");
+ const archive = await yauzl.openPromise(path, { lazyEntries: true, autoClose: false, strictFileNames: true, validateEntrySizes: true });
+ try {
+  const entries: yauzl.Entry[] = [], names = new Set<string>(); let total = 0;
+  for await (const entry of archive.eachEntry()) {
+   const name = entry.fileName, mode = (entry.externalFileAttributes >>> 16) & 0xffff, kind = mode & 0o170000;
+   if (entries.length >= options.maxEntries || !name || name.startsWith("/") || name.includes("\\") || name.split("/").some((part) => part === ".." || !part) || names.has(name)) throw new Error("Unsafe or duplicate archive entry");
+   if ((kind !== 0 && kind !== 0o100000) || (entry.generalPurposeBitFlag & 0x2041) !== 0 || ![0, 8].includes(entry.compressionMethod)) throw new Error("Unsafe archive entry type");
+   if (!Number.isSafeInteger(entry.uncompressedSize) || entry.uncompressedSize < 1 || entry.uncompressedSize > options.maxEntryBytes || !Number.isSafeInteger(entry.compressedSize) || entry.compressedSize < 1 || entry.uncompressedSize > entry.compressedSize * options.maxExpansionRatio) throw new Error("Archive entry exceeds expansion limit");
+   total += entry.uncompressedSize;
+   if (!Number.isSafeInteger(total) || total > options.maxTotalBytes) throw new Error("Archive total exceeds byte limit");
+   names.add(name); entries.push(entry);
+  }
+  await validateZipLayout(path, archiveBytes, entries);
+  const crcTable = Uint32Array.from({ length: 256 }, (_, index) => {
+   let crc = index;
+   for (let i = 0; i < 8; i++) crc = (crc >>> 1) ^ (-(crc & 1) & 0xedb88320);
+   return crc >>> 0;
+  });
+  const result: { name: string; bytes: number; digest: string; content?: Buffer }[] = [];
+  for (const entry of entries) {
+   const stream = await archive.openReadStreamPromise(entry), digest = createHash("sha256"), chunks: Buffer[] = [];
+   const collectLimit = Object.hasOwn(options.collect, entry.fileName) ? options.collect[entry.fileName] : undefined;
+   let size = 0, crc = 0xffffffff;
+   for await (const chunk of stream) {
+    const bytes = Buffer.from(chunk); size += bytes.length;
+    if (size > entry.uncompressedSize || (collectLimit !== undefined && size > collectLimit)) { stream.destroy(); throw new Error("Archive entry exceeds declared size"); }
+    for (const byte of bytes) crc = (crc >>> 8) ^ crcTable[(crc ^ byte) & 0xff]!;
+    digest.update(bytes); if (collectLimit !== undefined) chunks.push(bytes);
+   }
+   if (size !== entry.uncompressedSize || ((crc ^ 0xffffffff) >>> 0) !== (entry.crc32 >>> 0)) throw new Error("Archive entry size or CRC mismatch");
+   result.push({ name: entry.fileName, bytes: size, digest: `sha256:${digest.digest("hex")}`, ...(collectLimit !== undefined ? { content: Buffer.concat(chunks) } : {}) });
+  }
+  return result;
+ } finally { archive.close(); }
 }

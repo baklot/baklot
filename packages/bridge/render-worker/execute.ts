@@ -36,6 +36,24 @@ async function readReport(path: string, directory: string): Promise<{ readonly b
   return { bytes, text, digest: `sha256:${createHash("sha256").update(bytes).digest("hex")}` };
 }
 
+/** Recheck the pack's pinned script paths in the worker before executing them. */
+export async function verifiedRenderScripts(root: string, names: readonly string[]): Promise<Record<string, string>> {
+  if (!names.length) return {};
+  const directory = await realpath(join(root, "checks", "render"));
+  const manifest = await readFile(join(directory, "scripts.sha256"), "utf8");
+  const result: Record<string, string> = {};
+  for (const name of names) {
+    if (!name || isAbsolute(name) || name.includes("\\") || name.split("/").includes("..")) throw new RenderRefusal("invalid render script path");
+    const file = await realpath(join(directory, name));
+    const inside = relative(directory, file);
+    if (!inside || isAbsolute(inside) || inside === ".." || inside.startsWith(`..${sep}`)) throw new RenderRefusal("render script escapes pack");
+    const hash = createHash("sha256").update(await readFile(file)).digest("hex");
+    if (!manifest.split(/\r?\n/).some((line) => line === `${hash}  ${name}` || line === `${hash} *${name}`)) throw new RenderRefusal("render script digest mismatch");
+    result[name] = file;
+  }
+  return result;
+}
+
 /** A frame is bound by its declared name as well as its digest and length. */
 export function validateRenderRequest(value: unknown, registry: StudioToolRegistry): StudioRenderJob {
   const parsed = validateStudioRenderJob(value, registry.commands);
@@ -147,13 +165,17 @@ export async function executeRenderJob(value: unknown, source: Readable, registr
     const remaining = () => job.deadlineMs - (Date.now() - started);
     if (remaining() <= 0) throw new RenderTimeout("deadline expired");
     const render = loadStudioPack().code.render[job.command]!;
-    const scripts: Record<string, string> = {};
-    for (const name of render.scripts) scripts[name] = join(packRoot(), "checks", "render", name);
+    const scripts = await verifiedRenderScripts(packRoot(), render.scripts);
+    if (job.params.code !== undefined) {
+      const entries = await Promise.all(Object.entries(scripts).map(async ([name, file]) => [name, `sha256:${createHash("sha256").update(await readFile(file)).digest("hex")}`] as const));
+      const canonical = entries.sort(([a], [b]) => a.localeCompare(b)).map(([name, digest]) => `${name}\0${digest}\n`).join("");
+      if (`sha256:${createHash("sha256").update(canonical).digest("hex")}` !== job.params.code) throw new RenderRefusal("reviewed code digest mismatch");
+    }
     const original = registry.commandsById[job.command]!;
     const selected = render.command?.(original, scripts) ?? original;
     if (selected.tool !== original.tool || selected.id !== original.id || JSON.stringify(selected.params) !== JSON.stringify(original.params) || selected.argv[0] !== original.argv[0]) throw new RenderRefusal("pack changed command identity or parameters");
     const executionRegistry = { ...registry, commands: registry.commands.map((item) => item === original ? selected : item), commandsById: { ...registry.commandsById, [job.command]: selected } };
-    const workspace = { directory, resolveInput, deadlineMs: remaining() };
+    const workspace = { directory, resolveInput, deadlineMs: remaining(), reviewedScripts: Object.values(scripts) };
     let built: { readonly outputs: Readonly<Record<string, string>> };
     try { built = await buildToolCommand(executionRegistry, toolId, commandId, job.params, workspace); }
     catch (error) { throw new RenderRefusal(error instanceof Error ? error.message : "invalid command"); }
