@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { verifiedRenderScripts } from "../render-worker/execute.ts";
 import { loadStudioToolRegistry, validateStudioCommandSafety } from "../../pipeline/src/hosted/studio/tools.ts";
+import { renderScriptsDigest } from "../../pipeline/src/hosted/studio/pack/api.ts";
 
 describe("pack render scripts", () => {
  test("requires pinned scripts inside the pack", async () => {
@@ -28,6 +29,19 @@ describe("pack render scripts", () => {
    expect(() => validateStudioCommandSafety({ ...command, argv }, Object.values(scripts))).toThrow();
    argv[8] = scripts["build_scene.py"]!;
    expect(() => validateStudioCommandSafety({ ...command, argv }, Object.values(scripts))).not.toThrow();
+  } finally { await rm(root, { recursive: true, force: true }); }
+ });
+ test("hashes script bytes in canonical name order", async () => {
+  const root = await mkdtemp(join(tmpdir(), "render-digest-"));
+  try {
+   const a = join(root, "a.py"), z = join(root, "z.py");
+   await writeFile(a, "first"); await writeFile(z, "second");
+   const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+   const canonical = `a.py\0sha256:${hash("first")}\nz.py\0sha256:${hash("second")}\n`;
+   const expected = `sha256:${hash(canonical)}`;
+   expect(renderScriptsDigest({ "z.py": z, "a.py": a })).toBe(expected);
+   await writeFile(a, "changed");
+   expect(renderScriptsDigest({ "z.py": z, "a.py": a })).not.toBe(expected);
   } finally { await rm(root, { recursive: true, force: true }); }
  });
 });

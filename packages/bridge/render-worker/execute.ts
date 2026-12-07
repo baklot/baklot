@@ -11,7 +11,7 @@ import { FramedMediaStreamParser, type ConstituentFile } from "../src/media-fram
 import { buildToolCommand, runToolCommand, type StudioCommandInput, type StudioToolOptions } from "../src/tool-command.ts";
 import { loadStudioPack } from "../../pipeline/src/hosted/studio/pack/load.ts";
 import { packRoot } from "../../pipeline/src/hosted/studio/pack-link.ts";
-import type { StudioRenderFinishRequest, StudioRenderFinishResult } from "../../pipeline/src/hosted/studio/pack/api.ts";
+import { renderScriptsDigest, type StudioRenderFinishRequest, type StudioRenderFinishResult } from "../../pipeline/src/hosted/studio/pack/api.ts";
 import { finishRenderFrames, readRenderFrame, RENDER_FILE_COUNT, RENDER_FILE_LIMIT, RENDER_TOTAL_LIMIT } from "./framing.ts";
 
 export class RenderRefusal extends Error { }
@@ -26,6 +26,32 @@ export interface RenderExecution {
 function safeName(name: string): boolean {
   return isSafeStudioToolFileName(name) && Buffer.byteLength(name) <= 255 && !name.includes("%") && !name.toLowerCase().endsWith(".blend");
 }
+function validateFinishValues(value: unknown, existing: Readonly<Record<string, unknown>>): asserts value is Record<string, unknown> {
+  const plain = (item: object) => Object.getPrototypeOf(item) === Object.prototype || Object.getPrototypeOf(item) === null;
+  if (!value || typeof value !== "object" || Array.isArray(value) || !plain(value)) throw new RenderRefusal("invalid render values");
+  const ancestors = new Set<object>();
+  const check = (item: unknown, depth: number): void => {
+    if (depth > 16) throw new RenderRefusal("render values exceed depth limit");
+    if (item === null || typeof item === "string" || typeof item === "boolean" || (typeof item === "number" && Number.isFinite(item))) return;
+    if (typeof item !== "object" || ancestors.has(item) || (!Array.isArray(item) && !plain(item))) throw new RenderRefusal("invalid render values");
+    ancestors.add(item);
+    if (Array.isArray(item)) {
+      for (let index = 0; index < item.length; index++) {
+        if (!Object.hasOwn(item, index)) throw new RenderRefusal("invalid render values");
+        check(item[index], depth + 1);
+      }
+    } else {
+      for (const child of Object.values(item)) check(child, depth + 1);
+    }
+    ancestors.delete(item);
+  };
+  for (const [key, item] of Object.entries(value)) {
+    if (["runtime", "stdout", "__proto__", "prototype", "constructor"].includes(key) || Object.hasOwn(existing, key)) throw new RenderRefusal(`reserved render value: ${key}`);
+    check(item, 1);
+  }
+  if (Buffer.byteLength(JSON.stringify(value)) > 256 * 1024) throw new RenderRefusal("render values exceed size limit");
+}
+
 
 async function runFinishTool(registry: StudioToolRegistry, directory: string, outputs: Readonly<Record<string, string>>, remaining: () => number, request: StudioRenderFinishRequest): Promise<StudioRenderFinishResult> {
   const file = async (path: string) => {
@@ -226,9 +252,7 @@ export async function executeRenderJob(value: unknown, source: Readable, registr
     const render = loadStudioPack().code.render[job.command]!;
     const scripts = await verifiedRenderScripts(packRoot(), render.scripts);
     if (job.params.code !== undefined) {
-      const entries = await Promise.all(Object.entries(scripts).map(async ([name, file]) => [name, `sha256:${createHash("sha256").update(await readFile(file)).digest("hex")}`] as const));
-      const canonical = entries.sort(([a], [b]) => a.localeCompare(b)).map(([name, digest]) => `${name}\0${digest}\n`).join("");
-      if (`sha256:${createHash("sha256").update(canonical).digest("hex")}` !== job.params.code) throw new RenderRefusal("reviewed code digest mismatch");
+      if (renderScriptsDigest(scripts) !== job.params.code) throw new RenderRefusal("reviewed code digest mismatch");
     }
     const original = registry.commandsById[job.command]!;
     const selected = render.command?.(original, scripts) ?? original;
@@ -280,7 +304,7 @@ export async function executeRenderJob(value: unknown, source: Readable, registr
       const hash = createHash("sha256");
       for await (const chunk of createReadStream(resolved)) hash.update(chunk as Buffer);
       const digest = `sha256:${hash.digest("hex")}`;
-      if (render.measuredRefusal && path === built.outputs[render.measuredRefusal.report]) reportText = (await readReport(path, directory)).text;
+      if (path === built.outputs[render.measuredRefusal?.report ?? "report"] && (render.measuredRefusal || render.values)) reportText = (await readReport(path, directory)).text;
       descriptors.push({ name, digest, bytes: info.size, mediaType: renderOutputMediaType(name) });
       files.push({ digest, size: info.size, path: resolved });
     }
@@ -290,9 +314,15 @@ export async function executeRenderJob(value: unknown, source: Readable, registr
       try { const parsed: unknown = JSON.parse(text); values = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : { stdout: text }; }
       catch { values = { stdout: text }; }
     }
-    if (reportText !== undefined) values.reportJson = reportText;
+    if (reportText !== undefined && render.measuredRefusal) values.reportJson = reportText;
     // Only a proof worker's interpreter binding produces this: what actually ran, beside the declared argv and the registry's version.
     if (result.runtime !== undefined) values.runtime = result.runtime;
+    if (render.values) {
+      const extra = await render.values(job, { directory, outputs: built.outputs, scripts, report: reportText });
+      validateFinishValues(extra, values);
+      Object.assign(values, extra);
+      if (remaining() <= 0) throw new RenderTimeout("deadline expired");
+    }
     return { outcome: { schemaVersion: 1, jobId: job.jobId, status: "ok", reason: null, outputs: descriptors, values, tool: result.tool, argv: [...result.argv], wallMs: Date.now() - started }, files, dispose };
   } catch (error) { await dispose(); throw error; }
 }
