@@ -83,9 +83,9 @@ export const fixtureInstruments: StudioPackCode["instruments"] = {
   operation: (subject, run) => run.measure.measure({ operation: "fixture-text", subject, checks: run.checks, judge: run.judge, meter: "gate-instrument", scope: run.scope }),
  },
  "package-inspection": {
-  name: "Fixture package", labels: { spec: "Specification" }, controlsFile: "fixture-package.json", input: "state",
-  run: () => ({ instrument: "package-inspection", result: "pass", checks: [{ instrument: "package-inspection", check: "spec", result: "pass", reasons: [] }] }),
-  runControl: () => ({ instrument: "package-inspection", result: "pass", checks: [{ instrument: "package-inspection", check: "spec", result: "pass", reasons: [] }] }),
+  kind: "media", name: "Fixture package", labels: { spec: "Specification" }, judged: [],
+  subject: () => ({ subjects: [{ medium: "document", files: [], input: {}, documents: [] }] }),
+  operation: (subject, run) => run.measure.measure({ operation: "fixture-package", subject, checks: run.checks, judge: run.judge, scope: run.scope }),
  },
 };
 
@@ -222,7 +222,6 @@ const fixtureEvidenceNodes = [
  ["cut-review", "cut", "cut", "cut_lock", "fixture-cut-lock", "cut-proxy"],
  ["qc", "cut", "cut", "assembly", "fixture-assembly", "cut-proxy"],
  ["bridges", "passage", "passage/{passageId}", "technical", "passage-join-instruments", "passage/{passageId}"],
- ["package", "deliver", "deliver", "package", "fixture-package", "production-plan"],
  ["package", "deliver", "deliver", "package", "package-inspection", "production-plan"],
 ] as const;
 
