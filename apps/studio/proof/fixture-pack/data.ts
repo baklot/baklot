@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { MODEL_CAPABILITIES } from "../../../../packages/core/src/provider-catalog-entry.ts";
+import type { DepartmentId, RubricVersion } from "../../../../packages/core/src/domain.ts";
 import { PROVIDER_CATEGORIES } from "../../../../packages/core/src/provider-records.ts";
 import { hostedContentDigest } from "../../../../packages/pipeline/src/hosted/intent.ts";
 import type { StudioPackCode } from "../../../../packages/pipeline/src/hosted/studio/pack/api.ts";
@@ -141,6 +142,20 @@ export function mediaCatalogFiles() {
   return [`catalog/${provider}.json`, file];
  }));
 }
+
+// t2-r2: synthetic review rubric for fake-backed tests.
+export const reviewData: StudioPackCode["review"] = {
+ semanticGate: null,
+ rubric: {
+  id: "synthetic",
+  version: "1.0.0" as RubricVersion,
+  description: "Synthetic review fixture",
+  departments: ["character_consistency", "text_integrity"].map((id) => ({
+   id: id as DepartmentId,
+   title: id, question: "Does the image satisfy the request?", passCriteria: "The request is satisfied.", failIndicators: ["The request is not satisfied."],
+  })),
+ },
+};
 
 // t2-s3: synthetic graph evidence for engine gate and binding tests.
 import starterEvidence from "../../../../packs/starter/content/evidence.json";

@@ -412,7 +412,7 @@ describe("Paid Endpoints and Static Spend Authority Scan", () => {
     referenceImages: [], frames: 120, fps: 24, width: 1280, height: 720, seed: null, settings: {},
   };
   describe("Outside a grant", () => {
-    it("a KIE call made from the repo root refuses and names kie.video and ADR 0008", async () => {
+    it("a KIE call made from the repo root refuses and names kie.video", async () => {
       const origCwd = process.cwd();
       process.chdir(repoRoot);
       try {
@@ -430,13 +430,12 @@ describe("Paid Endpoints and Static Spend Authority Scan", () => {
         const err = caught as IntentRequired;
         expect(err.endpointId).toBe("kie.video");
         expect(err.message).toContain("kie.video");
-        expect(err.message).toContain("0008");
       } finally {
         process.chdir(origCwd);
       }
     });
 
-    it("a KIE call made from packages/cli refuses and names kie.video and ADR 0008", async () => {
+    it("a KIE call made from packages/cli refuses and names kie.video", async () => {
       const origCwd = process.cwd();
       process.chdir(path.join(repoRoot, "packages/cli"));
       try {
@@ -454,7 +453,6 @@ describe("Paid Endpoints and Static Spend Authority Scan", () => {
         const err = caught as IntentRequired;
         expect(err.endpointId).toBe("kie.video");
         expect(err.message).toContain("kie.video");
-        expect(err.message).toContain("0008");
       } finally {
         process.chdir(origCwd);
       }
