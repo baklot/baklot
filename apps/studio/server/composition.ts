@@ -137,6 +137,7 @@ export const STUDIO_LOCAL_OPTIONS: { readonly [K in keyof StudioLocalStackOption
   sweeper: { deployed: "STUDIO_SWEEPER_EMAIL", reason: "`false` leaves the sweep route unmounted, as a deployment with no sweeper identity does (apps/studio/server/runtime.ts:970-972)" },
   inProcessWork: { deployed: "STUDIO_WORK_JOB", reason: "the local stack starts the work job in process where the deployed dispatcher starts it on Cloud Run (apps/studio/server/local-jobs.ts:131-178)" },
   testOnlyEditorialLaunchRefusals: { deployed: null, reason: "test-only: the local editorial launcher refuses this many starts, as a deployed launch that Cloud Run refused; no deployed process has such a switch (apps/studio/server/local-stack.ts:255-261)" },
+  testOnlyEditorialJobObserver: { deployed: null, reason: "test-only: observes an in-process editorial job through its continuation (apps/studio/server/local-stack.ts:186-187)" },
 };
 
 /** The server dependencies the configured studio-work job binds (apps/studio/server/work-main.ts:373-398). */
