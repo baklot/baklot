@@ -416,6 +416,9 @@ function noteTouch(touched: Map<string, Touched>, path: string, value?: unknown)
 function recording(tx: StateTransaction, touched: Map<string, Touched>): StateTransaction {
   return {
     get: <T>(path: string) => tx.get<T>(path),
+    ...(tx.queryOutstandingActions === undefined ? {} : {
+      queryOutstandingActions: (accountKey: string, productionId: string) => tx.queryOutstandingActions!(accountKey, productionId),
+    }),
     create: <T>(path: string, value: T): void => { tx.create(path, value); noteTouch(touched, path, value); },
     set: <T>(path: string, value: T): void => { tx.set(path, value); noteTouch(touched, path, value); },
     delete: (path: string): void => { tx.delete(path); noteTouch(touched, path); },

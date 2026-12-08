@@ -3172,16 +3172,16 @@ describe("studio media jobs", () => {
   expect(w.sent).toHaveLength(1);
  });
 
- test("a conflict at the permit with the greenlight still standing keeps its own ending: the source is not held as a greenlight hold", async () => {
+ test("a generic permit conflict with greenlight standing preserves the unsent reservation", async () => {
   const w = await greenlitSources();
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await scoreSource(w), { clock: () => NOW });
-  // An unrelated artifact is recorded in the same window: the reservation's fence moves, and the greenlight is untouched.
   const race = await racingPermitIssuance(w, async () => { await inputMedia(w, "image"); }, w.runtime);
-  expect((await advanceStudioMediaJob(race.db, ADDRESS, queued.actionId, race.runtime)).kind).toBe("finished");
+  await expect(advanceStudioMediaJob(race.db, ADDRESS, queued.actionId, race.runtime)).rejects.toThrow("studio artifacts or reviews moved after the admission");
   expect(race.fired()).toBe(true);
   const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
-  expect(view.outcome).toMatchObject({ outcome: "not_submitted" });
-  expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, view.operationId!)))?.notSubmittedReason).toBeUndefined();
+  const operation = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, view.operationId!));
+  expect(operation).toMatchObject({ state: "reserved", dispatchNonce: null });
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBeGreaterThan(0);
   expect(w.sent).toEqual([]);
  });
 });

@@ -11,7 +11,6 @@
 
 import type { ArtifactRef, ControlMedium, EngineGate, StudioMedium, UnitKind } from "../../../../core/src/studio/common.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
-import { validateShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
 import type { Json } from "../production-state.ts";
 import {
  AUDIO_UNIT,
@@ -41,7 +40,7 @@ import { studioProductionVoiceReads, studioScoreCueSpan } from "./production-aud
 import { studioLipSyncInputDigest } from "./production-lipsync-binding.ts";
 import type { StudioProductionView } from "./controller.ts";
 import { HUMAN_CURRENCY_KEYS } from "./human-currency.ts";
-import { loadStudioShotElementRegistry } from "./shot-element-registry.ts";
+import { studioPictureDesign } from "./shot-design-render.ts";
 import type { WorkflowBinding } from "../workflow-graph.ts";
 
 function GRAPH(): StudioDependencyGraph { return STUDIO_DEPENDENCY_GRAPH(); }
@@ -404,41 +403,17 @@ function studyRevision(state: StudioBindingState, parsed: StudioSelector, params
  return { selector: text, entries: study === undefined ? [] : [{ id: study.artifactId, digest: studioDigest({ revision: study.revision }) }] };
 }
 
-function designPointer(value: unknown, pointer: string): unknown {
- let current = value;
- for (const raw of pointer.slice(1).split("/")) {
-  const key = raw.replace(/~1/g, "/").replace(/~0/g, "~");
-  if (current === null || typeof current !== "object" || !Object.hasOwn(current, key)) return null;
-  current = (current as Record<string, unknown>)[key];
- }
- return current ?? null;
-}
-
-/** Reader-specific element data, with reasons excluded from picture identity. */
+/** Reader-specific element data, shared with the picture request. */
 function shotDesign(state: StudioBindingState, parsed: StudioSelector, params: Params, text: string, reader: "board-study" | "shot-still" | "take"): Outcome {
  const argument = projectionArgument(parsed, params);
  if ("unavailable" in argument) return argument;
  const shotId = matchStudioArtifactId("shot-contract", argument.artifactId)?.shotId;
  if (shotId === undefined) return unavailable(`${parsed.projectionKey} needs a shot contract`);
- const artifact = state.artifacts.get(argument.artifactId);
- const checked = validateShotContract(artifact?.content);
- if (!checked.valid) return unavailable(`${argument.artifactId} has no valid shot contract`);
- const registry = loadStudioShotElementRegistry();
- const entries: { id: string; digest: string }[] = [];
- for (const choice of checked.value.design?.elements ?? []) {
-  const element = registry.byId[choice.element];
-  if (element === undefined) return unavailable(`${argument.artifactId} names unknown element ${choice.element}`);
-  const bindings = element.binds.filter((binding) => binding.reader === reader);
-  if (bindings.length === 0) continue;
-  const data = element.data.kind === "params" ? choice.params ?? null
-   : element.data.kind === "contract" ? Object.fromEntries(element.data.pointers.map((pointer) => [pointer, designPointer(checked.value, pointer)])) : null;
-  const fields = [...new Set(bindings.flatMap((binding) => binding.fields))];
-  const selected = fields.includes("*") ? data : Object.fromEntries(fields.map((pointer) => [pointer, designPointer(data, pointer)]));
-  entries.push({ id: `${shotId}#${element.id}`, digest: studioDigest({ element: element.id, fields: selected }) });
- }
+ const design = studioPictureDesign(state, shotId, reader);
+ if (!design.ok) return unavailable(design.reason);
+ const entries = design.elements.map((item) => ({ id: `${shotId}#${item.element}`, digest: studioDigest(item) }));
  return { selector: text, entries: entries.length === 0 ? [{ id: `${shotId}#none`, digest: studioDigest(null) }] : sortEntries(entries) };
 }
-
 const PROJECTION_HANDLERS: Readonly<Record<string, (state: StudioBindingState, parsed: StudioSelector, params: Params, text: string) => Outcome>> = {
  "production-plan#shared-layers": sharedLayers,
  "cast#present": castPresent,

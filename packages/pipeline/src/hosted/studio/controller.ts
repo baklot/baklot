@@ -66,6 +66,7 @@ import {
  type StudioUnitRef,
 } from "./contract.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
+import type { StudioStageBindingSource } from "./stage-calls.ts";
 import { evaluateStudio, graphStateOf, studioCandidate, studioUnitPolicies, type StudioEvaluation, type StudioUnitEvaluation } from "./evaluation.ts";
 import { loadStudioCheckCalls, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
@@ -667,6 +668,20 @@ async function viewOf(db: StateDatabase, address: StudioAddress, initialState: S
   production = await studioProduction(db, address);
  }
  throw new StateConflict("check confirmations changed while the production was read");
+}
+
+/** Evaluate only a factory-minted candidate projection, never arbitrary caller-provided state. */
+export async function evaluateProspectiveShotSource(db: StateDatabase, address: StudioAddress, source: StudioStageBindingSource): Promise<StudioProductionView> {
+ // The source module already imports this controller; defer the capability check to avoid an initialization cycle.
+ const { prospectiveShotSourceInput } = await import("./stage-calls.ts");
+ const captured = prospectiveShotSourceInput(db, address, source);
+ const view = await viewOf(db, address, captured.state, captured.production);
+ const again = prospectiveShotSourceInput(db, address, source);
+ if (studioDigest([...view.state.artifacts]) !== studioDigest([...again.state.artifacts])
+  || studioDigest(view.state.policy) !== studioDigest(again.state.policy)
+  || studioDigest(view.state.release) !== studioDigest(again.state.release)
+  || studioDigest(view.production) !== studioDigest(again.production)) throw new StateConflict("prospective shot source moved while it was evaluated");
+ return view;
 }
 
 /** The studio view of a production, read outside any transaction (see viewOf). */

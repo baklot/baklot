@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { productionBudgetPath, type Budget } from "../../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository } from "../../src/hosted/operation-state.ts";
+import { hostedOperationPath } from "../../src/hosted/operation-paths.ts";
 import { hostedActionPath, hostedProductionPath, type Action, type Lease, type Production } from "../../src/hosted/production-state.ts";
 import { newStudioCallBudget, newStudioEditorialMakeConfirmation, prepareStudioCallBudgetCharge, readStudioCallBudget, STUDIO_CALL_BUDGET_FORMAT, StudioCallBudgetExceeded, studioCallBudgetId, studioCallBudgetPath, studioActionBudgetId, studioDecisionBudgetId, studioOperationBudgetId } from "../../src/hosted/studio/call-budget.ts";
 import { studioReviewDecisionPath } from "../../src/hosted/studio/contract.ts";
@@ -12,12 +13,17 @@ import { studioAgentWorkRecordSchema } from "../../../core/src/studio/agent-work
 import { agentExecutorPath, agentWorkPath } from "../../src/hosted/studio/agent-records.ts";
 import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { fundedCallBudget } from "./funding.ts";
+import { studioHostedAgentStepOf, studioShotReadTaskDigest } from "../../src/hosted/studio/call-budget.ts";
+import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest } from "../../src/hosted/studio/contract.ts";
+import { studioAgentWorkId } from "../../src/hosted/studio/agent-work-id.ts";
+import { STUDIO_SHOT_ACCEPTANCE_FORMAT, studioShotAcceptancePath, studioShotAcceptanceReadFencePath, studioShotAcceptanceSchema } from "../../src/hosted/studio/shot-acceptance.ts";
+import { STUDIO_AGENT_WORK_ACTION_FORMAT, STUDIO_AGENT_WORK_ACTION_KIND, STUDIO_MEDIA_ACTION_FORMAT, STUDIO_MEDIA_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 
 const NOW = clock();
 const budgetId = studioCallBudgetId("stage_call", "call_one");
 
 /** A started production with room to spend, one running media action drawing on `call_one`'s budget, and a repository that quotes 60_000 micro-USD per operation. */
-async function world(ceilingMicros: number | null, spendBudgetId: string | null = budgetId, operationClass: "shot-still" | "agent-authoring" | "temp-score" = "shot-still"): Promise<{ readonly db: MemoryStateDatabase; readonly operations: OperationRepository; readonly lease: Lease; readonly revision: number }> {
+async function world(ceilingMicros: number | null, spendBudgetId: string | null = budgetId, operationClass: "shot-still" | "agent-authoring" | "temp-score" | "model-review" = "shot-still"): Promise<{ readonly db: MemoryStateDatabase; readonly operations: OperationRepository; readonly lease: Lease; readonly revision: number }> {
   const db = await startedProduction();
   await db.transaction(async (tx) => {
     tx.set(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId), { limitMicros: 10_000_000, spentMicros: 0, reservedMicros: 0, breached: false } satisfies Budget);
@@ -253,3 +259,399 @@ for (const stageId of ["cut", "continuity", "sound-edit", "cut-review", "picture
     });
   }
 }
+
+/** A real operation reservation for the exact revision promoted by a Shot list acceptance. */
+async function shotReadWorld() {
+  const w = await world(null, null, "model-review");
+  const candidateId = `cand_${"a".repeat(32)}`;
+  const callId = `call_${studioDigest({ stageId: "shot-plan", candidateId }).slice(7, 39)}`;
+  const owner = { kind: "person" as const, accountId: ADDRESS.accountId };
+  const ref = { artifactId: "shot-contract/SH01", revision: 1, digest: studioDigest("approved shot") };
+  const subject = { kind: "revision" as const, ...ref };
+  const inputBindingDigest = studioDigest({ subject, role: "continuity" });
+  const workId = studioAgentWorkId(ADDRESS.productionId, "shot-plan", "read", "continuity", inputBindingDigest, 1);
+  const at = new Date(NOW).toISOString();
+  const work = studioAgentWorkRecordSchema.parse({
+    ...workFixture, productionId: ADDRESS.productionId, workId, stageId: "shot-plan", role: "continuity", kind: "read",
+    startedBy: { kind: "stage_call", stageId: "shot-plan", id: callId, at, person: owner },
+    subject, bases: [ref], from: null, noteIds: [], notesStageId: null, inputBindingDigest, attempt: 1,
+    state: "running", executor: "studio", lease: { owner: w.lease.owner, claimId: w.lease.claimId, epoch: 1, expiresAtMs: NOW + 100_000 },
+  });
+  const slot = { kind: "revision_read" as const, stageId: "shot-plan" as const, operationClass: "model-review" as const,
+    subject: ref, role: "continuity" as const, taskDigest: studioShotReadTaskDigest("shot-plan"), attemptLimit: 2, maximumMicros: 120_000 };
+  const item = { stageId: "shot-plan" as const, operationClass: "model-review" as const, subject: ref.artifactId,
+    quantity: 1, attempts: 2, state: "priced" as const, maximumMicros: 120_000 };
+  const accepted = studioShotAcceptanceSchema.parse({
+    format: STUDIO_SHOT_ACCEPTANCE_FORMAT, state: "recorded", productionId: ADDRESS.productionId, candidateId, callId, owner,
+    authorizedEpoch: null, acceptedAt: at, shotRefs: [ref], studies: [], studiesReady: true,
+    offerDigest: studioDigest("offer"), forecastDigest: studioDigest("forecast"), quoteDigest: studioDigest("quote"),
+    startsDigest: studioDigest("starts"), ceilingMicros: 120_000, items: [item], slots: [slot],
+    executor: { choice: "studio", revision: 1 }, readSlotsComplete: true,
+  });
+  const confirmed = newStudioCallBudget(ADDRESS, studioCallBudgetId("stage_call", callId), 120_000, [item]);
+  const action = await w.db.get<Action>(hostedActionPath(ADDRESS.accountId, w.lease.actionId));
+  if (action === null) throw new Error("test action missing");
+  await w.db.transaction(async (tx) => {
+    tx.set(agentExecutorPath(ADDRESS.accountId), { schemaVersion: 1, revision: 1, executor: "studio", setAt: at, setBy: owner });
+    tx.set(studioShotAcceptancePath(ADDRESS, candidateId), accepted);
+    tx.set(studioShotAcceptanceReadFencePath(ADDRESS), { format: "studio-shot-acceptance-read-fence-v1", candidateId });
+    tx.create(confirmed.path, confirmed.value);
+    tx.set(studioArtifactPointerPath(ADDRESS.accountId, ADDRESS.productionId, ref.artifactId),
+      { schemaVersion: 1, artifactId: ref.artifactId, type: "shot-contract", revision: ref.revision, digest: ref.digest });
+    tx.set(studioArtifactRevisionPath(ADDRESS.accountId, ADDRESS.productionId, ref.artifactId, ref.revision), {
+      ...ref, type: "shot-contract", parentRevision: null, baseDigest: null, schemaVersion: 1, createdAt: at,
+      author: owner, origin: "agent_proposal", proposalId: candidateId, summary: "Accepted shot",
+    });
+    tx.set(agentWorkPath(ADDRESS, work.workId), work);
+    tx.set(hostedActionPath(ADDRESS.accountId, action.id), { ...action, kind: STUDIO_AGENT_WORK_ACTION_KIND, studioWorkId: work.workId,
+      payload: { format: STUDIO_AGENT_WORK_ACTION_FORMAT, workId: work.workId, logicalStepId: studioHostedAgentStepOf(work, 1), operationClass: "model-review", stationId: "shot-plan" } });
+  });
+  return { ...w, accepted, confirmed, work };
+}
+
+/** A current Board study with its real revision-to-operation-to-producing-action budget provenance. */
+async function boardReadWorld(origin: "acceptance" | "board-decision", forgedBudget?: string, forgedActionBudget = false) {
+  const w = await shotReadWorld();
+  const artifactId = "board-study/SH01";
+  const workDigest = studioDigest("quoted study work");
+  const producerWorkDigest = origin === "acceptance" ? workDigest : studioDigest("replacement study work");
+  const ref = { artifactId, revision: 1, digest: studioDigest("study image") };
+  const subject = { kind: "revision" as const, ...ref };
+  const inputBindingDigest = studioDigest({ subject, role: "art-director" });
+  const workId = studioAgentWorkId(ADDRESS.productionId, "storyboard", "read", "art-director", inputBindingDigest, 1);
+  const acceptedBudget = w.confirmed.value.budgetId;
+  const decisionBudget = studioCallBudgetId("decision", "board-rejection");
+  const producerBudget = origin === "acceptance" ? acceptedBudget : decisionBudget;
+  const owner = w.accepted.owner;
+  const at = w.accepted.acceptedAt;
+  const work = studioAgentWorkRecordSchema.parse({
+    ...w.work, workId, stageId: "storyboard", role: "art-director", subject, bases: [ref], inputBindingDigest,
+    budgetId: forgedBudget ?? producerBudget,
+  });
+  const slot = { kind: "study_read" as const, stageId: "storyboard" as const, operationClass: "model-review" as const,
+    artifactId, workDigest, role: "art-director" as const, taskDigest: studioShotReadTaskDigest("storyboard"), attemptLimit: 2, maximumMicros: 120_000 };
+  const item = { stageId: "storyboard" as const, operationClass: "model-review" as const, subject: artifactId,
+    quantity: 1, attempts: 2, state: "priced" as const, maximumMicros: 120_000 };
+  const accepted = studioShotAcceptanceSchema.parse({ ...w.accepted, studies: [{ artifactId, workDigest }],
+    slots: [...w.accepted.slots!, slot], items: [...w.accepted.items, item], ceilingMicros: 240_000 });
+  const confirmed = newStudioCallBudget(ADDRESS, acceptedBudget, 240_000, accepted.items);
+  const replacementItem = { stageId: "storyboard" as const, operationClass: "board-study" as const, subject: artifactId,
+    quantity: 1, attempts: 1, state: "priced" as const, maximumMicros: 60_000 };
+  const replacementBudget = newStudioCallBudget(ADDRESS, decisionBudget, 120_000, [replacementItem]);
+  const producerId = "board-study-producer";
+  const operationId = `operation-${"b".repeat(64)}`;
+  const action = (await w.db.get<Action>(hostedActionPath(ADDRESS.accountId, w.lease.actionId)))!;
+  await w.db.transaction(async (tx) => {
+    tx.set(studioShotAcceptancePath(ADDRESS, accepted.candidateId), accepted);
+    tx.set(confirmed.path, confirmed.value);
+    tx.set(replacementBudget.path, { ...replacementBudget.value, stageId: "storyboard", decisionKind: "send_back",
+      confirmedBy: owner.accountId, confirmedAt: at, boardStudies: [{ artifactId, workDigest: producerWorkDigest }] });
+    tx.set(studioArtifactPointerPath(ADDRESS.accountId, ADDRESS.productionId, artifactId),
+      { schemaVersion: 1, artifactId, type: "board-study", revision: ref.revision, digest: ref.digest });
+    tx.set(studioArtifactRevisionPath(ADDRESS.accountId, ADDRESS.productionId, artifactId, ref.revision), {
+      ...ref, type: "board-study", parentRevision: null, baseDigest: null, schemaVersion: 1, createdAt: at,
+      author: { kind: "system", component: "studio.render" }, origin: "generation", operationId,
+      inputDigest: studioDigest("study input"), generator: { provider: "fal", model: "fal-ai/flux/dev",
+        parametersDigest: studioDigest("parameters"), promptDigest: studioDigest("prompt"), catalogRevision: studioDigest("catalog") },
+      summary: "Study",
+    });
+    tx.set(hostedOperationPath(ADDRESS.accountId, operationId),
+      { id: operationId, productionId: ADDRESS.productionId, parentActionId: producerId, operationClass: "board-study" });
+    tx.set(hostedActionPath(ADDRESS.accountId, producerId), {
+      ...action, id: producerId, kind: STUDIO_MEDIA_ACTION_KIND, status: "succeeded", spendBudgetId: producerBudget,
+      payload: { format: STUDIO_MEDIA_ACTION_FORMAT, result: { artifactId },
+        studyAuthorization: { stageId: "shot-plan", callId: accepted.callId, shotStudy: { candidateId: accepted.candidateId, workDigest },
+          request: { budgetId: producerBudget, workDigest: producerWorkDigest } } },
+      result: { outcome: "result", artifactId, revision: ref.revision, digest: ref.digest, operationId },
+    });
+    tx.set(agentWorkPath(ADDRESS, work.workId), work);
+    tx.set(hostedActionPath(ADDRESS.accountId, action.id), { ...action, studioWorkId: work.workId,
+      ...(forgedActionBudget ? { spendBudgetId: forgedBudget } : {}),
+      payload: { format: STUDIO_AGENT_WORK_ACTION_FORMAT, workId: work.workId, logicalStepId: studioHostedAgentStepOf(work, 1), operationClass: "model-review", stationId: "storyboard" } });
+  });
+  return { ...w, accepted, confirmed, work, decisionBudget, operationId };
+}
+
+test("a study made under the Shot list reserves its own confirmed read slot", async () => {
+  const w = await boardReadWorld("acceptance");
+  await begin(w, studioHostedAgentStepOf(w.work, 1));
+  expect(await readStudioCallBudget(w.db, ADDRESS, w.confirmed.value.budgetId)).toMatchObject({
+    committedMicros: 60_000, shotSlotCharges: [{ committedMicros: 60_000 }],
+  });
+});
+
+test("a forged read budget cannot divert a study made under the Shot list", async () => {
+  for (const forged of ["unpriced", studioCallBudgetId("decision", "board-rejection")] as const) {
+    for (const forgedActionBudget of [false, true]) {
+      const w = await boardReadWorld("acceptance", forged, forgedActionBudget);
+      let sends = 0;
+      const reserveAndSend = async () => {
+        const begun = await begin(w, studioHostedAgentStepOf(w.work, 1));
+        await w.operations.authorizeDispatch({ productionId: ADDRESS.productionId, expectedRevision: w.revision, lease: w.lease, operationId: begun.operation.id });
+        sends += 1;
+      };
+      await expect(reserveAndSend()).rejects.toThrow("does not authorize this read");
+      expect(sends).toBe(0);
+      expect(await w.db.get<Budget>(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId))).toMatchObject({ reservedMicros: 0, spentMicros: 0 });
+      expect((await readStudioCallBudget(w.db, ADDRESS, w.confirmed.value.budgetId))?.committedMicros).toBe(0);
+      expect((await readStudioCallBudget(w.db, ADDRESS, w.decisionBudget))?.committedMicros).toBe(0);
+    }
+  }
+});
+
+test("a replacement study actually made under a separate Board rejection draws on that decision", async () => {
+  const w = await boardReadWorld("board-decision");
+  await begin(w, studioHostedAgentStepOf(w.work, 1));
+  expect((await readStudioCallBudget(w.db, ADDRESS, w.confirmed.value.budgetId))?.committedMicros).toBe(0);
+  expect((await readStudioCallBudget(w.db, ADDRESS, w.decisionBudget))?.committedMicros).toBe(60_000);
+});
+
+test("a separate Board budget without matching producer provenance cannot bypass Shot list authority", async () => {
+  const w = await boardReadWorld("board-decision");
+  await w.db.transaction(async (tx) => {
+    const path = hostedOperationPath(ADDRESS.accountId, w.operationId);
+    const operation = await tx.get<Record<string, unknown>>(path);
+    tx.set(path, { ...operation, parentActionId: "missing-producer" });
+  });
+  await expect(begin(w, studioHostedAgentStepOf(w.work, 1))).rejects.toThrow("does not authorize this read");
+  expect((await w.db.get<Budget>(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId)))?.reservedMicros).toBe(0);
+});
+
+test("accepted revision reads reserve only their immutable slot and two admitted attempts", async () => {
+  const w = await shotReadWorld();
+  const bad = studioHostedAgentStepOf(w.work, 3);
+  await expect(begin(w, bad)).rejects.toThrow("does not authorize this read");
+  expect((await w.db.get<Budget>(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId)))?.reservedMicros).toBe(0);
+  const first = await begin(w, studioHostedAgentStepOf(w.work, 1));
+  expect(await readStudioCallBudget(w.db, ADDRESS, w.confirmed.value.budgetId)).toMatchObject({
+    committedMicros: 60_000, shotSlotCharges: [{ committedMicros: 60_000, admissions: [{ step: studioHostedAgentStepOf(w.work, 1), operationId: first.operation.id }] }],
+  });
+  const permit = await w.operations.authorizeDispatch({ productionId: ADDRESS.productionId, expectedRevision: w.revision, lease: w.lease, operationId: first.operation.id });
+  await w.operations.recordAcknowledgement(permit, "first-job", "ack");
+  await w.operations.recordResultAndAccount(permit, "result", "verified-cost");
+  const second = await begin(w, studioHostedAgentStepOf(w.work, 2));
+  expect(await readStudioCallBudget(w.db, ADDRESS, w.confirmed.value.budgetId)).toMatchObject({
+    committedMicros: 120_000, shotSlotCharges: [{ committedMicros: 120_000, admissions: [
+      { step: studioHostedAgentStepOf(w.work, 1), operationId: first.operation.id },
+      { step: studioHostedAgentStepOf(w.work, 2), operationId: second.operation.id },
+    ] }],
+  });
+  expect(await w.db.get<Budget>(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId))).toMatchObject({ reservedMicros: 60_000, spentMicros: 40_000 });
+});
+
+test("missing, forged, moved and unpriced accepted read authority refuses before reservation", async () => {
+  for (const failure of ["missing-slot", "forged-budget", "moved-subject", "missing-budget"] as const) {
+    const w = await shotReadWorld();
+    await w.db.transaction(async (tx) => {
+      if (failure === "missing-slot") tx.set(studioShotAcceptancePath(ADDRESS, w.accepted.candidateId), { ...w.accepted, slots: [] });
+      if (failure === "missing-budget") tx.delete(w.confirmed.path);
+      if (failure === "forged-budget") {
+        const path = hostedActionPath(ADDRESS.accountId, w.lease.actionId);
+        const action = await tx.get<Action>(path);
+        tx.set(path, { ...action!, spendBudgetId: "stage_call:unrelated" });
+      }
+      if (failure === "moved-subject") {
+        const ref = w.accepted.shotRefs[0]!;
+        tx.set(studioArtifactPointerPath(ADDRESS.accountId, ADDRESS.productionId, ref.artifactId),
+          { schemaVersion: 1, artifactId: ref.artifactId, type: "shot-contract", revision: 2, digest: studioDigest("moved") });
+      }
+    });
+    await expect(begin(w, studioHostedAgentStepOf(w.work, 1))).rejects.toThrow("Shot list");
+    expect((await w.db.get<Budget>(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId)))?.reservedMicros).toBe(0);
+  }
+});
+
+test("a proven-unsent read can be readmitted once without increasing the confirmed ceiling", async () => {
+  const w = await shotReadWorld();
+  const step = studioHostedAgentStepOf(w.work, 1);
+  const first = await begin(w, step);
+  await w.operations.cancelReservedOperation(first.operation.id);
+  const racers = await Promise.allSettled([begin(w, step), begin(w, step)]);
+  const admitted = racers.flatMap((result) => result.status === "fulfilled" ? [result.value.operation] : []);
+  expect(admitted.length).toBeGreaterThan(0);
+  expect(new Set(admitted.map((item) => item.id)).size).toBe(1);
+  expect(admitted[0]!.id).not.toBe(first.operation.id);
+  const confirmed = await readStudioCallBudget(w.db, ADDRESS, w.confirmed.value.budgetId);
+  expect(confirmed).toMatchObject({ ceilingMicros: 120_000, committedMicros: 120_000,
+    shotSlotCharges: [{ committedMicros: 120_000, admissions: [
+      { step, operationId: first.operation.id }, { step, operationId: admitted[0]!.id },
+    ] }] });
+  await w.operations.cancelReservedOperation(admitted[0]!.id);
+  await expect(begin(w, step)).rejects.toBeInstanceOf(StudioCallBudgetExceeded);
+  expect(await w.db.get<Budget>(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId))).toMatchObject({ reservedMicros: 0, spentMicros: 0 });
+  expect((await readStudioCallBudget(w.db, ADDRESS, w.confirmed.value.budgetId))?.committedMicros).toBe(120_000);
+});
+
+test("an unknown or acknowledged read cannot authorize another model attempt", async () => {
+  for (const status of ["unknown", "acknowledged"] as const) {
+    const w = await shotReadWorld();
+    const first = await begin(w, studioHostedAgentStepOf(w.work, 1));
+    const permit = await w.operations.authorizeDispatch({ productionId: ADDRESS.productionId, expectedRevision: w.revision, lease: w.lease, operationId: first.operation.id });
+    if (status === "unknown") await w.operations.markUnknown(permit);
+    else await w.operations.recordAcknowledgement(permit, "submitted-job", "ack");
+    const replay = await begin(w, studioHostedAgentStepOf(w.work, 1));
+    expect(replay.disposition).toBe(status === "unknown" ? "held" : "poll");
+    expect(replay.operation.id).toBe(first.operation.id);
+    await expect(begin(w, studioHostedAgentStepOf(w.work, 2))).rejects.toThrow("has not settled");
+    expect((await readStudioCallBudget(w.db, ADDRESS, w.confirmed.value.budgetId))?.committedMicros).toBe(60_000);
+    expect((await w.db.get<Budget>(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId)))?.reservedMicros).toBe(60_000);
+  }
+});
+
+test("obsolete Shot list provenance refuses reads and pre-call gates even after its active fence moves", async () => {
+  for (const fence of ["obsolete", "missing", "newer"] as const) {
+    for (const subjectKind of ["revision", "gate"] as const) {
+      const w = await shotReadWorld();
+      const ref = w.accepted.shotRefs[0]!;
+      const binding = { input: "gate-input" };
+      const subject = subjectKind === "gate" ? { kind: "gate" as const, actionId: w.lease.actionId } : { kind: "revision" as const, ...ref };
+      const stageId = subjectKind === "gate" ? "script-review" as const : "shot-plan" as const;
+      const role = subjectKind === "gate" ? "story-editor" as const : "continuity" as const;
+      const inputBindingDigest = subjectKind === "gate" ? studioDigest({ actionId: w.lease.actionId, binding }) : studioDigest({ subject, role });
+      const workId = studioAgentWorkId(ADDRESS.productionId, stageId, "read", role, inputBindingDigest, 1);
+      const work = studioAgentWorkRecordSchema.parse({ ...w.work, workId, stageId, role, subject, inputBindingDigest, budgetId: "unpriced",
+        startedBy: { kind: "version", stageId: "shot-plan", id: `${ref.artifactId}/${ref.revision}`, at: w.accepted.acceptedAt, person: w.accepted.owner } });
+      await w.db.transaction(async (tx) => {
+        const path = hostedActionPath(ADDRESS.accountId, w.lease.actionId);
+        const action = await tx.get<Action>(path);
+        if (action === null) throw new Error("test action missing");
+        tx.set(studioShotAcceptancePath(ADDRESS, w.accepted.candidateId), { ...w.accepted, state: "obsolete" });
+        if (fence === "missing") tx.delete(studioShotAcceptanceReadFencePath(ADDRESS));
+        if (fence === "newer") {
+          const candidateId = `cand_${"b".repeat(32)}`;
+          const callId = `call_${studioDigest({ stageId: "shot-plan", candidateId }).slice(7, 39)}`;
+          const newer = studioShotAcceptanceSchema.parse({ ...w.accepted, candidateId, callId, state: "pending",
+            shotRefs: [], studies: [], items: [], slots: [], ceilingMicros: 0 });
+          tx.set(studioShotAcceptancePath(ADDRESS, candidateId), newer);
+          tx.set(studioShotAcceptanceReadFencePath(ADDRESS), { format: "studio-shot-acceptance-read-fence-v1", candidateId });
+        }
+        tx.set(agentWorkPath(ADDRESS, work.workId), work);
+        tx.set(path, { ...action, studioWorkId: work.workId,
+          kind: subjectKind === "gate" ? STUDIO_GATE_ACTION_KIND : STUDIO_AGENT_WORK_ACTION_KIND,
+          payload: subjectKind === "gate"
+            ? { format: STUDIO_GATE_ACTION_FORMAT, authority: "agent", gate: "plan", unitId: "intent", binding }
+            : { format: STUDIO_AGENT_WORK_ACTION_FORMAT, workId: work.workId, logicalStepId: studioHostedAgentStepOf(work, 1), operationClass: "model-review", stationId: stageId } });
+      });
+      let sends = 0;
+      const reserveAndSend = async () => {
+        const started = await begin(w, studioHostedAgentStepOf(work, 1));
+        await w.operations.authorizeDispatch({ productionId: ADDRESS.productionId, expectedRevision: w.revision, lease: w.lease, operationId: started.operation.id });
+        sends += 1;
+      };
+      await expect(reserveAndSend()).rejects.toThrow("does not authorize this read");
+      expect(sends).toBe(0);
+      expect(await w.db.get<Budget>(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId))).toMatchObject({ reservedMicros: 0, spentMicros: 0 });
+      expect((await readStudioCallBudget(w.db, ADDRESS, w.confirmed.value.budgetId))?.committedMicros).toBe(0);
+    }
+  }
+});
+
+test("an unrelated human revision keeps its legacy standing-limit read after an earlier acceptance became obsolete", async () => {
+  const w = await shotReadWorld();
+  const prior = w.accepted.shotRefs[0]!;
+  const ref = { artifactId: prior.artifactId, revision: prior.revision + 1, digest: studioDigest("independent human revision") };
+  const subject = { kind: "revision" as const, ...ref };
+  const inputBindingDigest = studioDigest({ subject, role: "continuity" });
+  const workId = studioAgentWorkId(ADDRESS.productionId, "shot-plan", "read", "continuity", inputBindingDigest, 1);
+  const work = studioAgentWorkRecordSchema.parse({ ...w.work, workId, subject, bases: [ref], inputBindingDigest,
+    startedBy: { kind: "version", stageId: "shot-plan", id: `${ref.artifactId}/${ref.revision}`, at: w.accepted.acceptedAt, person: w.accepted.owner } });
+  await w.db.transaction(async (tx) => {
+    const path = hostedActionPath(ADDRESS.accountId, w.lease.actionId);
+    const action = await tx.get<Action>(path);
+    if (action === null) throw new Error("test action missing");
+    tx.set(studioShotAcceptancePath(ADDRESS, w.accepted.candidateId), { ...w.accepted, state: "obsolete" });
+    tx.set(studioArtifactPointerPath(ADDRESS.accountId, ADDRESS.productionId, ref.artifactId),
+      { schemaVersion: 1, artifactId: ref.artifactId, type: "shot-contract", revision: ref.revision, digest: ref.digest });
+    tx.set(studioArtifactRevisionPath(ADDRESS.accountId, ADDRESS.productionId, ref.artifactId, ref.revision), {
+      ...ref, type: "shot-contract", parentRevision: prior.revision, baseDigest: prior.digest, schemaVersion: 1,
+      createdAt: w.accepted.acceptedAt, author: w.accepted.owner, origin: "human_edit", summary: "Independent revision",
+    });
+    tx.set(agentWorkPath(ADDRESS, work.workId), work);
+    tx.set(path, { ...action, studioWorkId: work.workId,
+      payload: { format: STUDIO_AGENT_WORK_ACTION_FORMAT, workId: work.workId, logicalStepId: studioHostedAgentStepOf(work, 1), operationClass: "model-review", stationId: "shot-plan" } });
+  });
+  const started = await begin(w, studioHostedAgentStepOf(work, 1));
+  await w.operations.authorizeDispatch({ productionId: ADDRESS.productionId, expectedRevision: w.revision, lease: w.lease, operationId: started.operation.id });
+  expect((await w.db.get<Budget>(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId)))?.reservedMicros).toBe(60_000);
+  expect((await readStudioCallBudget(w.db, ADDRESS, w.confirmed.value.budgetId))?.committedMicros).toBe(0);
+});
+
+test("a gate retry keeps its initial Shot list origin, while an unrelated legacy retry remains allowed", async () => {
+  for (const source of ["obsolete-candidate", "human"] as const) {
+    const w = await shotReadWorld();
+    const prior = w.accepted.shotRefs[0]!;
+    const ref = source === "human" ? { ...prior, revision: 2, digest: studioDigest("independent human revision") } : prior;
+    const subject = { kind: "gate" as const, actionId: w.lease.actionId };
+    const binding = { input: "gate-input" };
+    const inputBindingDigest = studioDigest({ actionId: w.lease.actionId, binding });
+    const initial = studioAgentWorkRecordSchema.parse({ ...w.work, workId: studioAgentWorkId(ADDRESS.productionId, "script-review", "read", "story-editor", inputBindingDigest, 1), stageId: "script-review", role: "story-editor",
+      subject, inputBindingDigest, state: "superseded", executor: null, lease: null,
+      startedBy: { kind: "version", stageId: "shot-plan", id: `${ref.artifactId}/${ref.revision}`, at: w.accepted.acceptedAt, person: w.accepted.owner } });
+    const retry = studioAgentWorkRecordSchema.parse({ ...initial, workId: studioAgentWorkId(ADDRESS.productionId, "script-review", "read", "story-editor", inputBindingDigest, 2), attempt: 2, state: "running", executor: "studio", lease: w.work.lease,
+      startedBy: { kind: "make_again", stageId: "script-review", id: "again_test", at: w.accepted.acceptedAt, person: w.accepted.owner } });
+    await w.db.transaction(async (tx) => {
+      const path = hostedActionPath(ADDRESS.accountId, w.lease.actionId);
+      const action = await tx.get<Action>(path);
+      if (action === null) throw new Error("test action missing");
+      tx.set(studioShotAcceptancePath(ADDRESS, w.accepted.candidateId), { ...w.accepted, state: "obsolete" });
+      tx.delete(studioShotAcceptanceReadFencePath(ADDRESS));
+      if (source === "human") {
+        tx.set(studioArtifactRevisionPath(ADDRESS.accountId, ADDRESS.productionId, ref.artifactId, ref.revision), {
+          ...ref, type: "shot-contract", parentRevision: prior.revision, baseDigest: prior.digest, schemaVersion: 1,
+          createdAt: w.accepted.acceptedAt, author: w.accepted.owner, origin: "human_edit", summary: "Independent revision",
+        });
+      }
+      tx.set(agentWorkPath(ADDRESS, initial.workId), initial);
+      tx.set(agentWorkPath(ADDRESS, retry.workId), retry);
+      tx.set(path, { ...action, kind: STUDIO_GATE_ACTION_KIND, studioWorkId: retry.workId,
+        payload: { format: STUDIO_GATE_ACTION_FORMAT, authority: "agent", gate: "plan", unitId: "intent", binding } });
+    });
+    let sends = 0;
+    const reserveAndSend = async () => {
+      const started = await begin(w, studioHostedAgentStepOf(retry, 1));
+      await w.operations.authorizeDispatch({ productionId: ADDRESS.productionId, expectedRevision: w.revision, lease: w.lease, operationId: started.operation.id });
+      sends += 1;
+    };
+    if (source === "obsolete-candidate") {
+      await expect(reserveAndSend()).rejects.toThrow("does not authorize this read");
+      expect(sends).toBe(0);
+      expect((await w.db.get<Budget>(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId)))?.reservedMicros).toBe(0);
+    } else {
+      await reserveAndSend();
+      expect(sends).toBe(1);
+      expect((await w.db.get<Budget>(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId)))?.reservedMicros).toBe(60_000);
+    }
+  }
+});
+
+test("a version-origin read of a recorded Shot list uses its accepted slot", async () => {
+  const w = await shotReadWorld();
+  const ref = w.accepted.shotRefs[0]!;
+  const work = studioAgentWorkRecordSchema.parse({ ...w.work,
+    startedBy: { kind: "version", stageId: "shot-plan", id: `${ref.artifactId}/${ref.revision}`, at: w.accepted.acceptedAt, person: w.accepted.owner } });
+  await w.db.transaction(async (tx) => tx.set(agentWorkPath(ADDRESS, work.workId), work));
+  await begin(w, studioHostedAgentStepOf(work, 1));
+  expect(await readStudioCallBudget(w.db, ADDRESS, w.confirmed.value.budgetId)).toMatchObject({
+    committedMicros: 60_000, shotSlotCharges: [{ committedMicros: 60_000 }],
+  });
+});
+
+test("an obsolete study is refused from its producer provenance after the active acceptance disappears", async () => {
+  const w = await boardReadWorld("acceptance", "unpriced", true);
+  const work = studioAgentWorkRecordSchema.parse({ ...w.work,
+    startedBy: { kind: "commission", stageId: "brief", id: ADDRESS.productionId, at: w.accepted.acceptedAt, person: w.accepted.owner } });
+  await w.db.transaction(async (tx) => {
+    tx.set(studioShotAcceptancePath(ADDRESS, w.accepted.candidateId), { ...w.accepted, state: "obsolete" });
+    tx.delete(studioShotAcceptanceReadFencePath(ADDRESS));
+    tx.set(agentWorkPath(ADDRESS, work.workId), work);
+  });
+  let sends = 0;
+  const reserveAndSend = async () => {
+    const started = await begin(w, studioHostedAgentStepOf(work, 1));
+    await w.operations.authorizeDispatch({ productionId: ADDRESS.productionId, expectedRevision: w.revision, lease: w.lease, operationId: started.operation.id });
+    sends += 1;
+  };
+  await expect(reserveAndSend()).rejects.toThrow("does not authorize this read");
+  expect(sends).toBe(0);
+  expect((await w.db.get<Budget>(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId)))?.reservedMicros).toBe(0);
+});

@@ -20,6 +20,7 @@ import { studioProductionMusicDraft, studioProductionSpeechDraft, studioProducti
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { studioPocStudyCurrent, studioPocStudyInputs } from "./poc-study-currency.ts";
 import { sentFeedback } from "./study-feedback.ts";
+import { studioPictureDesign, studioPictureDesignPrompt } from "./shot-design-render.ts";
 import { readStageBinding, readStageCalls, readStageCallsHead, readStudioShotAcceptanceForCall, stageCallState, type StudioNoteSend } from "./stage-calls.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 
@@ -137,7 +138,7 @@ async function planStudioStudyInputs(rt: StudioRuntime, address: StudioAddress, 
         item.study.artifactId === artifactId && item.study.revision === current.revision && item.study.digest === current.digest) === true;
       if (current !== undefined && !retired && studioArtifactCurrency(state, artifactId).current && (feedback === null || await generatedFor(rt, address, artifactId, unitId))) continue;
       const contract = checked.value;
-      const text = prompt([
+      const baseText = prompt([
         `Shot: ${contract.prompt}`, `Purpose: ${contract.narrativePurpose}`,
         contract.grammarRequest?.shotType === undefined ? undefined : `Shot type: ${contract.grammarRequest.shotType.replace(/_/g, " ")}`,
         contract.subjectAction === undefined ? undefined : `Action: ${contract.subjectAction}`,
@@ -146,7 +147,10 @@ async function planStudioStudyInputs(rt: StudioRuntime, address: StudioAddress, 
         ...prohibited.map((detail) => `Prohibition: ${detail}`),
         ...contract.prohibitions.map((item) => `Prohibition: ${item.detail}`),
       ], feedback?.bodies ?? []);
-      if (text === null) return { kind: "waiting", reason: "The study request exceeds the provider prompt limit." };
+      const design = studioPictureDesign(state, shot.id, "board-study");
+      if (!design.ok) return { kind: "waiting", reason: design.reason };
+      const text = baseText === null ? null : studioPictureDesignPrompt(baseText, design.elements);
+      if (text === null || text.length > 2500) return { kind: "waiting", reason: "The study request exceeds the provider prompt limit." };
       const studyAuthorization = await acceptedInput(rt, address, acceptanceStage, assumedAcceptance(acceptanceStage));
       if (studyAuthorization?.callId !== startedBy.callId) return { kind: "waiting", reason: "The preceding stage has changed." };
       const input: StudioMediaJobInput = {
@@ -159,7 +163,7 @@ async function planStudioStudyInputs(rt: StudioRuntime, address: StudioAddress, 
       const workDigest = studioShotStudyWorkDigest({
         artifactId, graphInputDigest: binding.digest, draft: input.draft,
         technique: input.technique, pin: input.pin, requiredCapabilities: input.requiredCapabilities ?? [],
-        feedbackId: feedback?.id ?? null, replaces: current === undefined ? null : { revision: current.revision, digest: current.digest },
+        feedbackId: feedback?.contentDigest ?? null, replaces: current === undefined ? null : { revision: current.revision, digest: current.digest },
       });
       const confirmed = confirmedShots?.studies.find((item) => item.artifactId === artifactId);
       const authorized = confirmed === undefined ? input : { ...input, studyAuthorization: { ...studyAuthorization, shotStudy: { candidateId: confirmedShots!.candidateId, workDigest: confirmed.workDigest } } };

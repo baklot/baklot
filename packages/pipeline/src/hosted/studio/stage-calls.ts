@@ -5,13 +5,15 @@ import type { StudioPricedItem } from "./ceiling-types.ts";
 import { creativeStationSchema, principalSchema, type ArtifactRef, type CreativeStation, type Principal } from "../../../../core/src/studio/common.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import { validateSeriesState } from "../../../../core/src/studio/documents/series-state.ts";
+import { validateShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
+import { validateStudioPointer, type StudioPointer } from "../../../../core/src/studio/revision.ts";
 import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts";
 import { validateStageCall, type StageBinding, type StageCall } from "../../../../core/src/studio/stage-call.ts";
 import { validateStageNote, validateStageNoteAnswer, validateStageNoteWithdrawal, type StageNote, type StageNoteAnchor, type StageNoteAnswer, type StageNoteWithdrawal } from "../../../../core/src/studio/stage-note.ts";
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { hostedActionId } from "../controller.ts";
 import type { WorkflowBinding } from "../workflow-graph.ts";
-import { assertStateMutationBudget, bufferedTransaction, StateValueIntegrityError } from "../state-values.ts";
+import { assertStateMutationBudget, bufferedTransaction, loadJsonValue, verifyPublishedJsonValue, StateValueIntegrityError } from "../state-values.ts";
 import { isStudioMediaAnchor, studioAnchorShot, StudioAnchorRefused, validateStudioAnchor, type StudioAnchorTargets } from "./anchors.ts";
 import { assertStudioAccessCurrent, type StudioAccess } from "./access.ts";
 import { readStudioArtifact, studioArtifactFence, StudioArtifactRefused } from "./artifact-store.ts";
@@ -19,9 +21,9 @@ import { productionMedium, readStudioCommission } from "./commission-store.ts";
 import { prepareStudioListeningAcceptance } from "./audio/acceptance-order.ts";
 import { prepareStudioDecisionConsent, studioConsentStageHeldLine, StudioConsentFenceMoved, StudioConsentHeld, withStudioConsentClearance, writeStudioDecision, type StudioDecisionSubject } from "./audio/consent-fence.ts";
 import { studioAudioPlanSources } from "./audio/plan-provenance.ts";
-import { studioDigest, type StudioArtifactSnapshot, type StudioAssertionVerifier, type StudioBindingState, type StudioPerson, type StudioRuntime } from "./contract.ts";
+import { studioArtifactPointerPath, studioDigest, studioProductionScope, type StudioArtifactSnapshot, type StudioAssertionVerifier, type StudioBindingState, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { iso, nowOf, readStudioHead, type StudioAddress, type StudioReader } from "./controller-core.ts";
-import { loadStudioBindingState, readStudioProductionView, type StudioProductionView } from "./controller.ts";
+import { evaluateProspectiveShotSource, loadStudioBindingState, readStudioProductionView, type StudioProductionView } from "./controller.ts";
 import { studioEvidenceNodes } from "./graph.ts";
 import { bindStudioJoinBindingDigest, studioJoinReelMarker, studioJoinReviewMarkers } from "./joins/gate-actions.ts";
 import { stageCallState } from "./stage-call-state.ts";
@@ -36,7 +38,7 @@ import { readStudioPlacement } from "./projects.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
 import { prepareStudioActJournal, type StudioActToken } from "./act-journal-store.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, studioResumeShotAcceptanceMatches, StudioWorkStopped, type StudioResumeShotAcceptance } from "./resume-hold.ts";
-import { readStageAgentState } from "./agent-records.ts";
+import { readAgentWork, readStageAgentState } from "./agent-records.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 import { readStudioActJournal } from "./act-journal-store.ts";
 import { readStudioShotAcceptance, studioShotAcceptanceDigest, studioShotAcceptancePath, studioShotAcceptedStudySubset, type StudioShotAcceptance } from "./shot-acceptance.ts";
@@ -244,16 +246,44 @@ interface BindingSourceState {
  readonly accountId: string;
  readonly productionId: string;
  readonly actions: Map<string, Promise<Action | null>>;
+ readonly prospective?: { readonly state: StudioBindingState; readonly production: Production; readonly stateDigest: string; readonly productionDigest: string; readonly snapshotsDigest: string; readonly sourceDigest: string };
 }
 const bindingSources = new WeakMap<StudioStageBindingSource, BindingSourceState>();
-const stageBindingStates = new WeakMap<StudioStageBinding, { readonly db: StateDatabase; readonly accountId: string; readonly productionId: string; readonly state: StudioBindingState; readonly sources: Map<string, Promise<NonNullable<StudioDecisionSubject["sources"]> | null>> }>();
+const stageBindingStates = new WeakMap<StudioStageBinding, { readonly db: StateDatabase; readonly accountId: string; readonly productionId: string; readonly state: StudioBindingState; readonly bindingDigest: string; readonly prospective?: true; readonly sources: Map<string, Promise<NonNullable<StudioDecisionSubject["sources"]> | null>> }>();
+function prospectiveStateDigest(state: StudioBindingState): string {
+ const { artifacts, shotContracts, qualified, series, layers, ...rest } = state;
+ return studioDigest({ ...rest, artifacts: [...artifacts], shotContracts: [...shotContracts],
+  ...(qualified === undefined ? {} : { qualified: [...qualified].map(([key, values]) => [key, [...values]]) }),
+  ...(series === undefined ? {} : { series: series === null ? null : { ...series, artifacts: [...series.artifacts] } }),
+  ...(layers === undefined ? {} : { layers: { ...layers, sources: [...layers.sources] } }),
+ });
+}
+function prospectiveViewDigest(view: StudioProductionView): string {
+ const { state, evaluation, checkCalls, ...rest } = view;
+ const projected = evaluation === null ? null : {
+  ...evaluation, qualified: [...evaluation.qualified].map(([key, values]) => [key, [...values]]),
+ };
+ return studioDigest({ ...rest, state: prospectiveStateDigest(state), evaluation: projected, checkCalls: [...checkCalls] });
+}
+
 
 function bindingSourceState(db: StateDatabase, address: StudioAddress, loaded: StudioStageBindingSource): BindingSourceState {
  const state = bindingSources.get(loaded);
  if (state === undefined || state.db !== db || state.accountId !== address.accountId || state.productionId !== address.productionId) {
   throw new StateValueIntegrityError("stage binding source belongs to another database or production");
  }
+ if (state.prospective !== undefined && (prospectiveStateDigest(state.prospective.state) !== state.prospective.stateDigest
+  || studioDigest(state.prospective.production) !== state.prospective.productionDigest
+  || studioDigest(loaded.source) !== state.prospective.sourceDigest
+  || studioDigest(loaded.snapshots) !== state.prospective.snapshotsDigest)) throw new StateValueIntegrityError("prospective stage source was changed");
  return state;
+}
+
+/** Internal evaluator capability: only the factory can register its state. */
+export function prospectiveShotSourceInput(db: StateDatabase, address: StudioAddress, loaded: StudioStageBindingSource): { readonly state: StudioBindingState; readonly production: Production } {
+ const source = bindingSourceState(db, address, loaded);
+ if (source.prospective === undefined) throw new StateValueIntegrityError("the source is not a prospective shot candidate");
+ return { state: source.prospective.state, production: source.prospective.production };
 }
 
 function validStage(stageId: StageId): void {
@@ -476,6 +506,114 @@ export async function loadStageBindingSource(db: StateDatabase, address: StudioA
  return loaded;
 }
 
+export interface StudioProspectiveShotSource {
+ /** Read-only observing database. Queries are refused until a transaction can fence them. */
+ readonly database: StateDatabase;
+ readonly bindingSource: StudioStageBindingSource;
+ readonly candidateId: string;
+ /** Rechecks every observed document, including absent paths, and the candidate's immutable manifests. */
+ revalidatePreimage(reader: StudioReader): Promise<boolean>;
+}
+
+/**
+ * A read-only projection of the persisted current candidate over its exact current bases.
+ * It cannot authorize a call or artifact write, and it does not stand in for a transactional query fence.
+ */
+export async function prepareProspectiveShotSource(
+ base: StateDatabase, address: StudioAddress, candidateId: string, release: StudioGateRelease = STUDIO_GATE_RELEASE(),
+): Promise<StudioProspectiveShotSource> {
+ const observed = new Map<string, string>();
+ const remember = <T>(path: string, value: T | null): T | null => {
+  const digest = studioDigest(value), previous = observed.get(path);
+  if (previous !== undefined && previous !== digest) throw new StateConflict("prospective shot source moved");
+  observed.set(path, digest);
+  return value;
+ };
+ const refuseWrite = (): never => { throw new StateConflict("prospective shot source is read only"); };
+ const db: StateDatabase = {
+  get: async <T>(path: string) => remember(path, await base.get<T>(path)),
+  listActions: async () => { throw new StateConflict("prospective action queries cannot be transactionally fenced"); },
+  transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => base.transaction((tx) => body({
+   get: async <V>(path: string) => remember(path, await tx.get<V>(path)),
+   create: refuseWrite, set: refuseWrite, delete: refuseWrite,
+  })),
+ };
+ const live = await loadStageBindingSource(db, address, release);
+ const view = await live.productionView();
+ const agent = await readStageAgentState(db, address, "shot-plan");
+ const candidate = agent.candidate;
+ if (candidate === null || candidate.candidateId !== candidateId || candidate.stageId !== "shot-plan"
+  || candidate.kind !== "made" || candidate.state !== "current" || candidate.documents.length === 0) {
+  throw new StudioStageCallRefused("view_changed", "the shot list candidate changed");
+ }
+ const work = await readAgentWork(db, address, candidate.workId);
+ if (work === null || work.state !== "done" || work.kind === "read" || work.resultId !== candidate.candidateId
+  || work.role !== candidate.role || work.context === null || work.instructionsDigest !== candidate.instructionsDigest
+  || studioDigest(work.context) !== studioDigest(candidate.context) || studioDigest(work.operationIds) !== studioDigest(candidate.operationIds)) {
+  throw new StateValueIntegrityError("prospective shot candidate provenance is unavailable");
+ }
+ const replacements: StudioArtifactSnapshot[] = [];
+ const seen = new Set<string>();
+ for (const document of candidate.documents) {
+  if (!document.artifactId.startsWith("shot-contract/") || seen.has(document.artifactId)) throw new StateValueIntegrityError("invalid prospective shot candidate documents");
+  seen.add(document.artifactId);
+  const base = live.snapshots.find((item) => item.artifactId === document.artifactId);
+  if ((base?.revision ?? null) !== (document.base?.revision ?? null) || (base?.digest ?? null) !== (document.base?.digest ?? null)) {
+   throw new StudioStageCallRefused("view_changed", "the candidate base moved");
+  }
+  if (view.state.layers?.sources.get(document.artifactId)?.some((item) => item.layer.kind === "project")) {
+   throw new StudioStageCallRefused("not_ready", "a shared shot must be changed through its shared proposal");
+  }
+  const content = await loadJsonValue(db, studioProductionScope(address.accountId, address.productionId), document.content);
+  if (!validateShotContract(content).valid || studioDigest(content) !== document.content.digest) throw new StateValueIntegrityError("invalid prospective shot document");
+  replacements.push({ artifactId: document.artifactId, type: "shot-contract", revision: (document.base?.revision ?? 0) + 1,
+   digest: document.content.digest, content, inputDigest: null });
+ }
+ // The change engine imports the stage controller; defer it to keep the front-door import boundary intact.
+ const { studioAfterChange } = await import("./change.ts");
+ const state = studioAfterChange(view.state, replacements);
+ if (!state.plan.ok) throw new StudioStageCallRefused("not_ready", "the proposed shot list does not compile");
+ const snapshots = [...state.artifacts.values()];
+ const candidateDigest = studioDigest(candidate);
+ const workDigest = studioDigest(work);
+ const sourceDigest = studioDigest(live.source);
+ const revalidatePreimage = async (reader: StudioReader): Promise<boolean> => {
+  const [current, currentWork, fence] = await Promise.all([
+   readStageAgentState(reader, address, "shot-plan"), readAgentWork(reader, address, candidate.workId),
+   readStageSourceFence(reader, address, live.source.series?.id ?? null),
+  ]);
+  if (studioDigest(current.candidate) !== candidateDigest || studioDigest(currentWork) !== workDigest || studioDigest(fence) !== sourceDigest) return false;
+  for (const document of candidate.documents) {
+   const pointer = await reader.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, document.artifactId));
+   if (document.base === null ? pointer !== null : pointer === null || !validateStudioPointer(pointer).valid
+    || pointer.artifactId !== document.artifactId || pointer.revision !== document.base.revision || pointer.digest !== document.base.digest) return false;
+   await verifyPublishedJsonValue(reader, studioProductionScope(address.accountId, address.productionId), document.content);
+  }
+  for (const [path, digest] of [...observed]) if (studioDigest(await reader.get(path)) !== digest) return false;
+  return true;
+ };
+ let evaluated: Promise<StudioProductionView> | undefined;
+ let evaluatedDigest: string | undefined;
+ const bindingSource: StudioStageBindingSource = {
+  source: live.source, snapshots,
+  async productionView() {
+   if (!await revalidatePreimage(db)) throw new StateConflict("prospective shot source moved");
+   const result = await (evaluated ??= evaluateProspectiveShotSource(db, address, bindingSource));
+   const digest = prospectiveViewDigest(result);
+   if (evaluatedDigest !== undefined && evaluatedDigest !== digest) throw new StateValueIntegrityError("prospective stage view was changed");
+   evaluatedDigest = digest;
+   bindingSourceState(db, address, bindingSource);
+   if (!await revalidatePreimage(db)) throw new StateConflict("prospective shot source moved");
+   return result;
+  },
+ };
+ bindingSources.set(bindingSource, { db, accountId: address.accountId, productionId: address.productionId, actions: new Map(),
+  prospective: { state, production: view.production, stateDigest: prospectiveStateDigest(state), productionDigest: studioDigest(view.production),
+   snapshotsDigest: studioDigest(snapshots), sourceDigest } });
+ if (!await revalidatePreimage(db)) throw new StateConflict("prospective shot source moved");
+ return { database: db, bindingSource, candidateId, revalidatePreimage };
+}
+
 /** Computes one stage binding from the shared source. The caller checks the source after its last projection. */
 export async function stageBindingFrom(db: StateDatabase, address: StudioAddress, loaded: StudioStageBindingSource, stage: StudioStageDefinition, scope?: StudioStageScope, includePlacedChecks = true): Promise<StudioStageBinding> {
  validStage(stage.id);
@@ -554,7 +692,7 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
   }
  }
  const binding = studioStageBindingOf(artifacts, evidence);
- stageBindingStates.set(binding, { db, accountId: address.accountId, productionId: address.productionId, state: (await loaded.productionView()).state, sources: new Map() });
+ stageBindingStates.set(binding, { db, accountId: address.accountId, productionId: address.productionId, state: (await loaded.productionView()).state, bindingDigest: studioDigest(binding), ...(state.prospective === undefined ? {} : { prospective: true }), sources: new Map() });
  return binding;
 }
 
@@ -587,7 +725,7 @@ bindStudioJoinBindingDigest(studioJoinBindingDigest);
 
 /** Refuses a shared source whose artifact, controller, review, production or series pointers moved. */
 export async function assertStageBindingSourceCurrent(db: StateDatabase, address: StudioAddress, loaded: StudioStageBindingSource): Promise<void> {
- bindingSourceState(db, address, loaded);
+ if (bindingSourceState(db, address, loaded).prospective !== undefined) throw new StateValueIntegrityError("a prospective stage source cannot authorize a mutation");
  const after = await readStageSourceFence(db, address, loaded.source.series?.id ?? null);
  if (studioDigest(loaded.source) !== studioDigest(after)) refuse("view_changed", "stage changed while its binding was read");
 }
@@ -604,6 +742,13 @@ export async function readStageBinding(db: StateDatabase, address: StudioAddress
 }
 
 async function stageContext(reader: StudioReader, address: StudioAddress, view: StudioStageCallView): Promise<{ callsHead: StudioStageCallsHead | null; notesHead: StudioStageNotesHead | null; calls: readonly StageCall[]; notes: readonly StudioNoteState[] }> {
+ const captured = stageBindingStates.get(view.binding);
+ if (captured?.prospective === true) throw new StateValueIntegrityError("a prospective stage binding cannot authorize a mutation");
+ if (view.stageId === "shot-plan" && view.imported !== true
+  && (captured === undefined || captured.accountId !== address.accountId || captured.productionId !== address.productionId
+   || captured.bindingDigest !== studioDigest(view.binding))) {
+  throw new StateValueIntegrityError("shot list binding is not from a live stage source");
+ }
  const [callsHeadResult, notesHeadResult, sourceResult] = await Promise.allSettled([
   readStageCallsHead(reader, address, view.stageId),
   readStageNotesHead(reader, address, view.stageId),

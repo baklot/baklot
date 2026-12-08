@@ -8,14 +8,17 @@ import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import { PASSAGE_CLIP, passageClip } from "../../../packages/bridge/test/fixtures/passage-clip.ts";
 import { studioAgentCandidateSchema, studioAgentWorkRecordSchema } from "../../../packages/core/src/studio/agent-work.ts";
 import { operationClassSettingsPath } from "../../../packages/pipeline/src/hosted/operation-class-settings.ts";
-import type { Json } from "../../../packages/pipeline/src/hosted/production-state.ts";
-import { publishJsonValue } from "../../../packages/pipeline/src/hosted/state-values.ts";
+import { hostedProductionPath, ProductionRepository, type Json, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { publishJsonValue, type JsonValueRef } from "../../../packages/pipeline/src/hosted/state-values.ts";
 import { assembleAgentContext } from "../../../packages/pipeline/src/hosted/studio/agent-context.ts";
 import { agentCandidateHeadPath, agentCandidatePath, agentWorkPath } from "../../../packages/pipeline/src/hosted/studio/agent-records.ts";
 import { readStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { ensureStudioIndexEntry, ensureStudioTitle } from "../../../packages/pipeline/src/hosted/studio/commission.ts";
 import { INTENT_UNIT, studioDigest, studioProductionScope, type StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { readStudioShotAcceptance } from "../../../packages/pipeline/src/hosted/studio/shot-acceptance.ts";
+import { planStudioStudies } from "../../../packages/pipeline/src/hosted/studio/intent-generation.ts";
+import { readStudioLiveHead, withStudioLiveFeed } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
+import { enqueueStudioMediaJob } from "../../../packages/pipeline/src/hosted/studio/media-jobs.ts";
 import type { StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import type { StudioShotsView, StudioShotView } from "../../../packages/pipeline/src/hosted/studio/shot-phases.ts";
 import type { StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
@@ -48,7 +51,7 @@ function docObject(value: Json | undefined): { [key: string]: Json } {
 }
 
 /** Stock F3 contracts and media grants, with generic shot design and bytes in the local store. */
-async function seed(stack: StudioLocalStack, owner: Session) {
+async function seed(stack: StudioLocalStack, owner: Session, missingStudy?: string) {
   const rt = stack.composition().runtime;
   const media = rt.media;
   if (media === undefined) throw new Error("the local media port is missing");
@@ -60,7 +63,7 @@ async function seed(stack: StudioLocalStack, owner: Session) {
     return doc;
   });
   const seeded = await seedF3(db, { clock, ownerAccountId: owner.accountId, custom: {
-    address, documents, shotIds: F3_SHOT_IDS.filter((id) => id !== "SH04"), cueIds: F3_CUE_IDS,
+    address, documents, shotIds: F3_SHOT_IDS.filter((id) => id !== "SH04" && id !== missingStudy), cueIds: F3_CUE_IDS,
     async mediaDigest(artifactId) {
       if (!artifactId.startsWith("board-study/")) return null;
       const shot = artifactId.split("/")[1]!;
@@ -105,7 +108,7 @@ async function prepareCandidate(rt: StudioRuntime, address: StudioAddress) {
     tx.set(agentCandidatePath(address, candidate.candidateId), candidate);
     tx.set(agentCandidateHeadPath(address, "shot-plan"), { schemaVersion: 1, format: "studio-agent-candidate-head-v1", candidateId: candidate.candidateId });
   });
-  return { candidate, ref };
+  return { candidate, ref, edited };
 }
 
 async function measured(page: Page, tag: string, width: number): Promise<void> {
@@ -206,6 +209,168 @@ test("a proposed shot list keeps its note and records one acceptance without a s
   }
 }, 120_000);
 
+test("a held shot quote blocks Accept, not correction, and stays out of member views", async () => {
+  const stack = await startStudioLocalStack({ accounts: [OWNER], bundleDir: await testBundleDirectory(), clock: { now: clock } });
+  const browser = await openBrowserSession();
+  try {
+    const owner = await signIn(stack, OWNER);
+    const { address, release } = await seed(stack, owner);
+    const rt = stack.composition().runtime;
+    for (const id of ["pages", "direction-book", "shot-plan"] as const) await acceptStage(rt.db, id, release, address, person(owner.accountId));
+    const { candidate, ref, edited } = await prepareCandidate(rt, address);
+    const candidatePath = `${api}/stages/shot-plan`;
+    const quoted = (await read<StudioStageView>(stack, owner, candidatePath)).candidate?.shotQuote;
+    expect(quoted).toMatchObject({ candidateId: candidate.candidateId });
+    expect(quoted?.hold).toBeUndefined();
+    for (const [email, role] of [[MEMBER, "delegate"], [OTHER, "approver"]] as const) {
+      expect((await send(stack, "POST", `${api}/invitations`, { ...owner, json: { email, role } })).status).toBe(200);
+    }
+    const member = await signIn(stack, MEMBER);
+    const hidden = await signIn(stack, OTHER);
+    const denied = async () => {
+      const reply = await send(stack, "GET", candidatePath, hidden);
+      return [reply.status, jsonOf(reply)];
+    };
+    const notFound = [404, { error: "not_found" }];
+    expect(await denied()).toEqual(notFound);
+    const shown = await read<Record<string, unknown>>(stack, member, candidatePath);
+    const document = candidate.documents[0]!;
+    const useContent = (content: JsonValueRef) => rt.db.transaction(async (tx) => {
+      tx.set(agentCandidatePath(address, candidate.candidateId), { ...candidate, documents: [{ ...document, content }] });
+    });
+    // A broken owner-only value must also be out of reach. Merely redacting the final JSON would still try to load it.
+    await useContent({ ...document.content, digest: studioDigest("missing proposal content") });
+    expect(await denied()).toEqual(notFound);
+    expect(await read<Record<string, unknown>>(stack, member, candidatePath)).toEqual(shown);
+
+    const invalid = await publishJsonValue(rt.db, studioProductionScope(address.accountId, address.productionId),
+      "studio-document", { ...edited, canonKeys: ["unknown-canon-key"] });
+    await useContent(invalid);
+    expect(await denied()).toEqual(notFound);
+    const memberStage = await read<StudioStageView>(stack, member, candidatePath);
+    expect(memberStage).toMatchObject({ viewer: { kind: "member", role: "delegate" }, made: { kind: "table" },
+      call: { kind: "waiting" }, change: null, share: null, cost: [] });
+    const memberJson = JSON.stringify(memberStage);
+    expect(memberJson).not.toMatch(/"candidate"|"design"|"shotQuote"|"forecastLine"|"maximumMicros"|"shotHref"|unknown-canon-key|\$[0-9]/u);
+
+    const held = await read<StudioStageView>(stack, owner, candidatePath);
+    const holdLine = "The proposed Shot list does not compile. Add a note and send it back.";
+    expect(held.candidate?.shotQuote?.hold).toEqual({ code: "not_ready", line: holdLine });
+    expect(held.call).toMatchObject({ kind: "decide", accept: { enabled: false, why: holdLine }, sendBack: { enabled: true } });
+    await browser.context.addCookies([{ name: "baklot-studio", value: owner.cookie.split("=")[1]!, url: stack.origin }]);
+    const page = browser.page;
+    await browser.cdp.send("Network.setCacheDisabled", { cacheDisabled: true });
+    await visit(page, stack, `${shell}/shot-plan`, "shot-plan");
+    expect(await page.locator('button[data-action="accept"]').isDisabled()).toBe(true);
+    const sendBack = page.locator('button[data-action="send-back"]');
+    expect(await sendBack.isEnabled()).toBe(true);
+    expect(await page.locator(".stage-call .call-then").allTextContents()).toContain(holdLine);
+    for (const width of [1440, 390]) await measured(page, "held-shot-list", width);
+    await sendBack.click();
+    const note = "Use a canon entry from this production.";
+    await page.locator("[data-candidate-composer]").getByLabel("What should change?").fill(note);
+    const pin = page.getByRole("button", { name: "Pin note", exact: true });
+    expect(await pin.isEnabled()).toBe(true);
+    const pinReply = page.waitForResponse((response) => new URL(response.url()).pathname === `${candidatePath}/notes` && response.request().method() === "POST");
+    await pin.click();
+    const pinned = await pinReply;
+    if (pinned.status() !== 200) throw new Error(`Pin note on held Shot list: ${pinned.status()} ${await pinned.text()}`);
+    await page.locator("[data-candidate] .note-list").getByText(note, { exact: true }).waitFor();
+    const backReply = page.waitForResponse((response) => new URL(response.url()).pathname === `${candidatePath}/calls` && response.request().method() === "POST");
+    await sendBack.click();
+    const sentBack = await backReply;
+    if (sentBack.status() !== 200) throw new Error(`Send back held Shot list: ${sentBack.status()} ${await sentBack.text()}`);
+    expect((await rt.db.get<typeof candidate>(agentCandidatePath(address, candidate.candidateId)))?.state).toBe("sent_back");
+    expect((await readStudioArtifact(rt.db, { ...address, artifactId: ref.artifactId }))?.revision.revision).toBe(ref.revision);
+    expect(await readStudioShotAcceptance(rt.db, address, candidate.candidateId)).toBeNull();
+    expect(browser.nonLoopbackRequests()).toEqual([]);
+    expect(stack.vendor.sends()).toBe(0);
+    console.log("SHOTS held quote: hidden member 404; delegate projection unchanged by unreadable proposal; owner pinned note and sent back without accepting");
+  } finally {
+    await browser.close();
+    await stack.close();
+  }
+}, 120_000);
+
+test("a real sketch action refreshes both shot routes and waits for unsent Change text", async () => {
+  const stack = await startStudioLocalStack({ accounts: [OWNER], bundleDir: await testBundleDirectory(), clock: { now: clock } });
+  const browser = await openBrowserSession();
+  try {
+    const owner = await signIn(stack, OWNER);
+    const { address, release } = await seed(stack, owner, SHOT);
+    const auth = await enrollPasskey(stack, owner);
+    expect((await saveKey(stack, owner, auth, "openai", OPENAI_KEY)).status).toBe(200);
+    const { runtime: rt, deps } = stack.composition();
+    await acceptStage(rt.db, "shot-plan", release, address, person(owner.accountId));
+    const plan = await planStudioStudies(rt, address, "storyboard");
+    const work = plan.kind === "jobs" ? plan.jobs.find((job) => job.input.result.artifactId === `board-study/${SHOT}`) : undefined;
+    if (work === undefined) throw new Error(`fixture did not plan the missing sketch: ${JSON.stringify(plan)}`);
+    await browser.context.addCookies([{ name: "baklot-studio", value: owner.cookie.split("=")[1]!, url: stack.origin }]);
+    const list = browser.page;
+    const detail = await browser.context.newPage();
+    const errors: string[] = [];
+    for (const page of [list, detail]) page.on("pageerror", (error) => errors.push(error.message));
+    const detailPath = `${shell}/shots/${SHOT}#phase-camera`;
+    await visit(detail, stack, detailPath, "shot");
+    expect(await detail.locator("#phase-sketch .stamp").textContent()).toBe("Waits for Storyboard");
+    await detail.locator("#phase-camera").getByRole("button", { name: `Remove Camera and lens from ${SHOT}` }).click();
+    const form = detail.locator('[data-action="shot-change"]');
+    const draft = "Keep the camera here until the light moves.";
+    await form.getByLabel("What should change?").fill(draft);
+    let detailNavigations = 0;
+    detail.on("framenavigated", (frame) => { if (frame === detail.mainFrame()) detailNavigations++; });
+
+    // Read the filmstrip, then commit the work before the browser receives that snapshot.
+    // Taking the cursor after the view read would miss the work already recorded in the feed.
+    const enqueued = Promise.withResolvers<void>();
+    await list.route((url) => url.pathname === `${api}/shots`, async (route) => {
+      try {
+        const snapshot = await send(stack, "GET", `${api}/shots`, owner);
+        if (snapshot.status !== 200) throw new Error(`filmstrip before enqueue: ${snapshot.status} ${snapshot.body}`);
+        const view = jsonOf(snapshot) as StudioShotsView;
+        expect(view.shots.find(({ shotId }) => shotId === SHOT)?.phases[0]?.word).toBe("Waits for Storyboard");
+        const { actionId } = await enqueueStudioMediaJob(rt.db, address, work.input, { clock, release });
+        const current = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+        if (current === null) throw new Error("fixture production is missing");
+        const repo = new ProductionRepository(rt.db, address.accountId, { clock, maxClockSkewMs: 0 });
+        expect(await repo.claim(address.productionId, actionId, current.revision, "local-browser-test", "sketch-readback", 10_000)).not.toBeNull();
+        await withStudioLiveFeed(deps.db, { clock }).flushLive();
+        await route.fulfill({ status: snapshot.status, contentType: "application/json", body: snapshot.body });
+        enqueued.resolve();
+      } catch (error) {
+        enqueued.reject(error);
+        await route.abort();
+      }
+    }, { times: 1 });
+    await Promise.all([visit(list, stack, `${shell}/shots`, "shots"), enqueued.promise]);
+    let listNavigations = 0;
+    list.on("framenavigated", (frame) => { if (frame === list.mainFrame()) listNavigations++; });
+    const sketch = list.locator(`[data-shot="${SHOT}"] [data-element="sketch"]`);
+    await sketch.getByText("Being made", { exact: true }).waitFor({ timeout: 5_000 });
+    expect(await list.locator('[data-shot="SH04"] [data-element="sketch"] .stamp').textContent()).toBe("Words only");
+    const deferred = detail.locator(".live-new-version");
+    await deferred.filter({ hasText: "This page has changed." }).waitFor({ timeout: 5_000 });
+    expect(await form.getByLabel("What should change?").inputValue()).toBe(draft);
+    expect(await detail.locator("#phase-sketch .stamp").textContent()).toBe("Waits for Storyboard");
+    const cursor = (await readStudioLiveHead(rt.db, address)).seq;
+    await form.getByRole("button", { name: "Cancel", exact: true }).click();
+    await detail.locator("#phase-sketch").getByText("Being made", { exact: true }).waitFor({ timeout: 5_000 });
+    expect((await readStudioLiveHead(rt.db, address)).seq).toBe(cursor);
+    expect(detail.url()).toBe(`${stack.origin}${detailPath}`);
+    expect(await deferred.count()).toBe(0);
+    expect([listNavigations, detailNavigations]).toEqual([0, 0]);
+    await measured(list, "live-sketch-strip", 1440);
+    await measured(detail, "live-open-shot", 390);
+    expect(errors).toEqual([]);
+    expect(browser.nonLoopbackRequests()).toEqual([]);
+    expect(stack.vendor.sends()).toBe(0);
+    console.log("SHOTS live sketch: claimed board-study reached both routes; one draft deferred redraw until Cancel; no navigation");
+  } finally {
+    await browser.close();
+    await stack.close();
+  }
+}, 120_000);
+
 test("owner follows the accepted shot strip to its existing calls; direct links and prices stay owner-only", async () => {
   const stack = await startStudioLocalStack({ accounts: [OWNER, OTHER], bundleDir: await testBundleDirectory(), clock: { now: clock } });
   const browser = await openBrowserSession();
@@ -242,6 +407,9 @@ test("owner follows the accepted shot strip to its existing calls; direct links 
     await page.getByRole("navigation", { name: "Show" }).getByRole("link", { name: /Waiting for you/u }).click();
     await page.waitForURL(`**/shots?filter=waiting`);
     await page.waitForFunction(() => document.querySelectorAll(".shots-list .shot-row").length === 3);
+    const waitingPage = await browser.context.newPage();
+    await visit(waitingPage, stack, `${shell}/shots?filter=waiting`, "shots");
+    expect(await waitingPage.locator(".shots-list .shot-row").count()).toBe(3);
     await page.locator(`[data-shot="${SHOT}"] .shot-row-link`).click();
     await page.waitForSelector('main[data-screen="shot"] #phase-floor-plan');
     await page.locator('.shot-head a[href="#phase-floor-plan"]').click();
@@ -265,6 +433,11 @@ test("owner follows the accepted shot strip to its existing calls; direct links 
     const response = auth.assert({ challenge: textOf(prepare, "webAuthnChallenge"), rpId: stack.deps.config.relyingPartyId, origin: stack.origin });
     const record = await send(stack, "POST", `${boardPath}/calls/record`, { ...owner, json: { challengeId: textOf(prepare, "challengeId"), response } });
     if (record.status !== 200) throw new Error(`Board greenlight record: ${record.status} ${record.body}`);
+    await waitingPage.locator('[data-waiting-shots="0"]').waitFor({ timeout: 5_000 });
+    expect(waitingPage.url()).toBe(`${stack.origin}${shell}/shots?filter=waiting`);
+    expect(await waitingPage.getByRole("link", { name: /Waiting for you/u }).getAttribute("aria-current")).toBe("page");
+    expect(await waitingPage.locator(".shots-list .shot-row").count()).toBe(0);
+    await waitingPage.close();
     await visit(page, stack, `${shell}/shots/${SHOT}`, "shot");
     expect(await page.locator("#phase-sketch .stamp").textContent()).toBe("Approved");
     expect(await page.locator("#phase-still .stamp").textContent()).toBe("Waits for Sources");

@@ -625,7 +625,7 @@ export async function acceptStudioAgentCandidate(rt: StudioRuntime, address: Stu
         owner: input.person, authorizedEpoch: state.workEpoch, acceptedAt: new Date((rt.clock ?? Date.now)()).toISOString(), shotRefs: quote.shotRefs,
         studies: quote.studies, studiesReady: quote.studiesReady, offerDigest: prepared.shotDesign!.digest, forecastDigest: prepared.shotDesign!.forecastDigest,
         quoteDigest: quote.digest, startsDigest: quote.startsDigest, ceilingMicros: typeof quote.starts?.ceilings.accept === "number" ? quote.starts.ceilings.accept : null,
-        items: quote.starts?.pricedWork?.accept.items ?? [], slots: quote.slots, executor: quote.executor, readSlotsComplete: false,
+        items: quote.starts?.pricedWork?.accept.items ?? [], slots: quote.slots, executor: quote.executor, readSlotsComplete: quote.executor.choice === "assistant",
       });
       writePreparedStudioArtifactRevisions(tx, preparedRevisions, [
         { path: agentCandidatePath(address, state.candidate.candidateId), value: { ...state.candidate, state: "accepted" }, create: false },

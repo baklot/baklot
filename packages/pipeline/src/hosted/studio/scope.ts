@@ -910,7 +910,7 @@ export async function readScopedStudioFrame(rt: StudioRuntime, access: StudioAcc
   if (access.viewer.kind === "member") {
     await checkAccess(rt, access);
     const agentGrants = await ownerAgentGrants(access.address.accountId);
-    return scopedFrame(rt, access, { ...options, reads: { ...options.reads, agentGrants } });
+    return scopedFrame(rt, access, { ...options, includeCandidate: false, reads: { ...options.reads, agentGrants } });
   }
   await checkAccess(rt, access);
   const frame = await readStudioProductionFrame(rt, access.address, access.person, options);
@@ -1014,37 +1014,39 @@ export async function studioShownAudioPlanMade(rt: StudioRuntime, address: Studi
 async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly viewer: Extract<StudioViewer, { kind: "member" }> },
   stageId: StageId, personOptions: StudioStageViewOptions, ownerAgentGrants: StudioOwnerAgentGrants): Promise<MemberStageRead> {
   await checkAccess(rt, access);
-  const agentGrants = await ownerAgentGrants(access.address.accountId);
-  const options = { ...scopedStudioTimelineOptions(rt, access, personOptions), includeCandidate: false, reads: { ...personOptions.reads, agentGrants } };
   const address = access.address;
   const registry = loadStudioStageRegistry();
   if (registry.byId[stageId] === undefined) throw new StudioAccessRefused();
-  const [source, commission] = await Promise.all([
-    loadStageBindingSource(rt.db, address, options.reads.release), readStudioCommission(rt.db, address),
-  ]);
-  const scope = { medium: commission?.medium ?? "picture", form: commission?.form ?? null, story: commission?.story ?? null, seriesId: source.source.series?.id ?? null } as const;
-  const definition = scope.medium === "audio" ? effectiveStageDefinition(registry, stageId, scope).definition : registry.byId[stageId];
-  const module = studioStageModuleFor(stageId, scope.medium);
-  const owner = { kind: "person" as const, accountId: address.accountId };
-  const [notesHead, callsHead] = await Promise.all([
-    readStageNotesHead(rt.db, address, stageId), readStageCallsHead(rt.db, address, stageId),
-  ]);
-  const [stage, frame, review, binding, memberDecision] = await Promise.all([
-    readStudioStageView(rt, address, owner, stageId, options),
-    readStudioProductionFrame(rt, address, owner, options),
+  const [commission, review, manifest] = await Promise.all([
+    readStudioCommission(rt.db, address),
     loadStudioReviewState(rt.db, address),
-    stageBindingFrom(rt.db, address, source, definition, scope.medium === "audio" ? scope : undefined),
-    definition.decision !== null && module.decision !== undefined
-      ? module.decision.view(rt, address, access.person, options.reads) : Promise.resolve(null),
+    access.viewer.role === "approver" && (stageId === "package" || stageId === "release")
+      ? readStudioArtifact(rt.db, { ...address, artifactId: "delivery-manifest" }) : Promise.resolve(null),
   ]);
-  const manifest = access.viewer.role === "approver" && (stageId === "package" || stageId === "release")
-    ? await readStudioArtifact(rt.db, { ...address, artifactId: "delivery-manifest" }) : null;
+  const medium = commission?.medium ?? "picture";
   const deliveryFiles = manifest === null ? [] : studioDeliveryManifestFiles(manifest.content);
   const directManifest = manifest !== null && deliveryFiles.length > 0
     ? { artifactId: "delivery-manifest", revision: manifest.revision.revision, digest: manifest.revision.digest } : null;
-  const shown = [...shownFor(registry, access, review, scope.medium), ...(directManifest === null ? [] : [directManifest])];
-  const visible = studioVisibleStages(registry, access.viewer, shown, scope.medium);
+  const shown = [...shownFor(registry, access, review, medium), ...(directManifest === null ? [] : [directManifest])];
+  const visible = studioVisibleStages(registry, access.viewer, shown, medium);
   if (!visible.has(stageId)) throw new StudioAccessRefused();
+
+  const agentGrants = await ownerAgentGrants(address.accountId);
+  const options = { ...scopedStudioTimelineOptions(rt, access, personOptions), includeCandidate: false, reads: { ...personOptions.reads, agentGrants } };
+  const [source, notesHead, callsHead] = await Promise.all([
+    loadStageBindingSource(rt.db, address, options.reads.release), readStageNotesHead(rt.db, address, stageId), readStageCallsHead(rt.db, address, stageId),
+  ]);
+  const scope = { medium, form: commission?.form ?? null, story: commission?.story ?? null, seriesId: source.source.series?.id ?? null } as const;
+  const definition = medium === "audio" ? effectiveStageDefinition(registry, stageId, scope).definition : registry.byId[stageId];
+  const module = studioStageModuleFor(stageId, medium);
+  const owner = { kind: "person" as const, accountId: address.accountId };
+  const [stage, frame, binding, memberDecision] = await Promise.all([
+    readStudioStageView(rt, address, owner, stageId, options),
+    readStudioProductionFrame(rt, address, owner, options),
+    stageBindingFrom(rt.db, address, source, definition, medium === "audio" ? scope : undefined),
+    definition.decision !== null && module.decision !== undefined
+      ? module.decision.view(rt, address, access.person, options.reads) : Promise.resolve(null),
+  ]);
   const [records, calls] = await Promise.all([
     readStageNotes(rt.db, address, stageId, notesHead), readStageCalls(rt.db, address, stageId),
   ]);

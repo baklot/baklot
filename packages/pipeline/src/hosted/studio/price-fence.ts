@@ -2,7 +2,7 @@ import { loadStudioPack } from "./pack/load.ts";
 import { hostedProductionPath } from "../production-state.ts";
 import { productionBudgetPath, stationBudgetPath } from "../budget-state.ts";
 import { operationClassSettingsPath } from "../operation-class-settings.ts";
-import { creativeStationSchema } from "../../../../core/src/studio/common.ts";
+import { creativeStationSchema, digestSchema } from "../../../../core/src/studio/common.ts";
 
 import { hostedCredentialDocumentId } from "../credential-identity.ts";
 import { providerProbePath } from "./probe-record.ts";
@@ -62,12 +62,29 @@ export type StudioPreparedConsumes =
   | { readonly kind: "owner_price"; readonly stageId: string; readonly call: "accept" | "send_back" | "choose"; readonly whatDigest: string; readonly round: string | null; readonly notesDigest?: string }
   | { readonly kind: "free" };
 
+export type StudioPricedBoardStudy = { readonly artifactId: string; readonly workDigest: string };
+
+/** Decision prices carry a canonical, unique list of shot-specific work identities. */
+export function validStudioPricedBoardStudies(value: unknown): value is readonly StudioPricedBoardStudy[] {
+  if (!Array.isArray(value)) return false;
+  let previous = "";
+  for (const item of value) {
+    if (item === null || typeof item !== "object" || Array.isArray(item)
+      || Object.keys(item).sort().join(",") !== "artifactId,workDigest"
+      || typeof item.artifactId !== "string" || !/^board-study\/[A-Za-z0-9][A-Za-z0-9._~-]*$/.test(item.artifactId)
+      || item.artifactId <= previous || !digestSchema.safeParse(item.workDigest).success) return false;
+    previous = item.artifactId;
+  }
+  return true;
+}
+
 /** The price a decision was prepared under: the fence of the settings it stood on, and the amount the person was shown (null where none was). */
 export interface StudioPreparedPrice {
   readonly fence: string;
   readonly ceilingMicros: StudioCallCeiling;
   readonly round?: string | null;
   readonly items?: readonly StudioPricedItem[];
+  readonly boardStudies?: readonly StudioPricedBoardStudy[];
   readonly consumes?: StudioPreparedConsumes;
 }
 
@@ -93,14 +110,16 @@ function consumesOf(value: unknown): StudioPreparedConsumes | undefined {
 
 /** The price a decision was prepared under, to be checked where its passkey step records it. Null when none was kept. */
 export async function readStudioPreparedPrice(reader: StudioReader, address: StudioAddress, challengeId: string): Promise<StudioPreparedPrice | null> {
-  const stored = await reader.get<{ readonly format: string; readonly fence: string; readonly ceilingMicros?: number | "unbounded" | null; readonly consumes?: unknown; readonly round?: unknown; readonly items?: readonly StudioPricedItem[] } | null>(studioPriceFencePath(address, challengeId));
+  const stored = await reader.get<{ readonly format: string; readonly fence: string; readonly ceilingMicros?: number | "unbounded" | null; readonly consumes?: unknown; readonly round?: unknown; readonly items?: readonly StudioPricedItem[]; readonly boardStudies?: readonly { readonly artifactId: string; readonly workDigest: string }[] } | null>(studioPriceFencePath(address, challengeId));
   if (stored?.format !== "studio-price-fence-v1" || typeof stored.fence !== "string") return null;
+  if (stored.boardStudies !== undefined && !validStudioPricedBoardStudies(stored.boardStudies)) return null;
   const consumes = consumesOf(stored.consumes);
   return {
     fence: stored.fence,
     ceilingMicros: stored.ceilingMicros === "unbounded" ? "unbounded" : typeof stored.ceilingMicros === "number" && Number.isSafeInteger(stored.ceilingMicros) && stored.ceilingMicros >= 0 ? stored.ceilingMicros : null,
     ...(stored.round === null || typeof stored.round === "string" ? { round: stored.round } : {}),
     ...(Array.isArray(stored.items) ? { items: stored.items } : {}),
+    ...(Array.isArray(stored.boardStudies) ? { boardStudies: stored.boardStudies } : {}),
     ...(consumes === undefined ? {} : { consumes }),
   };
 }

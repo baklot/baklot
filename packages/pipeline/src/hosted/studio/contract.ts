@@ -526,6 +526,15 @@ export interface StudioStudyAuthorization {
   readonly callsHeadDigest: string;
   /** Server-recorded candidate and confirmed work for a shot-design acceptance. Absent on older calls. */
   readonly shotStudy?: { readonly candidateId: string; readonly workDigest: string };
+  /** The distinct owner action and finite budget that authorize this particular scheduled study. */
+  readonly request?: {
+    readonly stageId: "storyboard" | "proof-of-concept";
+    readonly trigger: string;
+    readonly epoch: string | null;
+    readonly releaseHoldId?: string;
+    readonly budgetId: string;
+    readonly workDigest?: string;
+  };
   readonly source: {
     readonly artifacts: string;
     readonly production: string;

@@ -1,15 +1,15 @@
-import type { ArtifactRef } from "../../../../core/src/studio/common.ts";
+import { localIdSchema, type ArtifactRef } from "../../../../core/src/studio/common.ts";
 import { validateConstraints } from "../../../../core/src/studio/documents/constraints.ts";
 import { validateShotContract, type ShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
 import type { WorkflowStatus } from "../workflow-graph.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
-import { shotUnit, studioDigest, type StudioAttempt, type StudioRuntime } from "./contract.ts";
+import { shotUnit, studioDigest, type StudioAttempt, type StudioMediaActionPayload, type StudioRuntime } from "./contract.ts";
 import { gateStatusOf, type StudioProductionView } from "./controller.ts";
 import { outstandingStudioActions, type StudioAddress } from "./controller-core.ts";
-import { studioArtifactCurrency, studioApprovedShotStudy } from "./graph.ts";
+import { studioArtifactCurrency, studioArtifactInputDigest, studioApprovedShotStudy } from "./graph.ts";
 import { CHECK_WORDS } from "./check-words.ts";
 import { studioMediaRef } from "./media-store.ts";
-import { STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
+import { STUDIO_GENERATE_ACTION_KIND, STUDIO_MEDIA_ACTION_FORMAT, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 import { studioAttemptHeld, studioLastAttempt, studioRetryOffer } from "./production-authority.ts";
 import { studioRetryBlock } from "./retry-prerequisites.ts";
 import { studioShotAttempts } from "./attempts.ts";
@@ -238,10 +238,10 @@ function depictedShot(context: ShotPhaseContext, shot: ShotContract, prices: rea
  const sketchStatus = textOnly ? words("words_only", shot.visualStudy ?? shot.subjectAction ?? shot.narrativePurpose)
   : currentStudy.ok ? words("approved", "Approved on Storyboard.")
    : waitingBoard ? words("waiting_human", "Approve the board on Storyboard.")
-    : study !== undefined && (!studyCurrent || currentStudy.reason === "sketch_stale" || currentStudy.reason === "sketch_retired") ? words("stale", "The sketch is out of date. Open Storyboard for the current board.")
-     : board.stamp === "held" ? words("held", board.line || "The board is held.")
-      : studyCurrent || active.has(`${shotId}:sketch`) ? words("making", studyCurrent ? "The sketch is being checked." : "The sketch is being made.", studyCurrent ? "Being checked" : "Being made")
-       : awaiting(BOARD);
+    : active.has(`${shotId}:sketch`) ? words("making", "The sketch is being made.", "Being made")
+     : study !== undefined && (!studyCurrent || currentStudy.reason === "sketch_stale" || currentStudy.reason === "sketch_retired") ? words("stale", "The sketch is out of date. Open Storyboard for the current board.")
+      : board.stamp === "held" ? words("held", board.line || "The board is held.")
+       : studyCurrent ? words("making", "The sketch is being checked.", "Being checked") : awaiting(BOARD);
  const forPhase = (id: string, status: StudioShotPhaseWords, stage: StageLink) => phase(id, status, prices.find((row) => row.element === id), stage);
  let sketch = forPhase("sketch", sketchStatus, BOARD);
  if (waitingBoard) sketch = wait(sketch, productionId, "approve", "Approve the board");
@@ -313,13 +313,23 @@ export function studioShotsWaiting(context: ShotPhaseContext): number {
  return studioShotDocuments(context.production).filter(({ shot }) => depictedShot(context, shot, [], boardReady, round, NO_ACTIVE, NO_ACTIVE).phases.some((item) => item.waiting !== null)).length;
 }
 
-async function activePictures(rt: StudioRuntime, address: StudioAddress): Promise<ReadonlySet<string>> {
+async function activePictures(rt: StudioRuntime, address: StudioAddress, view: StudioProductionView): Promise<ReadonlySet<string>> {
  const active = new Set<string>();
  for (const action of await outstandingStudioActions(rt.db, address)) {
-  if (action.kind !== STUDIO_GENERATE_ACTION_KIND) continue;
-  const payload = action.payload as { readonly artifact?: string; readonly shotId?: string };
-  const phase = payload.artifact === "board-study" ? "sketch" : payload.artifact === "shot-still" ? "still" : payload.artifact === "take" ? "take" : null;
-  if (phase !== null && typeof payload.shotId === "string") active.add(`${payload.shotId}:${phase}`);
+  if (action.kind === STUDIO_MEDIA_ACTION_KIND) {
+   const job = action.payload as unknown as Partial<StudioMediaActionPayload> | null;
+   const prefix = "board-study/";
+   if (job?.format !== STUDIO_MEDIA_ACTION_FORMAT || job.operationClass !== "board-study" || job.stationId !== "storyboard" || job.scope !== null
+    || job.result?.type !== "board-study" || typeof job.result.artifactId !== "string" || !job.result.artifactId.startsWith(prefix)) continue;
+   const shot = localIdSchema.safeParse(job.result.artifactId.slice(prefix.length));
+   if (!shot.success) continue;
+   const binding = studioArtifactInputDigest(view.state, job.result.artifactId);
+   if (binding.ok && binding.digest === job.artifactInputDigest) active.add(`${shot.data}:sketch`);
+  } else if (action.kind === STUDIO_GENERATE_ACTION_KIND) {
+   const payload = action.payload as { readonly artifact?: string; readonly shotId?: string } | null;
+   const phase = payload?.artifact === "shot-still" ? "still" : payload?.artifact === "take" ? "take" : null;
+   if (phase !== null && typeof payload?.shotId === "string") active.add(`${payload.shotId}:${phase}`);
+  }
  }
  return active;
 }
@@ -339,7 +349,7 @@ export async function projectStudioShotRows(rt: StudioRuntime, address: StudioAd
  const [[offer, forecast], active, waits] = await Promise.all([
   rt.db.transaction((tx) => Promise.all([studioShotElementOffer(rt, address, tx),
     studioShotDesignForecast(rt, address, selected.map(({ shot }) => shot), constraints.fps, constraints.prohibitions, tx)])),
-  activePictures(rt, address), readStudioRendererWait(rt.db, address),
+  activePictures(rt, address, context.production), readStudioRendererWait(rt.db, address),
  ]);
  const renderer = new Set(waits.map(({ shotId, artifact }) => `${shotId}:${artifact === "shot-still" ? "still" : "take"}`));
  const round = new Set(openStillRoundOf(context.production.review)?.shotIds);

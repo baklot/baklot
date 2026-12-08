@@ -460,7 +460,8 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
  if (challenge === null) throw new StateConflict("prepared decision has no challenge");
  // Some stages open their review version while preparing the challenge, after the price was confirmed.
  const preparedRound = await studioReviewRoundKey(rt.db, address, challenge.challenge.stage);
- const write = studioPreparedPriceWrite(address, decision.challengeId, { fence: priceFence, ceilingMicros, round: preparedRound, items: ownerPrice?.items ?? quote.items, ...(consumes === undefined ? {} : { consumes }) });
+ const boardStudies = ownerPrice?.boardStudies ?? quote.boardStudies;
+ const write = studioPreparedPriceWrite(address, decision.challengeId, { fence: priceFence, ceilingMicros, round: preparedRound, items: ownerPrice?.items ?? quote.items, ...(boardStudies === undefined ? {} : { boardStudies }), ...(consumes === undefined ? {} : { consumes }) });
  await fencedDb.transaction(async (tx) => { tx.set(write.path, write.value); });
  return decision;
  };
@@ -561,6 +562,7 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
    if (consumes.kind === "owner_price") {
     const record = await readStudioDecisionPrice(reader, address, consumes.stageId, consumes.call);
     if (record === null || consumes.stageId !== input.stageId || record.whatDigest !== consumes.whatDigest || record.ceilingMicros !== preparedPrice?.ceilingMicros || record.fence !== preparedPrice.fence || record.authorizedEpoch !== decisionEpoch || record.round !== consumes.round || (record.round !== null && record.round !== round) || decisions.some((decision) => decision.stage !== reviewStage)) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
+    if (studioDigest(record.boardStudies ?? null) !== studioDigest(preparedPrice.boardStudies ?? null)) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
     if (consumes.call === "send_back" && (consumes.notesDigest === undefined || consumes.notesDigest !== studioSendBackNotesDigest(await decisionNotes(reader, address, input.stageId)))) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
     pricedItems = record.items;
     confirmedPrice = record;
@@ -573,12 +575,14 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
   const escalation = currentChallenge?.challenge.stage === "escalation"
    ? await reader.get<StudioEscalationConsent>(studioEscalationConsentPath(address, input.challengeId)) : null;
   if (budget !== null && currentChallenge?.challenge.stage === "escalation" && escalation === null) throw new StateConflict("priced escalation has no choice provenance");
+  const boardStudies = confirmedPrice?.boardStudies ?? preparedPrice?.boardStudies;
   const budgetValue = budget === null ? null : {
    ...budget.value, confirmedBy: confirmedPrice?.person.accountId ?? address.accountId,
    confirmedAt: confirmedPrice?.at ?? firstDecision!.createdAt, round: preparedPrice?.round ?? null,
    confirmedRound: confirmedPrice === null ? preparedPrice?.round ?? null : confirmedPrice.round,
    stageId: input.stageId, authorizedEpoch: decisionEpoch, decisionKind: escalation === null ? prepared!.call : "choose",
    choice: confirmedPrice?.choice ?? escalation?.choiceId ?? null, subjects: decisions.map((decision) => decision.subject),
+   ...(boardStudies === undefined ? {} : { boardStudies }),
   };
   const approval = input.stageId === "shot-plan" && prepared?.call === "accept"
    ? decisions.find((decision) => decision.stage === "plan" && decision.subject.kind === "production" && decision.decision === "approve") : undefined;

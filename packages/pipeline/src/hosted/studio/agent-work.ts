@@ -853,9 +853,12 @@ export interface StudioAgentContinuationPreview {
   revalidate(reader: StudioReader): Promise<boolean>;
 }
 
+/** A clock boundary observed while projecting hosted agent work. */
+export type StudioAgentPreviewDeadline = { readonly at: number; readonly passed: boolean };
+
 interface AgentPreviewCollector {
   readonly effects: StudioAgentContinuationEffect[];
-  readonly deadlines: { readonly at: number; readonly passed: boolean }[];
+  readonly deadlines: StudioAgentPreviewDeadline[];
   gateOrigin: "valid" | "none" | "unresolved";
 }
 
@@ -2144,6 +2147,8 @@ export interface StudioCallAgentPreview {
   readonly starts: readonly StudioCallAgentStart[];
   /** Work the call may start whose inputs could not be resolved before it runs: it cannot be bounded. */
   readonly unresolved: boolean;
+  /** Claim and lease boundaries observed by both preview passes. */
+  readonly deadlines: readonly StudioAgentPreviewDeadline[];
 }
 
 /**
@@ -2183,7 +2188,7 @@ export async function previewStudioCallAgentWork(rt: StudioRuntime, address: Stu
     if (effect.operationClass === null || effect.state !== "ready" || effect.stationId === null || evidence.work !== null || evidence.role === undefined) continue;
     starts.push({ stageId: effect.stationId, kind: "read", role: evidence.role, gate: true, operationClass: effect.operationClass, billed: true });
   }
-  return { starts, unresolved };
+  return { starts, unresolved, deadlines: [...makers.deadlines, ...gates.deadlines] };
 }
 
 /** Resolve prospective gate makers without constructing an action or writing a plan. */

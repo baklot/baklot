@@ -30,7 +30,7 @@ export const studioStudyRequestSchema = z.object({
   priceWake: z.object({
     epoch: z.string().regex(uuid).nullable(),
     budgetId: z.string().min(1).max(500),
-    jobs: z.array(z.object({ logicalStepId: z.string().min(1).max(500), inputDigest: z.string().min(1).max(100) }).strict()).min(1),
+    jobs: z.array(z.object({ logicalStepId: z.string().min(1).max(500), inputDigest: z.string().min(1).max(100), workDigest: z.string().min(1).max(100).optional() }).strict()).min(1),
   }).strict().optional(),
   /** The confirmed jobs moved before enqueue, so the owner must price the remaining request again. */
   priceNeeded: z.literal(true).optional(),

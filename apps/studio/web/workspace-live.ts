@@ -1,5 +1,6 @@
 import { ApiError } from "./api.ts";
-import { connectionLines } from "./live-page.ts";
+import { holds, whenReleased } from "./live-guard.ts";
+import { connectionLines, deferredNotice, oneRecheck } from "./live-page.ts";
 import { browserLiveEnv, coalescedRefresh, LIVE_POLL_MS, startLive, type LiveEnv, type LiveEvent, type LiveState } from "./live.ts";
 
 /** What a workspace page holds its live connection with. */
@@ -15,7 +16,9 @@ export interface WorkspaceLivePage {
   readonly read: (signal: AbortSignal) => Promise<unknown>;
   readonly shown: unknown;
   /** Draws the page again from fresh reads, when what it shows has changed. */
-  readonly redraw: () => void;
+  readonly redraw: () => void | Promise<void | "deferred" | "failed">;
+  /** Pages with editors defer a refresh while a draft or playback is in use, and retry an interrupted live read. */
+  readonly keepEdits?: true;
   /**
    * The person's access has ended: every fresh read was refused (the refusal, 403 or 404) or the session ended (401). The page shows
    * the refusal itself and reads nothing, so a read that stalls cannot keep the roster on screen.
@@ -49,6 +52,7 @@ let letGo: (() => void) | null = null;
  * itself with the page's `signal`.
  */
 export function holdWorkspaceLive(page: WorkspaceLivePage): void {
+  if (page.signal.aborted) return;
   letGo?.();
   const env = page.env ?? browserLiveEnv(page.csrfToken);
   const lines = page.lines ?? connectionLines();
@@ -97,16 +101,25 @@ export function holdWorkspaceLive(page: WorkspaceLivePage): void {
   };
   const finish = (error: ApiError): void => {
     if (ended) return;
-    ended = true;
     stop();
     if (!page.signal.aborted) page.refused(error);
+  };
+  const defer = (): void => {
+    deferredNotice();
+    idle.queue();
   };
   const check = async (): Promise<void> => {
     if (page.signal.aborted || ended) return;
     const answer = await confirmed();
     if (page.signal.aborted || ended) return;
-    if (answer.kind === "changed") page.redraw();
-    else if (answer.kind === "refused" || answer.kind === "session") finish(answer.error);
+    if (answer.kind === "changed") {
+      if (page.keepEdits === true && holds()) return defer();
+      const result = await page.redraw();
+      if (page.signal.aborted || ended) return;
+      if (result === "deferred") defer();
+      else if (result === "failed") retry.queue();
+    } else if (answer.kind === "refused" || answer.kind === "session") finish(answer.error);
+    else if (page.keepEdits === true && answer.kind === "unknown") retry.queue();
   };
   /**
    * The access check, apart from the page's refresh. The refresh is one read at a time, and a read that is stalled would hold a
@@ -127,6 +140,8 @@ export function holdWorkspaceLive(page: WorkspaceLivePage): void {
     }
   };
   const refresh = coalescedRefresh({ read: check, gapMs: REREAD_MS, after: env.after });
+  const idle = oneRecheck((run) => whenReleased(env.after, run), () => refresh.touch(true));
+  const retry = oneRecheck((run) => env.after(LIVE_POLL_MS, run), () => refresh.touch(true));
   const shows = (event: LiveEvent): boolean => page.kinds === "all" || event.kinds.some((kind) => page.kinds.includes(kind));
   const probe = (): void => {
     cancelProbe();
@@ -152,9 +167,14 @@ export function holdWorkspaceLive(page: WorkspaceLivePage): void {
   }, env, { after: page.baseline });
   live.setStage(null);
   function stop(): void {
+    if (ended) return;
+    ended = true;
+    page.signal.removeEventListener("abort", stop);
     live.stop();
     refresh.stop();
     lines.stop();
+    idle.cancel();
+    retry.cancel();
     cancelProbe();
     if (letGo === stop) letGo = null;
   }

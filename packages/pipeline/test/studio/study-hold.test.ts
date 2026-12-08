@@ -1,4 +1,5 @@
 import { studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
+import { newStudioCallBudget, readStudioCallBudget } from "../../src/hosted/studio/call-budget.ts";
 import { fundedCallBudget } from "./funding.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -8,25 +9,29 @@ import { defaultClassRoutingRecords } from "../../../core/src/default-class-rout
 import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
 import { MODEL_CAPABILITIES, type CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
 import { studioRouteFor } from "../../../core/src/provider-endpoints.ts";
+import { paidFetch } from "../../../core/src/spend-authority.ts";
 import { syntheticPng } from "../../../providers/test/wire-fakes/png.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { productionBudgetPath } from "../../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
-import { operationInputDigest } from "../../src/hosted/operation-state.ts";
+import { hostedOperationPath, operationInputDigest, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import type { ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
-import { hostedAccountKey, hostedActionPath, StateConflict, type Action, type Json, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
 import { deliverStudioJournalAct } from "../../src/hosted/studio/act-journal.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import type { StudioMediaRequest, StudioMediaTransport, StudioRuntime } from "../../src/hosted/studio/contract.ts";
-import { outstandingStudioActions } from "../../src/hosted/studio/controller-core.ts";
+import type { StudioMediaActionPayload, StudioMediaRequest, StudioMediaTransport, StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import { studioDigest, studioSubjectKey } from "../../src/hosted/studio/contract.ts";
+import { asJson, outstandingStudioActions } from "../../src/hosted/studio/controller-core.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
+import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { advanceStudioMediaJob, enqueueStudioMediaJob, readStudioMediaJob, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
 import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
 import { archiveStudioProduction, pauseStudioProduction, restoreStudioProduction } from "../../src/hosted/studio/production-archive.ts";
 import { readStudioResumeView, resumeStudioProduction } from "../../src/hosted/studio/production-resume.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
+import { readStudioPolicy } from "../../src/hosted/studio/production.ts";
 import { ensureStudioIndexEntry } from "../../src/hosted/studio/commission.ts";
 import { STUDIO_CHANGE_SEND_READINESS_FORMAT, studioChangeSendReadinessPath } from "../../src/hosted/studio/change-send-index.ts";
 import { planStudioStudies } from "../../src/hosted/studio/intent-generation.ts";
@@ -34,8 +39,13 @@ import { placeStudioProduction } from "../../src/hosted/studio/projects.ts";
 import { readStudioReviewedRelease, studioResumeActPath, studioResumeBalancePath } from "../../src/hosted/studio/resume-hold.ts";
 import { settleStudioOperation, type StudioSettlementOptions } from "../../src/hosted/studio/settlement.ts";
 import { readStageBinding, studioStageCallPath, studioStageCallsHeadPath } from "../../src/hosted/studio/stage-calls.ts";
+import { studioShotAcceptanceCallPath, studioStageNotePath, studioStageNotesHeadPath } from "../../src/hosted/studio/stage-calls.ts";
+import { studioShotAcceptancePath } from "../../src/hosted/studio/shot-acceptance.ts";
+import { studioDecisionPriceQuote } from "../../src/hosted/studio/decision-price.ts";
+import { openStudioReviewVersion, prepareStudioDecision, recordStudioDecision, studioLiveFence } from "../../src/hosted/studio/review.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { prepareStudioStudyRequest, readStudioStudyRequest, studioStudyRequestPath } from "../../src/hosted/studio/study-request.ts";
+import { confirmStudioStudyPrice, studioStudyAwaitingPrice, studioStudyHeldPrice } from "../../src/hosted/studio/study-price.ts";
 import { advanceStudioStudyRequests, resumeStudioStudyRequest } from "../../src/hosted/studio/study-work.ts";
 import { sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
@@ -67,12 +77,12 @@ interface World {
 }
 
 /** The F3 production with its shot contracts, board-study caps, a fake image route, and a counting transport. */
-async function world(): Promise<World> {
+async function world(ownerCanDecide = false): Promise<World> {
   const db = new MemoryStateDatabase();
   const now = Date.now();
   const clock = () => now;
   const classRouting = defaultClassRoutingRecords({ productionId: address.productionId, catalog: catalog.entries }).records;
-  await commissionStudioProduction(db, { ...address, budgetLimitMicros: 100_000, policy: f3Policy(), classRouting }, { clock });
+  await commissionStudioProduction(db, { ...address, budgetLimitMicros: 100_000, policy: ownerCanDecide ? f3Policy(person) : f3Policy(), classRouting }, { clock });
   await ensureStudioIndexEntry(db, address.accountId, address.productionId, new Date(now).toISOString());
   await placeStudioProduction(db, address, person, { client: { projectId: "own" }, part: null }, null, { clock });
   for (const doc of f3Documents()) {
@@ -113,10 +123,26 @@ async function world(): Promise<World> {
   return { db, rt, media, sent, clock };
 }
 
+/** A fake provider that exercises the same paid-fetch authorization immediately before its in-memory response. */
+function wireTransport(w: World, onSend: () => Promise<void>): StudioMediaTransport {
+  return {
+    async prepare(request) {
+      return { operationClass: request.operationClass, transport: { endpointId: "fal.flux", url: "https://fal.run/fal-ai/flux/dev", method: "POST", bodyDigest: operationInputDigest({}) }, handle: request };
+    },
+    async send(prepared) {
+      await paidFetch(prepared.transport.endpointId, prepared.transport.url, { method: "POST", body: "{}" }, async () => {
+        w.sent.push(prepared.handle as StudioMediaRequest);
+        await onSend();
+        return new Response("{}", { status: 200 });
+      });
+      return { providerJobId: null, result: { bytes: syntheticPng(320, 180), mediaType: "image/png" } };
+    },
+  };
+}
+
 /** The accepted shot plan, written as the stage-call commit writes it. */
-async function acceptShotPlan(db: MemoryStateDatabase): Promise<void> {
+async function acceptShotPlan(db: MemoryStateDatabase, id = "call_shot_plan"): Promise<void> {
   const binding = (await readStageBinding(db, address, loadStudioStageRegistry().byId["shot-plan"])).binding;
-  const id = "call_shot_plan";
   const call = { schemaVersion: 1, id, productionId: address.productionId, stageId: "shot-plan", call: "accept", binding, version: null, noteIds: [], actor: person, createdAt: new Date(0).toISOString() };
   // The commit also records the price the call was confirmed at; its studies wait for one.
   const budget = fundedCallBudget(address, studioCallBudgetId("stage_call", id), 1_000_000_000_000);
@@ -125,6 +151,65 @@ async function acceptShotPlan(db: MemoryStateDatabase): Promise<void> {
     tx.set(studioStageCallPath(address, "shot-plan", id), call);
     tx.set(studioStageCallsHeadPath(address, "shot-plan"), { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: address.productionId, stageId: "shot-plan", callIds: [id] });
   });
+}
+
+/** A recorded acceptance and a real signed Board rejection, priced by the production enumerator. */
+async function pricedBoardRejection(w: World, withBudget = true) {
+  const callId = `call_${"a".repeat(32)}`;
+  const candidateId = `cand_${"b".repeat(32)}`;
+  const digest = studioDigest("accepted shot-list fixture");
+  await acceptShotPlan(w.db, callId);
+  await w.db.transaction(async (tx) => {
+    tx.create(studioShotAcceptancePath(address, candidateId), {
+      format: "studio-shot-acceptance-v1", state: "recorded", productionId: address.productionId, candidateId, callId,
+      owner: person, authorizedEpoch: null, acceptedAt: new Date(w.clock()).toISOString(), shotRefs: [], studies: [],
+      studiesReady: true, offerDigest: digest, forecastDigest: digest, quoteDigest: digest, startsDigest: digest,
+      ceilingMicros: 10_000, items: [],
+    });
+    tx.create(studioShotAcceptanceCallPath(address, callId), { format: "studio-shot-acceptance-call-v1", productionId: address.productionId, callId, candidateId });
+  });
+  const production = await w.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+  if (!production) throw new Error("production missing");
+  const board = { kind: "production" } as const;
+  const binding = {
+    artifactDigest: studioDigest("board artifact"), inputDigest: studioDigest("board input"), rubricDigest: studioDigest("board rubric"),
+    configDigest: studioDigest("board config"), controlDigest: studioDigest("board control"), implementationDigest: studioDigest("board implementation"),
+  };
+  const version = await openStudioReviewVersion(w.db, address, {
+    stage: "board", subject: board, binding, eligibleReviewersByRole: { owner: [person] },
+    viewingDigests: [], workingDocumentsShown: [], openedAtProductionRevision: production.revision,
+  }, { clock: w.clock });
+  const stageBinding = (await readStageBinding(w.db, address, loadStudioStageRegistry().byId.storyboard)).binding;
+  const noteId = "note_board_revision";
+  await w.db.transaction(async (tx) => {
+    tx.set(studioStageNotePath(address, "storyboard", noteId), {
+      schemaVersion: 1, id: noteId, productionId: address.productionId, stageId: "storyboard",
+      madeOn: { version: version.version, bindingDigest: stageBinding.digest }, anchor: null,
+      author: person, body: "Move the lantern closer.", createdAt: new Date(w.clock() - 1000).toISOString(),
+    });
+    tx.set(studioStageNotesHeadPath(address, "storyboard"), {
+      format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId: address.productionId, stageId: "storyboard",
+      notes: [{ id: noteId, answer: false, withdrawal: false }],
+    });
+  });
+  const quote = await studioDecisionPriceQuote(w.rt, address, {
+    stageId: "storyboard", call: "send_back", choice: null, reads: { release: f3Release(), agentGrants: [] },
+  });
+  if (typeof quote.ceiling !== "number" || !quote.boardStudies?.length) throw new Error(`Board rejection has no priced studies: ${quote.line}`);
+  const challenge = await prepareStudioDecision(w.db, address, {
+    actor: person, version: version.version, decision: { value: "reject", reason: "Move the lantern closer." },
+  }, { clock: w.clock });
+  const policy = await readStudioPolicy(w.db, address);
+  const live = { artifactFence: await studioLiveFence(w.db, address, policy.version), bindings: { [studioSubjectKey("board", board)]: binding } };
+  const budgetId = studioCallBudgetId("decision", challenge.challengeId);
+  const budget = newStudioCallBudget(address, budgetId, quote.ceiling, quote.items);
+  const decisions = await recordStudioDecision(w.db, address, { actor: person, challengeId: challenge.challengeId, response: {} }, {
+    clock: w.clock, live, verifier: { verify: async () => ({ credentialId: "test-credential" }) },
+    prepareWrites: async () => withBudget ? [{
+      path: budget.path, create: true, value: asJson({ ...budget.value, stageId: "storyboard", decisionKind: "send_back", authorizedEpoch: null, boardStudies: quote.boardStudies }),
+    }] : [],
+  });
+  return { callId, quote, budgetId, decisionId: decisions[0]!.id, version, binding, noteId };
 }
 
 /** The owner act's commit writes the storyboard request, stamped for the epoch that act ran in. */
@@ -505,5 +590,353 @@ describe("study holds", () => {
     await expect(advanceStudioMediaJob(w.db, address, actionId, w.media)).rejects.toThrow(StateConflict);
     expect(w.sent).toHaveLength(1);
     expect((await outstandingStudioActions(w.db, address)).map((action) => action.id)).toEqual([actionId]);
+  });
+  test("a proven-unsent credential hold exposes a new price and rearms the same study once", async () => {
+    const w = await world();
+    await acceptShotPlan(w.db);
+    await requestStoryboard(w.db, null);
+    await advanceStudioStudyRequests(w.rt, address, null);
+    const [queued] = await outstandingStudioActions(w.db, address);
+    if (!queued) throw new Error("study was not queued");
+    const missing = { ...w.media, credentials: { ...w.media.credentials, forOperation: async () => null } };
+    expect((await advanceStudioMediaJob(w.db, address, queued.id, missing)).kind).toBe("held");
+    const held = await readStudioMediaJob(w.db, address, queued.id);
+    expect(held.outcome).toMatchObject({ outcome: "held", reason: "credential_unavailable" });
+    expect((await w.db.get<ProviderOperation>(hostedOperationPath(address.accountId, held.operationId!)))?.state).toBe("not_submitted");
+    expect(w.sent).toHaveLength(0);
+    await advanceStudioStudyRequests(w.rt, address, null);
+    const waiting = await studioStudyAwaitingPrice(w.db, address, "storyboard");
+    if (!waiting) throw new Error("credential hold has no Make again");
+    const price = await studioStudyHeldPrice(w.rt, address, waiting.request);
+    if (price.digest === null || price.ceilingMicros === null) throw new Error(`no fresh price: ${price.line}`);
+    expect(price.jobs.length).toBeGreaterThan(0);
+    expect(await confirmStudioStudyPrice(w.rt, address, { person, stageId: "storyboard", priceDigest: price.digest, expectedEpoch: null })).toBe(true);
+    const rearmed = await w.db.get<Action>(hostedActionPath(address.accountId, queued.id));
+    expect(rearmed).toMatchObject({ status: "pending", result: null });
+    expect(rearmed?.spendBudgetId).not.toBe(queued.spendBudgetId);
+    expect((await advanceStudioMediaJob(w.db, address, queued.id, w.media)).kind).toBe("finished");
+    expect(w.sent).toHaveLength(1);
+    expect((await readStudioMediaJob(w.db, address, queued.id)).outcome?.outcome).toBe("result");
+  });
+
+  test("a credential hold with a possibly submitted operation cannot be repriced or sent", async () => {
+    const w = await world();
+    await acceptShotPlan(w.db);
+    await requestStoryboard(w.db, null);
+    await advanceStudioStudyRequests(w.rt, address, null);
+    const [queued] = await outstandingStudioActions(w.db, address);
+    if (!queued) throw new Error("study was not queued");
+    await advanceStudioMediaJob(w.db, address, queued.id, { ...w.media, credentials: { ...w.media.credentials, forOperation: async () => null } });
+    const held = await readStudioMediaJob(w.db, address, queued.id);
+    await advanceStudioStudyRequests(w.rt, address, null);
+    await w.db.transaction(async (tx) => {
+      const path = hostedOperationPath(address.accountId, held.operationId!);
+      const operation = await tx.get<ProviderOperation>(path);
+      if (!operation) throw new Error("operation missing");
+      tx.set(path, { ...operation, state: "acknowledged", providerJobId: "possibly-sent", dispatchConsumed: true });
+    });
+    const waiting = await studioStudyAwaitingPrice(w.db, address, "storyboard");
+    if (!waiting) throw new Error("held request missing");
+    const price = await studioStudyHeldPrice(w.rt, address, waiting.request);
+    expect(price.ceilingMicros).toBeNull();
+    expect(price.line).toContain("cannot be verified as unsent");
+    await expect(confirmStudioStudyPrice(w.rt, address, { person, stageId: "storyboard", priceDigest: "forged", expectedEpoch: null })).rejects.toThrow("cannot be verified as unsent");
+    expect(w.sent).toHaveLength(0);
+  });
+
+  test.each(["conflict", "moved"] as const)("an unconsumed study permit preserves generic conflicts and cancels a proven move: %s", async (condition) => {
+    const w = await world();
+    await acceptShotPlan(w.db);
+    await requestStoryboard(w.db, null);
+    await advanceStudioStudyRequests(w.rt, address, null);
+    const [queued] = await outstandingStudioActions(w.db, address);
+    if (!queued) throw new Error("study was not queued");
+    let interrupted = false;
+    const db = wrapSimulatedMemoryDatabase(w.db, {
+      get: <T>(path: string) => w.db.get<T>(path),
+      listActions: (accountKey, productionId) => w.db.listActions(accountKey, productionId),
+      transaction: async <T>(body: (tx: StateTransaction) => Promise<T>) => {
+        let issued = false;
+        const result = await w.db.transaction((tx) => body({
+          get: tx.get.bind(tx), create: tx.create.bind(tx), delete: tx.delete.bind(tx),
+          set(path, value) {
+            if (path.includes("/operations/") && value !== null && typeof value === "object" && "state" in value
+              && value.state === "dispatching" && "dispatchConsumed" in value && value.dispatchConsumed === false) issued = true;
+            if (condition === "conflict" && !interrupted && path.includes("/operations/") && value !== null && typeof value === "object"
+              && "dispatchConsumed" in value && value.dispatchConsumed === true) {
+              interrupted = true;
+              throw new StateConflict("injected generic permit conflict");
+            }
+            tx.set(path, value);
+          },
+        }));
+        if (issued && condition === "moved" && !interrupted) {
+          interrupted = true;
+          await w.db.transaction(async (tx) => {
+            const request = await readStudioStudyRequest(tx, address, "storyboard");
+            if (!request) throw new Error("study request missing");
+            tx.set(studioStudyRequestPath(address, "storyboard"), { ...request, state: "held" });
+          });
+        }
+        return result;
+      },
+    });
+    const runtime = { ...w.media, transport: wireTransport(w, async () => {}) };
+    if (condition === "conflict") {
+      await expect(advanceStudioMediaJob(db, address, queued.id, runtime)).rejects.toThrow("injected generic permit conflict");
+    } else {
+      expect((await advanceStudioMediaJob(db, address, queued.id, runtime)).kind).toBe("held");
+    }
+    expect(interrupted).toBe(true);
+    const job = await readStudioMediaJob(w.db, address, queued.id);
+    const operation = await w.db.get<ProviderOperation>(hostedOperationPath(address.accountId, job.operationId!));
+    const budget = await w.db.get<{ reservedMicros: number }>(productionBudgetPath(address.accountId, address.productionId));
+    if (condition === "conflict") {
+      expect(operation).toMatchObject({ state: "dispatching", dispatchConsumed: false });
+      expect(budget?.reservedMicros).toBeGreaterThan(0);
+      expect((await advanceStudioMediaJob(w.db, address, queued.id, runtime)).kind).toBe("finished");
+      expect(w.sent).toHaveLength(1);
+    } else {
+      expect(operation).toMatchObject({ state: "not_submitted", dispatchConsumed: false });
+      expect(budget?.reservedMicros).toBe(0);
+      expect(w.sent).toHaveLength(0);
+    }
+  });
+
+  test("a study request moved after permit consumption is refused before the provider send", async () => {
+    const w = await world();
+    await acceptShotPlan(w.db);
+    await requestStoryboard(w.db, null);
+    await advanceStudioStudyRequests(w.rt, address, null);
+    const [queued] = await outstandingStudioActions(w.db, address);
+    if (!queued) throw new Error("study was not queued");
+    let moved = false;
+    const db = wrapSimulatedMemoryDatabase(w.db, {
+      get: <T>(path: string) => w.db.get<T>(path),
+      listActions: (accountKey, productionId) => w.db.listActions(accountKey, productionId),
+      transaction: async <T>(body: (tx: StateTransaction) => Promise<T>) => {
+        let consumed = false;
+        const result = await w.db.transaction((tx) => body({
+          get: tx.get.bind(tx), create: tx.create.bind(tx), delete: tx.delete.bind(tx),
+          set(path, value) {
+            if (path.includes("/operations/") && value !== null && typeof value === "object" && "dispatchConsumed" in value && value.dispatchConsumed === true) consumed = true;
+            tx.set(path, value);
+          },
+        }));
+        if (consumed && !moved) {
+          moved = true;
+          await w.db.transaction(async (tx) => {
+            const request = await readStudioStudyRequest(tx, address, "storyboard");
+            if (!request) throw new Error("study request missing");
+            tx.set(studioStudyRequestPath(address, "storyboard"), { ...request, state: "held" });
+          });
+        }
+        return result;
+      },
+    });
+    expect((await advanceStudioMediaJob(db, address, queued.id, { ...w.media, transport: wireTransport(w, async () => {}) })).kind).toBe("held");
+    expect(moved).toBe(true);
+    expect(w.sent).toHaveLength(0);
+    expect((await readStudioMediaJob(w.db, address, queued.id)).outcome).toMatchObject({ outcome: "held", reason: "prohibition" });
+  });
+
+  test("a response to a superseded study is retained for cost without publishing a pointer", async () => {
+    const w = await world();
+    await acceptShotPlan(w.db);
+    await requestStoryboard(w.db, null);
+    await advanceStudioStudyRequests(w.rt, address, null);
+    const [queued] = await outstandingStudioActions(w.db, address);
+    if (!queued) throw new Error("study was not queued");
+    const transport = wireTransport(w, async () => {
+      await w.db.transaction(async (tx) => {
+        const request = await readStudioStudyRequest(tx, address, "storyboard");
+        if (!request) throw new Error("study request missing");
+        tx.set(studioStudyRequestPath(address, "storyboard"), { ...request, state: "held" });
+      });
+    });
+    expect((await advanceStudioMediaJob(w.db, address, queued.id, { ...w.media, transport })).kind).toBe("held");
+    expect(w.sent).toHaveLength(1);
+    expect(await readStudioArtifact(w.db, { ...address, artifactId: "board-study/SH01" })).toBeNull();
+    const job = await readStudioMediaJob(w.db, address, queued.id);
+    const operation = await w.db.get<ProviderOperation>(hostedOperationPath(address.accountId, job.operationId!));
+    expect(operation).toMatchObject({ state: "result_ready", dispatchConsumed: true });
+    expect(operation?.resultDigest).toMatch(/^sha256:/);
+    expect((await advanceStudioMediaJob(w.db, address, queued.id, { ...w.media, transport })).kind).toBe("nothing");
+    expect(w.sent).toHaveLength(1);
+  });
+  test("a submitted study polls its acknowledged job after the request moves and keeps the result for cost", async () => {
+    const w = await world();
+    await acceptShotPlan(w.db);
+    await requestStoryboard(w.db, null);
+    await advanceStudioStudyRequests(w.rt, address, null);
+    const [queued] = await outstandingStudioActions(w.db, address);
+    if (!queued) throw new Error("study was not queued");
+    const polls: string[] = [];
+    const transport: StudioMediaTransport = {
+      ...wireTransport(w, async () => {}),
+      async send(prepared) {
+        await paidFetch(prepared.transport.endpointId, prepared.transport.url, { method: "POST", body: "{}" }, async () => {
+          w.sent.push(prepared.handle as StudioMediaRequest);
+          return new Response("{}", { status: 200 });
+        });
+        return { providerJobId: "acknowledged-job", pending: true };
+      },
+      async poll(context) {
+        polls.push(context.providerJobId);
+        return { state: "result", bytes: syntheticPng(320, 180), mediaType: "image/png", evidence: null };
+      },
+    };
+    expect((await advanceStudioMediaJob(w.db, address, queued.id, { ...w.media, transport })).kind).toBe("sent");
+    await w.db.transaction(async (tx) => {
+      const request = await readStudioStudyRequest(tx, address, "storyboard");
+      if (!request) throw new Error("study request missing");
+      tx.set(studioStudyRequestPath(address, "storyboard"), { ...request, state: "held" });
+    });
+    expect((await advanceStudioMediaJob(w.db, address, queued.id, { ...w.media, transport })).kind).toBe("held");
+    expect(polls).toEqual(["acknowledged-job"]);
+    expect(w.sent).toHaveLength(1);
+    expect(await readStudioArtifact(w.db, { ...address, artifactId: "board-study/SH01" })).toBeNull();
+    const job = await readStudioMediaJob(w.db, address, queued.id);
+    expect(await w.db.get<ProviderOperation>(hostedOperationPath(address.accountId, job.operationId!))).toMatchObject({
+      state: "result_ready", providerJobId: "acknowledged-job",
+    });
+  });
+
+  test("a published study closes from its receipt after a crash even if the request moves", async () => {
+    const w = await world();
+    await acceptShotPlan(w.db);
+    await requestStoryboard(w.db, null);
+    await advanceStudioStudyRequests(w.rt, address, null);
+    const [queued] = await outstandingStudioActions(w.db, address);
+    if (!queued) throw new Error("study was not queued");
+    let interrupted = false;
+    const db = wrapSimulatedMemoryDatabase(w.db, {
+      get: <T>(path: string) => w.db.get<T>(path),
+      listActions: (accountKey, productionId) => w.db.listActions(accountKey, productionId),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => w.db.transaction((tx) => body({
+        get: tx.get.bind(tx), create: tx.create.bind(tx), delete: tx.delete.bind(tx),
+        set(path, value) {
+          if (!interrupted && path.includes("/operations/") && value !== null && typeof value === "object" && "state" in value && value.state === "result_ready") {
+            interrupted = true;
+            throw new Error("interrupted after publication");
+          }
+          tx.set(path, value);
+        },
+      })),
+    });
+    const transport = wireTransport(w, async () => {});
+    await expect(advanceStudioMediaJob(db, address, queued.id, { ...w.media, transport })).rejects.toThrow("interrupted after publication");
+    const published = await readStudioArtifact(w.db, { ...address, artifactId: "board-study/SH01" });
+    if (!published) throw new Error("study was not published before interruption");
+    await w.db.transaction(async (tx) => {
+      const request = await readStudioStudyRequest(tx, address, "storyboard");
+      if (!request) throw new Error("study request missing");
+      tx.set(studioStudyRequestPath(address, "storyboard"), { ...request, state: "held" });
+    });
+    expect((await advanceStudioMediaJob(w.db, address, queued.id, { ...w.media, transport })).kind).toBe("finished");
+    expect((await readStudioMediaJob(w.db, address, queued.id)).outcome).toMatchObject({ outcome: "result", revision: published.revision.revision, digest: published.revision.digest });
+    expect(w.sent).toHaveLength(1);
+  });
+
+  test("a signed Board rejection spends its quoted work, never the earlier Shot list budget", async () => {
+    const w = await world(true);
+    const rejection = await pricedBoardRejection(w);
+    const plan = await planStudioStudies(w.rt, address, "storyboard", { preview: true });
+    if (plan.kind !== "jobs") throw new Error("replacement studies missing");
+    await expect(enqueueStudioMediaJob(w.db, address, plan.jobs[0]!.input, {
+      spendBudgetId: studioCallBudgetId("stage_call", rejection.callId), expectedWorkEpoch: null,
+    })).rejects.toThrow();
+    expect(await outstandingStudioActions(w.db, address)).toEqual([]);
+    await advanceStudioStudyRequests(w.rt, address, null);
+    const [queued] = await outstandingStudioActions(w.db, address);
+    if (!queued) throw new Error("priced study was not queued");
+    expect(queued.spendBudgetId).toBe(rejection.budgetId);
+    expect(await readStudioCallBudget(w.db, address, rejection.budgetId)).toMatchObject({
+      ceilingMicros: rejection.quote.ceiling, boardStudies: rejection.quote.boardStudies,
+    });
+    const payload = queued.payload as unknown as StudioMediaActionPayload;
+    const quoted = rejection.quote.boardStudies!.find((item) => item.artifactId === payload.result.artifactId);
+    expect(payload.studyAuthorization?.request?.workDigest).toBe(quoted?.workDigest);
+    expect((await advanceStudioMediaJob(w.db, address, queued.id, { ...w.media, transport: wireTransport(w, async () => {}) })).kind).toBe("finished");
+    expect(w.sent).toHaveLength(1);
+    const budget = await readStudioCallBudget(w.db, address, rejection.budgetId);
+    expect(budget!.committedMicros).toBeGreaterThan(0);
+    expect(budget!.committedMicros).toBeLessThanOrEqual(rejection.quote.ceiling as number);
+  });
+
+  test("a signed Board rejection with no decision price starts no study", async () => {
+    const w = await world(true);
+    const rejection = await pricedBoardRejection(w, false);
+    await advanceStudioStudyRequests(w.rt, address, null);
+    expect(await readStudioCallBudget(w.db, address, rejection.budgetId)).toBeNull();
+    expect(await outstandingStudioActions(w.db, address)).toEqual([]);
+    expect(w.sent).toHaveLength(0);
+  });
+
+  test("a held Board request cannot spend by omitting its study authorization", async () => {
+    const w = await world(true);
+    const rejection = await pricedBoardRejection(w);
+    const plan = await planStudioStudies(w.rt, address, "storyboard", { preview: true });
+    if (plan.kind !== "jobs") throw new Error("replacement studies missing");
+    const { studyAuthorization: _omitted, ...unbound } = plan.jobs[0]!.input;
+    await w.db.transaction(async (tx) => {
+      const request = await readStudioStudyRequest(tx, address, "storyboard");
+      if (!request) throw new Error("study request missing");
+      tx.set(studioStudyRequestPath(address, "storyboard"), { ...request, state: "held" });
+    });
+    await expect(enqueueStudioMediaJob(w.db, address, unbound, { spendBudgetId: rejection.budgetId, expectedWorkEpoch: null }))
+      .rejects.toThrow("storyboard rejection requires its recorded shot-plan acceptance");
+    expect(await outstandingStudioActions(w.db, address)).toEqual([]);
+    expect(w.sent).toHaveLength(0);
+  });
+
+  test("a Board budget missing the next shot refuses the replacement before enqueue", async () => {
+    const w = await world(true);
+    const rejection = await pricedBoardRejection(w);
+    const budget = await readStudioCallBudget(w.db, address, rejection.budgetId);
+    if (!budget?.boardStudies?.length) throw new Error("quoted studies missing");
+    await w.db.transaction(async (tx) => {
+      tx.set(`${hostedProductionPath(address.accountId, address.productionId)}/callBudgets/${rejection.budgetId.replace(":", "-")}`, {
+        ...budget, boardStudies: budget.boardStudies!.slice(1),
+      });
+    });
+    await advanceStudioStudyRequests(w.rt, address, null);
+    expect((await readStudioStudyRequest(w.db, address, "storyboard"))?.priceNeeded).toBe(true);
+    expect(await outstandingStudioActions(w.db, address)).toEqual([]);
+    expect(w.sent).toHaveLength(0);
+  });
+
+  test("a changed Board note refuses the queued replacement before reserving", async () => {
+    const w = await world(true);
+    const rejection = await pricedBoardRejection(w);
+    await advanceStudioStudyRequests(w.rt, address, null);
+    const [queued] = await outstandingStudioActions(w.db, address);
+    if (!queued) throw new Error("priced study was not queued");
+    await w.db.transaction(async (tx) => {
+      const path = studioStageNotePath(address, "storyboard", rejection.noteId);
+      const note = await tx.get<Record<string, unknown>>(path);
+      if (!note) throw new Error("Board note missing");
+      tx.set(path, { ...note, body: "Change the framing instead." });
+    });
+    expect((await advanceStudioMediaJob(w.db, address, queued.id, { ...w.media, transport: wireTransport(w, async () => {}) })).kind).toBe("held");
+    expect(w.sent).toHaveLength(0);
+    expect((await readStudioCallBudget(w.db, address, rejection.budgetId))?.committedMicros).toBe(0);
+  });
+
+  test("a superseded Board decision refuses its queued replacement", async () => {
+    const w = await world(true);
+    const rejection = await pricedBoardRejection(w);
+    await advanceStudioStudyRequests(w.rt, address, null);
+    const [queued] = await outstandingStudioActions(w.db, address);
+    if (!queued) throw new Error("priced study was not queued");
+    const production = await w.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+    if (!production) throw new Error("production missing");
+    await openStudioReviewVersion(w.db, address, {
+      stage: "board", subject: { kind: "production" }, binding: rejection.binding,
+      eligibleReviewersByRole: { owner: [person] }, viewingDigests: [], workingDocumentsShown: [], openedAtProductionRevision: production.revision,
+    }, { clock: w.clock });
+    expect((await advanceStudioMediaJob(w.db, address, queued.id, { ...w.media, transport: wireTransport(w, async () => {}) })).kind).toBe("held");
+    expect(w.sent).toHaveLength(0);
+    expect((await readStudioCallBudget(w.db, address, rejection.budgetId))?.committedMicros).toBe(0);
   });
 });

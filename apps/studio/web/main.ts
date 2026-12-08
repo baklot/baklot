@@ -941,35 +941,49 @@ async function renderStage(context: RouteContext, signedIn: SessionView, notice 
   });
 }
 
-/** The filmstrip and an opened shot are read-only. Decisions stay on the stage pages they link to. */
-async function renderShots(context: RouteContext, signedIn: SessionView): Promise<void> {
+/** Decisions stay on the stage pages. The filmstrip and opened shot follow the production while they are open. */
+async function renderShots(context: RouteContext, signedIn: SessionView, keepScroll = false, mayDraw: () => boolean = () => true): Promise<void> {
   const productionId = context.params.productionId ?? "";
   const shotId = context.params.shotId;
-  const frame = await api.productionFrame(productionId, context.signal);
+  const filter = context.query.get("filter") === "waiting" ? "waiting" : "all";
+  const read = async (signal: AbortSignal) => {
+    const frame = await api.productionFrame(productionId, signal);
+    if (frame.viewer.kind !== "owner" || !("shots" in frame) || frame.shots === undefined) throw new ApiError(404, "not_found", {});
+    const view = shotId === undefined
+      ? await api.productionShots(productionId, filter, signal)
+      : await api.productionShot(productionId, shotId, signal);
+    return { frame, view };
+  };
+  // Replay the work that lands between the page's reads and the opening of its event stream.
+  const baseline = await readLiveBaseline(productionId, browserLiveEnv(signedIn.csrfToken));
   if (context.signal.aborted) return;
-  if (frame.viewer.kind !== "owner" || !("shots" in frame) || frame.shots === undefined) return renderNotFound();
-  const styled = loadShotsStyles().catch(() => undefined);
-  let content: HTMLElement;
-  if (shotId === undefined) {
-    const filter = context.query.get("filter") === "waiting" ? "waiting" : "all";
-    const [view, screen] = await Promise.all([api.productionShots(productionId, filter, context.signal).catch(unlessNotFound), shotsScreen(), styled]);
-    if (context.signal.aborted) return;
-    if (view === null) return renderNotFound();
-    content = screen.shotsScreen(view);
-  } else {
-    const [view, screen] = await Promise.all([api.productionShot(productionId, shotId, context.signal).catch(unlessNotFound), shotScreen(), styled]);
-    if (context.signal.aborted) return;
-    if (view === null) return renderNotFound();
-    content = screen.shotScreen(view, signedIn.csrfToken, (path) => router.navigate(path));
-  }
-  drawChrome({ place: null, frame });
-  show(shotId === undefined ? "shots" : "shot", `${shotId ?? "Shots"} · ${frame.title}`, [frameShell(frame, null, content)]);
+  const shown = await read(context.signal).catch(keepScroll ? rethrown : unlessNotFound);
+  if (context.signal.aborted) return;
+  if (shown === null) return renderNotFound(context);
+  const { frame, view } = shown;
+  const [content] = await Promise.all([
+    "shot" in view ? shotScreen().then((screen) => screen.shotScreen(view, signedIn.csrfToken, (path) => router.navigate(path)))
+      : shotsScreen().then((screen) => screen.shotsScreen(view)),
+    loadShotsStyles().catch(() => undefined),
+  ]);
+  if (context.signal.aborted || !mayDraw()) return;
+  drawChrome({ place: null, frame, inPlace: keepScroll });
+  show(shotId === undefined ? "shots" : "shot", `${shotId ?? "Shots"} · ${frame.title}`, [frameShell(frame, null, content)], { keepScroll });
   const fragment = /^#(phase-[a-z-]+)$/.exec(location.hash)?.[1];
-  if (fragment !== undefined) {
+  if (!keepScroll && fragment !== undefined) {
     const phase = document.getElementById(fragment);
     phase?.scrollIntoView();
     phase?.focus({ preventScroll: true });
   }
+  holdWorkspaceLive({
+    signal: context.signal, csrfToken: signedIn.csrfToken, productionId, kinds: "all", baseline, read, shown, keepEdits: true,
+    refused: (error) => void failed(error, context.signal),
+    redraw: () => liveRedraw(
+      (mayDraw) => renderShots(context, signedIn, true, mayDraw),
+      terminalAnswer(context.signal, (error) => refusedWords(error) ?? SIGNED_OUT, (error, guard) => failed(error, context.signal, guard)),
+      context.signal,
+    ),
+  });
 }
 
 function showStageNotFound(frame: StudioProductionFrameView): void {

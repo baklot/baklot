@@ -1069,7 +1069,7 @@ export async function readStudioProductionFrame(rt: StudioRuntime, address: Stud
   const frame = await withProjection(rt, address, person, options, null, true, async (projection) => {
     if (projection.spend === null) throw new StateValueIntegrityError("production spending was not read");
     const result = frameOf(projection, address, projection.spend);
-    if (projection.scope.medium !== "picture") return result;
+    if (projection.scope.medium !== "picture" || options.includeCandidate === false) return result;
     // The shot read model reaches the greenlight/check modules that depend on the stage registry.
     const { studioShotsPath, studioShotsWaiting } = await import("./shot-phases.ts");
     return { ...result, shots: { href: studioShotsPath(address.productionId), waiting: studioShotsWaiting(shotReadContext(projection, person)) } };
@@ -1187,26 +1187,26 @@ function playerReviewMediaFence(made: StudioStageMade | null): StudioStageReview
 }
 
 /** What the stage's call starts and the most it can cost, when the stage has a call to make. Null when it has none. */
-async function startsOf(rt: StudioRuntime, address: StudioAddress, stage: StageProjection): Promise<StudioStageStartsDetail | null> {
+async function startsOf(rt: StudioRuntime, address: StudioAddress, stage: StageProjection, includeCandidate: boolean): Promise<StudioStageStartsDetail | null> {
   if (stage.notApplicable !== null) return null;
   const id = stage.definition.id;
-  if (id === "shot-plan") {
+  if (includeCandidate && id === "shot-plan") {
     const candidate = (await readStageAgentState(rt.db, address, id)).candidate;
     if (candidate?.state === "current" && candidate.kind === "made") {
       const work = await readAgentWork(rt.db, address, candidate.workId);
       if (work?.context?.items.some((item) => item.kind === "elements" && item.id === "shot-design")) return (await studioShotCandidateQuote(rt, address, candidate)).starts;
     }
   }
-  const heldMake = await studioEditorialHeldMake(rt, address, id);
+  const heldMake = includeCandidate ? await studioEditorialHeldMake(rt, address, id) : null;
   if (heldMake !== null) {
     const price = await studioEditorialHeldMakeStartsDetailed(rt, address, heldMake);
     if (price !== null) return price;
   }
-  if (id === "continuity" || id === "picture" || id === "mix" || id === "titles-captions") {
+  if (includeCandidate && (id === "continuity" || id === "picture" || id === "mix" || id === "titles-captions")) {
     const waiting = await studioEditorialPriceAwaiting(rt, address, id);
     if (waiting !== null) return studioEditorialCandidateStartsDetailed(rt, address, waiting.stageId);
   }
-  if (["bridges", "cut", "sound-edit", "picture", "mix", "titles-captions"].includes(id)) {
+  if (includeCandidate && ["bridges", "cut", "sound-edit", "picture", "mix", "titles-captions"].includes(id)) {
     const candidate = (await readStageAgentState(rt.db, address, id)).candidate;
     if (candidate?.state === "current") {
       if (id !== "bridges") return studioEditorialCandidateStartsDetailed(rt, address, id);
@@ -1215,7 +1215,7 @@ async function startsOf(rt: StudioRuntime, address: StudioAddress, stage: StageP
       return studioEditorialCandidateStartsDetailed(rt, address, id, hasOpenNote);
     }
   }
-  if ((id === "sound-edit" || id === "bridges") && stage.status.stamp === "passed" && stage.current !== null && "call" in stage.current && stage.current.call === "accept") {
+  if (includeCandidate && (id === "sound-edit" || id === "bridges") && stage.status.stamp === "passed" && stage.current !== null && "call" in stage.current && stage.current.call === "accept") {
     return studioEditorialCandidateStartsDetailed(rt, address, id);
   }
   if (stage.status.stamp !== "waiting_human") return null;
@@ -1272,7 +1272,7 @@ export async function readStudioStageCallView(rt: StudioRuntime, address: Studio
   const hasMedia = "media" in rt && Boolean(rt.media);
   return withProjection(rt, address, person, options, stageId, needsReadiness || hasMedia, async (projection, normalizedOptions) => {
     const selected = requireStage(projection, stageId);
-    const starts = await startsOf(rt, address, selected);
+    const starts = await startsOf(rt, address, selected, normalizedOptions.includeCandidate !== false);
     if (needsReadiness && selected.status.stamp === "waiting_human") {
       const page = await viewOnce(rt, address, person, stageId, normalizedOptions, projection);
       const pins = page.made.kind === "player" && page.made.player.stageId !== stageId
@@ -2465,19 +2465,27 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   const formatter = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "long", timeZone: options.timeZone });
   const measurements = selected.notApplicable !== null || module.measurements === undefined
     ? Promise.resolve([]) : context.then((ctx) => module.measurements!(ctx));
-  const startsDetail = await startsOf(rt, address, selected);
+  const includeCandidate = options.includeCandidate !== false;
+  const agent = selected.notApplicable === null && includeCandidate ? await readStageAgentState(rt.db, address, stageId) : null;
+  const currentCandidate = agent?.candidate;
+  const candidateView = currentCandidate?.state !== "current" ? null : await readStudioAgentCandidateView(rt, address, {
+    person, candidateId: currentCandidate.candidateId,
+    ...(rt.agentReviewSource === undefined ? {} : { ports: { reviewSource: rt.agentReviewSource } }),
+  });
+  // The proposed rows and the Accept control show the same quote, including a hold that carries no price.
+  const startsDetail = candidateView?.shotQuote === undefined ? await startsOf(rt, address, selected, includeCandidate) : candidateView.shotQuote.starts;
   const starts = startsDetail?.starts ?? null;
   const [notes, change, evidence, files, versions, ledger, initialMade, initialCall, extraMeasurements, details] = await Promise.all([
     noteViews(rt, address, person, options.reads, selected, formatter, made, projection.scope.medium, options.allowTimelineSource), changeOf(rt, address, selected, projection.placement),
     selected.notApplicable !== null && stageId === "bridges" && projection.scope.medium === "picture"
       ? Promise.resolve({ tools: [], agents: [] })
-      : evidenceOf(rt.db, address, person, projection, selected, options.reads, formatter, projection.scope.medium === "audio" ? projection.scope : undefined, options.includeCandidate !== false), filesOf(rt.db, address, artifacts),
+      : evidenceOf(rt.db, address, person, projection, selected, options.reads, formatter, projection.scope.medium === "audio" ? projection.scope : undefined, includeCandidate), filesOf(rt.db, address, artifacts),
     versionsOf(rt.db, address, person, options.reads, primary, formatter), readStudioLedger(rt.db, address), made,
     callOf(rt, address, person, projection, selected, options, formatter, starts), measurements,
     selected.notApplicable !== null || module.details === undefined ? Promise.resolve(null) : context.then((ctx) => module.details!(ctx)),
   ]);
   let madeResult = initialMade;
-  if (stageId === "shot-plan" && projection.scope.medium === "picture" && madeResult.kind === "table") {
+  if (includeCandidate && stageId === "shot-plan" && projection.scope.medium === "picture" && madeResult.kind === "table") {
     const context = shotReadContext(projection, person);
     if (context.accepted) {
       const { projectStudioShotRows, studioAcceptedShotPlan } = await import("./shot-phases.ts");
@@ -2485,7 +2493,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
       madeResult = { ...madeResult, blocks: madeResult.blocks.map((block) => block.type === "shots" ? studioAcceptedShotPlan(block, rows) : block) };
     }
   }
-  if (stageId === "sources" && madeResult.kind === "table" && shotReadContext(projection, person).accepted) {
+  if (includeCandidate && stageId === "sources" && madeResult.kind === "table" && shotReadContext(projection, person).accepted) {
     const { studioShotsPath } = await import("./shot-phases.ts");
     madeResult = { ...madeResult, blocks: madeResult.blocks.map((block) => block.type !== "stills" ? block : {
       ...block, cards: block.cards.map((card) => ({ ...card, shotHref: studioShotsPath(address.productionId, card.shotId) })),
@@ -2604,13 +2612,8 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
     if (line !== null) status = { ...status, line };
   }
   let candidatePreview: StudioCandidatePreview | null = null;
-  if (selected.notApplicable === null && options.includeCandidate !== false) {
-    const agent = await readStageAgentState(rt.db, address, stageId);
-    if (agent.candidate?.state === "current") {
-      const ports = rt.agentReviewSource === undefined ? undefined : { reviewSource: rt.agentReviewSource };
-      const candidateView = await readStudioAgentCandidateView(rt, address, {
-        person, candidateId: agent.candidate.candidateId, ...(ports === undefined ? {} : { ports }),
-      });
+  if (agent !== null) {
+    if (candidateView !== null) {
       const candidate = candidateView.candidate;
       const shared = {
         candidateId: candidate.candidateId, viewDigest: candidateView.viewDigest, targetDigest: candidateView.targetDigest,
@@ -2657,8 +2660,12 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
         call = { ...call, accept: { ...call.accept, enabled: false, why: madeResult.callReadiness.line, whyLinks: [] }, ...(stageId === "bridges" ? {} : { sendBack: { ...call.sendBack, enabled: false } }) };
       }
       if (call.kind === "decide") {
-        if (candidateView.unresolvedWorkNotes) {
-          call = { ...call, accept: { ...call.accept, enabled: false, why: "Each open note needs an answer, or withdraw it, before you accept.", whyLinks: [] } };
+        const ordinaryNotesOpen = stageId === "shot-plan" && projection.scope.medium === "picture"
+          && selected.notes.some(({ state }) => state === "open" || state === "sent");
+        const unableToAccept = candidateView.shotQuote?.hold?.line
+          ?? (ordinaryNotesOpen || candidateView.unresolvedWorkNotes ? "Each open note needs an answer, or withdraw it, before you accept." : null);
+        if (unableToAccept !== null) {
+          call = { ...call, accept: { ...call.accept, enabled: false, why: unableToAccept, whyLinks: [] } };
         }
         const projectHeld = candidate.kind === "made" && candidate.documents.some((document) =>
           projection.production.state.layers?.sources.get(document.artifactId)?.some((source) => source.layer.kind === "project") === true);

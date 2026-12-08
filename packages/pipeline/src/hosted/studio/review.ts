@@ -695,7 +695,7 @@ export async function recordStudioDecision(db: StateDatabase, address: StudioAdd
   const ownerRejected = rejected !== undefined && rejected.actor.kind === "person" && rejected.actor.accountId === address.accountId;
   const approverHoldId = ownerRejected ? null : workFence.epoch;
   const studyWrite = rejected === undefined ? null
-   : await prepareStudioStudyRequest(tx, address, { ...studioStudyForRejection(rejected.id), authorizedEpoch: workFence.epoch, ...(approverHoldId === null ? {} : { releaseHoldId: approverHoldId }) });
+   : await prepareStudioStudyRequest(tx, address, { ...studioStudyForRejection(rejected.id), callStageId: "shot-plan", authorizedEpoch: workFence.epoch, ...(approverHoldId === null ? {} : { releaseHoldId: approverHoldId }) });
   const consumed: StudioReviewConsumed = { format: STUDIO_REVIEW_CONSUMED_FORMAT, consumedAt: iso(at), credentialId, decisionIds };
   const writes: StudioDecisionExtraWrite[] = [
    { path: consumedPath, value: asJson(consumed), create: true },

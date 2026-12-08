@@ -26,6 +26,7 @@ import { hostedActionPath, hostedProductionPath, StateConflict, type Action, typ
 import { studioShotAttempts } from "./attempts.ts";
 import { graphStateOf, type StudioEvaluation } from "./evaluation.ts";
 import { studioApprovedShotStudy, studioArtifactInputDigest } from "./graph.ts";
+import { studioPictureDesign, studioPictureDesignPrompt } from "./shot-design-render.ts";
 import { coverageKey, studioActCoverage, studioActPaths, studioActUseOf } from "./production-authority.ts";
 import { studioRetryBlock } from "./retry-prerequisites.ts";
 import { StudioControllerRefused, studioProduction, type StudioAddress } from "./controller-core.ts";
@@ -295,13 +296,15 @@ export function studioGenerationRequest(input: StudioGenerationRequestInput): St
   throw new StudioControllerRefused("a still takes no start frame", [input.shotId]);
  }
  if (input.endFrame !== undefined) throw new StudioControllerRefused("a bridge take is unavailable until its continuity check is armed", ["unarmed"]);
+ const design = studioPictureDesign(input.state, input.shotId, video ? "take" : "shot-still");
+ if (!design.ok) throw new StudioControllerRefused("the shot design is unavailable", [design.reason]);
  return {
   schemaVersion: 1,
   operationClass: input.operationClass,
   shotId: input.shotId,
   provider: input.model.provider,
   model: input.model.model,
-  prompt: shot.prompt,
+  prompt: studioPictureDesignPrompt(shot.prompt, design.elements),
   steering: [...input.steering],
   width: plan.resolution.width,
   height: plan.resolution.height,
@@ -457,6 +460,13 @@ export function studioStepInputs(context: StudioAdmissionContext, payload: Studi
   throw new StudioControllerRefused("invalid generation steering", [payload.shotId]);
  }
  studioBoundStillStudy(context, payload);
+ if (payload.artifact === "take") {
+  const input = studioArtifactInputDigest(graphStateOf(context.state), `take/${payload.shotId}/${payload.attempt}`);
+  if (!input.ok || input.digest !== (payload.contextDigest ?? payload.inputDigest)
+   || studioGenerationInputDigest(input.digest, steering, payload.technique ?? null) !== payload.inputDigest) {
+   throw new StudioControllerRefused("the input of this action moved after it was queued", [payload.logicalStepId]);
+  }
+ }
  if (payload.artifact === "take" && payload.authority?.kind === "retry") {
   const blocked = studioRetryBlock(context, payload.shotId, "take");
   if (blocked !== null) throw new StudioControllerRefused(`a take retry of ${payload.shotId} needs its current approvals`, [blocked]);

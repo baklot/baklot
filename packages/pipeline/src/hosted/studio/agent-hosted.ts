@@ -18,6 +18,7 @@ import { readAgentWork, readStageAgentState } from "./agent-records.ts";
 import { AGENT_STUDIO_LEASE_MS, assertAgentWorkFenceInTransaction, fenceAgentReviewMedia, holdAgentWork, prepareAgentWorkFence, recordAgentWorkOperation, recordAgentWorkSend, releaseAgentWorkClaim, studioAgentWorkActionId, supersedeAgentWork, type AgentWorkLease, type AgentRunnerLease, type StudioAgentInputFence } from "./agent-work.ts";
 import { validateAgentGeneration, validateAgentMade, validateAgentRead } from "./agent-validate.ts";
 import { productionMedium } from "./commission-store.ts";
+import { studioHostedAgentStepOf } from "./call-budget.ts";
 import { studioArtifactPointerPath, studioDigest, type StudioGateActionPayload, type StudioRuntime } from "./contract.ts";
 import { asJson, assertStudioLease, outstandingStudioActions, studioProduction, type StudioAddress } from "./controller-core.ts";
 import { runHostedTextCall, submitted } from "./hosted-text-call.ts";
@@ -68,7 +69,7 @@ function unreviewedHeldInstrument(action: Action, address: StudioAddress, epoch:
 class HeldFollowOnChanged extends StateConflict {
   constructor() { super("held follow-on changed"); }
 }
-const stepOf = (work: StudioAgentWorkRecord, attempt: number): string => `agent/${work.stageId}/${work.kind}/${work.role}/${work.workId}/${work.attempt}/${attempt}`;
+const stepOf = studioHostedAgentStepOf;
 
 /** Only a new, finished and granted copy permits a free pre-admission retry. */
 async function replacementReviewReady(rt: StudioRuntime, address: StudioAddress, fence: StudioAgentInputFence, transition: Transition): Promise<boolean> {

@@ -36,21 +36,22 @@ export async function studyBudgetOption(reader: StudioReader, address: StudioAdd
   }
   const [kind, ...rest] = trigger.split(":");
   const id = rest.join(":");
-  const own = await readStudioFiniteCallBudgetId(reader, address, studioStudyBudgetId(stageId, trigger));
+  // A retry is authority only while its current request carries the exact priced wake.
+  const own = stageId === "storyboard" ? null : await readStudioFiniteCallBudgetId(reader, address, studioStudyBudgetId(stageId, trigger));
   if (own !== null) return { spendBudgetId: own };
   const budgetId = kind === "call" ? studioCallBudgetId("stage_call", id) : await studioDecisionBudgetId(reader, address, id);
   const finite = budgetId === null ? null : await readStudioFiniteCallBudgetId(reader, address, budgetId);
   return finite === null ? {} : { spendBudgetId: finite };
 }
 
-/** A terminal admission hold is recoverable only if its recorded outcome is the price refusal. */
+/** A price or credential hold can be repriced only when its operations are proved unsent. */
 export async function readStudioStudyPriceHold(reader: StudioReader, address: StudioAddress, request: StudioStudyRequest): Promise<Action | null> {
   if (request.lastActionId === undefined) return null;
   const action = await reader.get<Action>(hostedActionPath(address.accountId, request.lastActionId));
   const result = action?.result;
   return action?.productionId === address.productionId && action.kind === STUDIO_MEDIA_ACTION_KIND && action.status === "succeeded"
     && result !== null && typeof result === "object" && !Array.isArray(result)
-    && result.outcome === "held" && result.reason === "spend_refused" ? action : null;
+    && result.outcome === "held" && (result.reason === "spend_refused" || result.reason === "credential_unavailable") ? action : null;
 }
 
 async function studyHoldIsUnsent(reader: StudioReader, address: StudioAddress, action: Action): Promise<boolean> {
@@ -88,7 +89,7 @@ export interface StudioStudyHeldPrice {
   readonly links: readonly StudioLineLink[];
   readonly digest: string | null;
   readonly items: readonly StudioPricedItem[];
-  readonly jobs: readonly { readonly logicalStepId: string; readonly inputDigest: string }[];
+  readonly jobs: readonly { readonly logicalStepId: string; readonly inputDigest: string; readonly workDigest?: string }[];
 }
 
 const NO_WORK: StudioCallStartWork = { stages: [], operations: [], agentCeilings: [], uncapped: [], withheld: [] };
@@ -117,7 +118,7 @@ export async function studioStudyHeldPrice(rt: StudioRuntime, address: StudioAdd
   const ceiling = detail?.ceilings.accept ?? null;
   const items = detail?.pricedWork?.accept.items ?? [];
   if (typeof ceiling !== "number" || items.some((item) => item.operationClass !== "model-review" && item.state !== "priced")) return unavailable;
-  const jobs = plan.jobs.map(({ logicalStepId, inputDigest }) => ({ logicalStepId, inputDigest }));
+  const jobs = plan.jobs.map(({ logicalStepId, inputDigest, workDigest }) => ({ logicalStepId, inputDigest, ...(workDigest === undefined ? {} : { workDigest }) }));
   return {
     ceilingMicros: ceiling,
     line: `Make again starts the studies: at most ${studioExactMoney(ceiling)} on your keys.`,

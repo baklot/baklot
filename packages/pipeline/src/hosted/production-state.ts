@@ -16,6 +16,7 @@ export interface Production {
  updatedAtMs: number;
 }
 export type ActionStatus = "pending" | "running" | "succeeded" | "failed";
+export const OUTSTANDING_ACTION_STATUSES = ["pending", "running"] as const;
 export interface StudioWorkHandoff {
  readonly format: "studio-work-handoff-v1";
  readonly workId: string;
@@ -99,6 +100,8 @@ export interface FinishRequest {
 /** These storage primitives must provide serializable, retryable transactions. */
 export interface StateTransaction {
  get<T>(path: string): Promise<T | null>;
+ /** Read the complete outstanding action set of one production before any transaction write. */
+ queryOutstandingActions?(accountKey: string, productionId: string): Promise<Action[]>;
  create<T>(path: string, value: T): void;
  set<T>(path: string, value: T): void;
  delete(path: string): void;
@@ -132,6 +135,18 @@ function nonempty(value: string, name: string): void {
 function key(value: string, name: string): string {
  nonempty(value, name);
  return Buffer.from(value, "utf8").toString("base64url");
+}
+/** Validate the same account and optional production scope for both action-query adapters. */
+export function outstandingActionCollectionPath(accountKey: string, productionId?: string): string {
+ if (typeof accountKey !== "string" || !/^[A-Za-z0-9_-]+$/.test(accountKey) || accountKey.length > 667 || /^__.*__$/.test(accountKey)) {
+  throw new Error("invalid account key");
+ }
+ if (productionId !== undefined) nonempty(productionId, "production id");
+ return `hostedAccounts/${accountKey}/actions`;
+}
+/** An action's logical ID must identify the document returned by the collection query. */
+export function assertOutstandingActionDocumentId(documentId: string, action: Action): void {
+ if (key(action.id, "action id") !== documentId) throw new Error("invalid action document identity");
 }
 function canonical(value: Json): string {
  if (value === null || typeof value === "string" || typeof value === "boolean") return JSON.stringify(value);

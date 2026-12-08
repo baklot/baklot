@@ -3,14 +3,15 @@ import { syntheticPng } from "../../../providers/test/wire-fakes/png.ts";
 import { BudgetRepository } from "../../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedOperationPath, type ProviderOperation } from "../../src/hosted/operation-state.ts";
-import { ProductionRepository, StateConflict, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
+import { hostedActionPath, ProductionRepository, StateConflict, type Action, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { openStudioIntentReview, readStudioProductionView, type StudioProductionView } from "../../src/hosted/studio/controller.ts";
 import { beginStudioGeneration, executeStudioGeneration, resumeStudioRendererWait } from "../../src/hosted/studio/generation.ts";
 import { studioApprovedShotStudy } from "../../src/hosted/studio/graph.ts";
 import { extractStudioPassageStill, passageStillSource } from "../../src/hosted/studio/joins/passage-stills.ts";
-import { studioDigest, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import { studioArtifactPointerPath, studioDigest, type StudioMediaTransport, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { readStudioRendererWait } from "../../src/hosted/studio/renderer-wait.ts";
+import { readStudioOperationResult } from "../../src/hosted/studio/operation-result.ts";
 import type { StudioBoardIndex } from "../../src/hosted/studio/board-index-record.ts";
 import { enqueueFundedGeneration } from "./funding.ts";
 import { seedJoinsProduction, driveJoinsToPassage } from "./fixtures/joins-world.ts";
@@ -118,7 +119,9 @@ describe("still work requires the approved study", () => {
   let sends = 0;
   const runtime = { ...base, transport: { ...base.transport, prepare: base.transport.prepare.bind(base.transport), send: async () => { sends++; throw new Error("must not send"); } } };
   const lease = await claimAction(db, queued.actionId, queued.production.revision);
-  await expect(executeStudioGeneration(db, ADDRESS, { lease, expectedRevision: queued.production.revision }, runtime)).rejects.toThrow("approved board study");
+  const finished = await executeStudioGeneration(db, ADDRESS, { lease, expectedRevision: queued.production.revision }, runtime);
+  expect(finished.outcome).toMatchObject({ outcome: "not_submitted", operationId: null, reason: "request_changed" });
+  expect(await db.get<Action>(hostedActionPath(ADDRESS.accountId, queued.actionId))).toMatchObject({ status: "succeeded" });
   expect(sends).toBe(0);
   expect(await readStudioArtifact(db, { ...ADDRESS, artifactId: "shot-still/SH02/1" })).toBeNull();
  });
@@ -130,7 +133,9 @@ describe("still work requires the approved study", () => {
   await decide(db, release, APPROVER, board.version, { decision: { value: "reject", reason: "The composition needs to change." } }, ADDRESS, { unpriced: true });
   expect(studioApprovedShotStudy(await readStudioProductionView(db, ADDRESS, release), "SH02")).toEqual({ ok: false, reason: "board_unapproved" });
   const lease = await claimAction(db, queued.actionId, queued.production.revision);
-  await expect(executeStudioGeneration(db, ADDRESS, { lease, expectedRevision: queued.production.revision }, runtime)).rejects.toThrow("approved board study");
+  const finished = await executeStudioGeneration(db, ADDRESS, { lease, expectedRevision: queued.production.revision }, runtime);
+  expect(finished.outcome).toMatchObject({ outcome: "not_submitted", operationId: null, reason: "request_changed" });
+  expect(await db.get<Action>(hostedActionPath(ADDRESS.accountId, queued.actionId))).toMatchObject({ status: "succeeded" });
   expect(runtime.routed.stills.fal.requests).toHaveLength(0);
   expect(runtime.routed.stills.atlas.requests).toHaveLength(0);
   expect(await readStudioArtifact(db, { ...ADDRESS, artifactId: "shot-still/SH02/1" })).toBeNull();
@@ -273,4 +278,61 @@ describe("still work requires the approved study", () => {
   expect(operation?.state).toBe("result_ready");
   expect(operation?.resultDigest).toMatch(/^sha256:[0-9a-f]{64}$/);
  });
+
+ for (const mode of ["sync", "poll"] as const) {
+  test(`${mode} bytes survive approval movement between publication guards`, async () => {
+   const { db, release, runtime: base } = await readyWorld();
+   const queued = await enqueueFundedGeneration(db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release, clock });
+   let receiptWritten = false;
+   let moved = false;
+   const outputPath = studioArtifactPointerPath(ADDRESS.accountId, ADDRESS.productionId, "shot-still/SH02/1");
+   let outputReads = 0;
+   const racing: StateDatabase = {
+    async get<V>(path: string): Promise<V | null> {
+     const value = await db.get<V>(path);
+     if (receiptWritten && path === outputPath && ++outputReads === 2) { moved = true; await replaceStudy(db, "SH02"); }
+     return value;
+    },
+    listActions: db.listActions.bind(db),
+    async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+     let madeReceipt = false;
+     const result = await db.transaction((tx) => body({
+      ...tx,
+      create(path, value) {
+       if (path.endsWith("/studioResultReceipt/current")) madeReceipt = true;
+       tx.create(path, value);
+      },
+     }));
+     if (madeReceipt) receiptWritten = true;
+     return result;
+    },
+   };
+   let sends = 0;
+   let polls = 0;
+   const bytes = syntheticPng(320, 180, "gradient");
+   const transport: StudioMediaTransport = {
+    prepare: base.transport.prepare.bind(base.transport),
+    async send() {
+     sends++;
+     return mode === "sync" ? { providerJobId: null, result: { bytes, mediaType: "image/png" } } : { providerJobId: "fake-job", pending: true };
+    },
+    async poll() { polls++; return { state: "result", bytes, mediaType: "image/png", evidence: null }; },
+   };
+   const lease = await claimAction(db, queued.actionId, queued.production.revision);
+   const finished = await executeStudioGeneration(racing, ADDRESS, { lease, expectedRevision: queued.production.revision }, { ...base, transport });
+   expect(receiptWritten).toBe(true);
+   expect(moved).toBe(true);
+   expect(finished.outcome).toMatchObject({ outcome: "failed", reason: "approved_board_study_changed" });
+   expect(sends).toBe(1);
+   expect(polls).toBe(mode === "poll" ? 1 : 0);
+   expect(await readStudioArtifact(db, { ...ADDRESS, artifactId: "shot-still/SH02/1" })).toBeNull();
+   if (finished.outcome.outcome !== "failed" || finished.outcome.operationId === null) throw new Error("missing paid operation");
+   const operation = await db.get<ProviderOperation>(hostedOperationPath(ADDRESS.accountId, finished.outcome.operationId));
+   if (operation === null) throw new Error("missing operation");
+   const receipt = await readStudioOperationResult(db, ADDRESS, operation);
+   expect(operation).toMatchObject({ state: "result_ready", resultDigest: receipt?.digest });
+   expect(receipt).toMatchObject({ operationId: operation.id, actionId: queued.actionId, requestDigest: operation.requestDigest, dispatchNonce: operation.dispatchNonce });
+   expect((await new BudgetRepository(db, ADDRESS.accountId).getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBeGreaterThan(0);
+  });
+ }
 });
