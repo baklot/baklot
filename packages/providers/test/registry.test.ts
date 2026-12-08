@@ -31,7 +31,7 @@ describe("ProviderRegistry", () => {
     expect(registry.hasVideoModel("pexels/stock")).toBe(true);
     expect(registry.hasVideoModel("veo-2.0-generate-001")).toBe(true);
     expect(registry.hasVideoModel("veo-3.0-generate-preview")).toBe(true);
-    expect(registry.hasVideoModel("kling-3.0/video")).toBe(true);
+    expect(registry.hasVideoModel("kling-3.0/video")).toBe(false);
     expect(registry.hasVideoModel("fal-ai/ltx-video")).toBe(true);
     expect(registry.hasVideoModel("fal-ai/luma-dream-machine/image-to-video")).toBe(true);
     expect(registry.hasVideoModel("fal-ai/fast-svd/text-to-video")).toBe(true);

@@ -51,6 +51,7 @@ import {
 } from "./kie.ts";
 import {
   KieKlingElementsGenerator,
+  KLING_MODEL,
   KLING_VIDEO_DESCRIPTOR,
 } from "./kie-kling-elements.ts";
 import { KieTemporaryAssetHost } from "./kie-upload.ts";
@@ -567,7 +568,7 @@ class LazyKlingElementsVideoGenerator implements VideoGenerator {
   readonly id = "kie-kling-elements";
   readonly models = KLING_VIDEO_DESCRIPTOR.models;
   private delegate: VideoGenerator | null = null;
-  constructor(private readonly uploadPath: string | undefined) {}
+  constructor(private readonly uploadPath: string) {}
 
   maxShotSeconds(_model: string): number {
     return 15;
@@ -575,7 +576,6 @@ class LazyKlingElementsVideoGenerator implements VideoGenerator {
 
   async submit(model: string, req: Parameters<VideoGenerator["submit"]>[1], idempotencyKey: string) {
     if (!this.delegate) {
-      if (!this.uploadPath) throw new Error("Kie upload path is not configured");
       const host = new KieTemporaryAssetHost({ uploadPath: this.uploadPath });
       const store = new FileSystemArtifactStore(process.cwd());
       this.delegate = new KieKlingElementsGenerator({ host, store });
@@ -585,7 +585,6 @@ class LazyKlingElementsVideoGenerator implements VideoGenerator {
 
   async poll(providerJobId: string) {
     if (!this.delegate) {
-      if (!this.uploadPath) throw new Error("Kie upload path is not configured");
       const host = new KieTemporaryAssetHost({ uploadPath: this.uploadPath });
       const store = new FileSystemArtifactStore(process.cwd());
       this.delegate = new KieKlingElementsGenerator({ host, store });
@@ -618,8 +617,19 @@ export function createDefaultRegistry(defaults: RegistryDefaults = {}): Provider
   registry.registerDescriptor(ATLAS_VIDEO_DESCRIPTOR);
   // Oxen uses the same account-scoped executor shape; its descriptor lists only models with a documented first frame.
   registry.registerDescriptor(createOxenVideoDescriptor(defaults.oxenFacts ?? []));
-  registry.registerProvider(KIE_VIDEO_DESCRIPTOR, new KieVideoGenerator());
-  registry.registerProvider(KLING_VIDEO_DESCRIPTOR, new LazyKlingElementsVideoGenerator(defaults.kieUploadPath));
+  // The generic adapter supports this model with an explicit asset resolver, but
+  // the standalone registry supplies none. Only the Elements route can serve it.
+  registry.registerProvider({
+    ...KIE_VIDEO_DESCRIPTOR,
+    models: KIE_VIDEO_DESCRIPTOR.models.filter((model) => model !== KLING_MODEL),
+    modelCapabilities: Object.fromEntries(
+      Object.entries(KIE_VIDEO_DESCRIPTOR.modelCapabilities ?? {}).filter(([model]) => model !== KLING_MODEL)
+    ),
+  }, new KieVideoGenerator());
+  const kieUploadPath = defaults.kieUploadPath?.trim();
+  if (kieUploadPath) {
+    registry.registerProvider(KLING_VIDEO_DESCRIPTOR, new LazyKlingElementsVideoGenerator(kieUploadPath));
+  }
   registry.registerProvider(PEXELS_VIDEO_DESCRIPTOR, new PexelsVideoGenerator());
   registry.registerProvider(GEMINI_VIDEO_DESCRIPTOR, new GeminiVideoGenerator());
   registry.registerProvider(FAL_VIDEO_DESCRIPTOR, new FalVideoGenerator());

@@ -8,6 +8,24 @@ import {
 describe("Video Capabilities and Refusals", () => {
   const registry = createDefaultRegistry();
 
+  it("exposes Kling Elements only with a nonblank upload path, without a generic fallback", () => {
+    for (const defaults of [{}, { kieUploadPath: "" }, { kieUploadPath: " \t " }]) {
+      const unconfigured = createDefaultRegistry(defaults);
+      expect(unconfigured.hasVideoModel("kling-3.0/video")).toBe(false);
+      expect(unconfigured.listVideoModels()).not.toContain("kling-3.0/video");
+      expect(unconfigured.getProviderForModel("kling-3.0/video")).toBeUndefined();
+      expect(unconfigured.getProvider("kie-video")?.models).not.toContain("kling-3.0/video");
+      expect(() => unconfigured.getVideoGenerator("kling-3.0/video")).toThrow(ModelUnavailableError);
+      expect(unconfigured.getVideoGenerator("wan/2-5-text-to-video").id).toBe("kie-video");
+    }
+
+    const configured = createDefaultRegistry({ kieUploadPath: "uploads" });
+    expect(configured.hasVideoModel("kling-3.0/video")).toBe(true);
+    expect(configured.listVideoModels()).toContain("kling-3.0/video");
+    expect(configured.getProviderForModel("kling-3.0/video")?.id).toBe("kie-kling-elements");
+    expect(configured.getVideoGenerator("kling-3.0/video").id).toBe("kie-kling-elements");
+  });
+
   it("refuses a shot requiring start plus end frame conditioning against a model that does not declare it, refused by name before spend", () => {
     const shotWithEndFrame = {
       id: "shot-endframe-refused",
