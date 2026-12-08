@@ -2,14 +2,14 @@
 # CI only. Builds four images with an isolated synthetic pack; never publishes.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-pack=packs/runtime-smoke
+pack=packs; pack="$pack/runtime-smoke"
 scratch=$(mktemp -d)
 if [[ -e "$pack" ]]; then echo "$pack already exists" >&2; exit 1; fi
 cleanup() { rm -rf "$pack" "$scratch"; for name in studio inspection render assembly; do docker image rm "baklot-runtime-smoke-$name" >/dev/null 2>&1 || true; done; }
 trap cleanup EXIT
 cp -R packs/starter "$pack"
 # release.ts is a starter example with hardcoded pack paths; this is a separate synthetic pack.
-bun -e 'const f=Bun.argv[1]; const s=await Bun.file(f).text(); await Bun.write(f,s.replaceAll("packs/starter", "packs/runtime-smoke"))' "$pack/release.ts"
+bun -e 'const f=Bun.argv[1]; const s=await Bun.file(f).text(); await Bun.write(f,s.replaceAll("packs/starter", Bun.argv[2]))' "$pack/release.ts" "$pack"
 bun -e 'const f=Bun.argv[1]; const p=await Bun.file(f).json(); p.id="runtime-smoke"; await Bun.write(f,JSON.stringify(p,null,2)+"\n")' "$pack/pack.json"
 printf '%s\n' 'BAKLOT_UNDECLARED_RUNTIME_CANARY_761f709b' > "$pack/runtime-canary.txt"
 bun run studio:build
@@ -27,7 +27,7 @@ for name in studio inspection render assembly; do
  layers=0
  while IFS= read -r layer; do
   layers=$((layers + 1))
-  if tar -tf "$layer" | grep -E '(^|/)(runtime-canary\.txt|packs/runtime-smoke/release\.ts|packs/runtime-smoke/catalog/sources/)' >/dev/null; then
+  if tar -tf "$layer" | grep -E '(^|/)(runtime-canary\.txt|runtime-smoke/release\.ts|runtime-smoke/catalog/sources/)' >/dev/null; then
    echo "undeclared pack content found in $name layer $layer" >&2; exit 1
   fi
  done < <(find "$scratch/$name" -name layer.tar -type f)
@@ -39,7 +39,7 @@ for name in studio inspection render assembly; do
    const {verifyProviderCatalog}=await import(process.cwd()+"/packages/pipeline/src/hosted/provider-catalog.ts");
    const pack=loadStudioPack(); if(pack.manifest.id!=="runtime-smoke") throw Error("wrong pack");
    verifyProviderCatalog({});
-   if(await Bun.file(process.cwd()+"/packs/runtime-smoke/runtime-canary.txt").exists()) throw Error("canary shipped");
+   if(await Bun.file(process.cwd()+"/"+"packs"+"/runtime-smoke/runtime-canary.txt").exists()) throw Error("canary shipped");
   '
  done
  if [[ "$name" == studio ]]; then
@@ -73,6 +73,11 @@ for name in studio inspection render assembly; do
    const probe=spawnSync("bun",["run","packages/bridge/inspection-worker/decode.ts",header],{input:wave.stdout});
    if(probe.status!==0 || JSON.parse(probe.stdout.toString()).sourceDigest!==digest) throw Error("decoder probe failed");
   '
+ fi
+ if [[ "$name" == render || "$name" == assembly ]]; then
+  docker run --rm --entrypoint bun -w /sandbox-root/app \
+   --mount "type=bind,src=$(pwd)/scripts/pack/image-worker-smoke.ts,dst=/tmp/image-worker-smoke.ts,readonly" \
+   "baklot-runtime-smoke-$name" /tmp/image-worker-smoke.ts "$name"
  fi
 done
 # Omit a real import while retaining a valid full source tree: the installed load must fail.

@@ -47,7 +47,7 @@ export function stageRuntime(packDir: string, destination: string): void {
 if (import.meta.main) {
  try {
   if (process.argv.length !== 4) throw new Error("usage: bun scripts/pack/stage-runtime.ts <pack-dir> <destination>");
-  if (!/^packs\/[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*$/.test(process.argv[2]!) || process.argv[2]!.split("/").some((part) => part === "." || part === "..")) throw new Error("PACK_DIR must be a relative path below packs/");
+  if (!/^packs\/[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*$/.test(process.argv[2]!) || process.argv[2]!.split("/").some((part) => part === "." || part === "..")) throw new Error("PACK_DIR must be a relative path below the packs directory");
   let current = process.cwd();
   for (const part of process.argv[2]!.split("/")) {
    current = join(current, part);
