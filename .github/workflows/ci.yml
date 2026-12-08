@@ -170,6 +170,8 @@ jobs:
           for file in apps/studio/Dockerfile packages/bridge/inspection-worker.Dockerfile packages/bridge/render-worker.Dockerfile packages/bridge/assembly-worker.Dockerfile packages/bridge/media-fetch-broker/Dockerfile; do
             STOOP_FULL=1 stoop run -- docker build -f "$file" .
           done
+      # Exercise the installed pack and worker paths; Docker's image cache is not a proof.
+      - run: STOOP_FULL=1 stoop run --allow-network -- bash scripts/pack/test-images.sh
   verify:
     if: always()
     needs: [boundary, workflow-lint, typecheck, test, pack-verify, path, images]
