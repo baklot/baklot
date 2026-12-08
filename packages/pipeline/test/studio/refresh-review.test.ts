@@ -246,14 +246,42 @@ test("[R4-1] a deploy that lands between the engine's last check and the request
 
 test("[R4-1] a deploy that lands after the request started lets it finish, records nothing, and does not leave the claim held", async () => {
  const { db, runtime, release } = await stale(port().port);
- await deploy(db, "101");
- const gate = admittingPort(db, async () => undefined, async () => { await deploy(db, "102"); });
- const outcome: unknown = await refreshStudioChecks(as(db, "101"), ADDRESS, { ...runtime, measure: gate.port, rolloutFence: fenceOf(db, "101"), releaseDb: db }).then(() => null, (error: unknown) => error);
- // The request was admitted while the process was current, so it ran; its finish is refused and its result is never recorded.
- expect(gate.calls.length).toBe(2);
- expect(outcome).toBeInstanceOf(StudioRefreshSuperseded);
- expect(await stillEvidenceOf(db, release)).toEqual([]);
- const left = await gateActionsOf(db);
- expect(left).toHaveLength(1);
- expect(left[0]).toMatchObject({ status: "pending", owner: null, claimId: null });
+ const registry = STUDIO_INSTRUMENTS() as Record<string, StudioMediaInstrumentEntry>;
+ const original = registry["still-decode-dimensions"];
+ if (original === undefined || original.kind !== "media") throw new Error("fixture requires the free still instrument");
+ // Give the free instrument two real subjects, as an instrument with multiple recordings would have.
+ registry["still-decode-dimensions"] = { ...original, subject: (state, unit) => {
+  const subjects = original.subject(state, unit);
+  return "unavailable" in subjects ? subjects : { subjects: [...subjects.subjects, ...subjects.subjects] };
+ } };
+ const finish = Promise.withResolvers<void>();
+ try {
+  await deploy(db, "101");
+  const bothAdmitted = Promise.withResolvers<void>();
+  let finished = 0;
+  const gate = admittingPort(db, async () => undefined, async () => {
+   if (gate.calls.length === 2) bothAdmitted.resolve();
+   await finish.promise;
+   finished++;
+  });
+  const refreshing = refreshStudioChecks(as(db, "101"), ADDRESS, { ...runtime, measure: gate.port, rolloutFence: fenceOf(db, "101"), releaseDb: db }).then(() => null, (error: unknown) => error);
+  // Both requests must have passed admission while this generation is current.
+  const admission = await Promise.race([bothAdmitted.promise.then(() => true), refreshing.then(() => false)]);
+  expect(admission).toBe(true);
+  expect(gate.calls).toHaveLength(2);
+  await deploy(db, "102");
+  finish.resolve();
+  const outcome: unknown = await refreshing;
+  // Both admitted requests finished; no other request started after the deploy.
+  expect(finished).toBe(2);
+  expect(gate.calls).toHaveLength(2);
+  expect(outcome).toBeInstanceOf(StudioRefreshSuperseded);
+  expect(await stillEvidenceOf(db, release)).toEqual([]);
+  const left = await gateActionsOf(db);
+  expect(left).toHaveLength(1);
+  expect(left[0]).toMatchObject({ status: "pending", owner: null, claimId: null });
+ } finally {
+  finish.resolve();
+  registry["still-decode-dimensions"] = original;
+ }
 }, 240_000);
