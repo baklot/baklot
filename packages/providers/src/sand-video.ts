@@ -12,6 +12,11 @@ export interface SandVideoConfig {
   readonly transport?: SandTransport;
 }
 
+export interface SandVideoPrepareConfig {
+  readonly credentialMode: "prepare";
+  readonly resolveAssetUrl: (digest: string) => Promise<string>;
+}
+
 export type SandVideoResult =
   | { readonly kind: "pending" }
   | { readonly kind: "failed"; readonly reason: string; readonly retryable: false }
@@ -21,9 +26,9 @@ export type SandVideoResult =
 export class SandVideoGenerator {
   readonly id = "sand-video";
   readonly models = [SAND_MAGI_2] as const;
-  private readonly client: SandClient;
-  constructor(private readonly config: SandVideoConfig) {
-    this.client = new SandClient(config.apiKey, config.fetchFn, config.transport);
+  private readonly client: SandClient | null;
+  constructor(private readonly config: SandVideoConfig | SandVideoPrepareConfig) {
+    this.client = "credentialMode" in config ? null : new SandClient(config.apiKey, config.fetchFn, config.transport);
   }
 
   maxShotSeconds(model: string): number {
@@ -59,11 +64,13 @@ export class SandVideoGenerator {
   }
 
   async submit(model: string, req: GenerationRequest): Promise<Submission> {
+    if (this.client === null) throw new SandError(401, "MISSING_KEY", "Sand API key is required");
     const body = await this.prepareSubmission(model, req);
     return { providerJobId: await this.client.create(body), maxCents: null };
   }
 
   async poll(id: string): Promise<SandVideoResult> {
+    if (this.client === null || "credentialMode" in this.config) throw new SandError(401, "MISSING_KEY", "Sand API key is required");
     const task = await this.client.get(id);
     if (task.status === "queued" || task.status === "running") return { kind: "pending" };
     if ("code" in task) return { kind: "failed", reason: `${task.code}: ${task.message}`, retryable: false };

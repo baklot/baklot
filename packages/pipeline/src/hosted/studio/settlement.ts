@@ -229,6 +229,7 @@ export async function readStudioSettlementHold(reader: Pick<StateDatabase, "get"
   try { return studioDigest(evidence) === hold.evidenceDigest ? hold : null; } catch { return null; }
  }
  if ((METERED_KINDS[operation.endpointId ?? ""] === "atlas-prediction-price-v1" && hold.reason === "unreported") ||
+  (operation.provider === "sand" && operation.endpointId === "sand.video" && hold.reason === "unreported") ||
   ((operation.endpointId === "kie.video" || operation.endpointId === "kie.music") && (hold.reason === "unreported" || hold.reason === "unrated"))) {
   return await verifiedPollEvidence(reader, accountId, operation, hold.evidenceDigest) === null ? null : hold;
  }
@@ -746,7 +747,7 @@ export async function settleStudioOperation(db: StateDatabase, address: { readon
   }
   return { status: "waiting", operationId: operation.id, reason: result.reason };
  }
- if (METERED_KINDS[endpointId] === undefined && endpointId !== "oxen.video" && endpointId !== "elevenlabs.sfx") return { status: "waiting", operationId: operation.id, reason: "no metered price for this endpoint: needs an operator attestation" };
+ if (METERED_KINDS[endpointId] === undefined && endpointId !== "oxen.video" && endpointId !== "sand.video" && endpointId !== "elevenlabs.sfx") return { status: "waiting", operationId: operation.id, reason: "no metered price for this endpoint: needs an operator attestation" };
  return settleMetered(db, address, operation, options);
 }
 
@@ -801,7 +802,8 @@ async function settleMetered(db: StateDatabase, address: { readonly accountId: s
   (endpointId === "elevenlabs.tts" && isObject(response) && isObject(response["headers"]) && response["headers"]["character-cost"] === undefined) ||
   ((endpointId === "kie.video" || endpointId === "kie.music") && data?.["state"] === "success" && data["taskId"] === operation.providerJobId && data["creditsConsumed"] == null) ||
   (endpointId.startsWith("atlas.") && data?.["status"] === "completed" && data["id"] === operation.providerJobId) ||
-  (endpointId === "oxen.video" && isObject(response) && response["status"] === "succeeded" && response["generation_id"] === operation.providerJobId);
+  (endpointId === "oxen.video" && isObject(response) && response["status"] === "succeeded" && response["generation_id"] === operation.providerJobId) ||
+  (endpointId === "sand.video" && operation.provider === "sand" && isObject(response) && response["status"] === "succeeded" && (response["id"] === undefined || response["id"] === operation.providerJobId));
  if (unreported) {
   await markCostHold(db, accountId, operation, "unreported", evidenceDigest, sync ? "sync" : "poll");
   return waiting(endpointId === "oxen.video" || endpointId === "elevenlabs.sfx" ? "no metered price for this endpoint: needs an operator attestation" : "the completed response reports no metered price");

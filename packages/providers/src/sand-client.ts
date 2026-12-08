@@ -49,7 +49,12 @@ export class SandClient {
 
   /** Creation is non-idempotent. A failed or lost response must never be retried implicitly. */
   async create(input: SandCreate): Promise<string> {
-    const result = await this.request(SAND_TASKS_URL, "POST", JSON.stringify(input));
+    return this.createPrepared(JSON.stringify(input));
+  }
+
+  /** Submit the exact bytes admitted by the hosted operation. */
+  async createPrepared(body: string): Promise<string> {
+    const result = await this.request(SAND_TASKS_URL, "POST", body);
     if (typeof result.id !== "string" || !result.id) throw new SandError(502, "INVALID_ID", "Sand create response did not contain an ID");
     return result.id;
   }
@@ -57,6 +62,7 @@ export class SandClient {
   async get(id: string): Promise<SandTask> {
     if (!id) throw new SandError(400, "INVALID_ID", "Sand task ID is required");
     const result = await this.request(`${SAND_TASKS_URL}/${encodeURIComponent(id)}`, "GET");
+    if (result.id !== undefined && result.id !== id) throw new SandError(502, "INVALID_ID", "Sand returned a different task ID");
     if (result.status === "queued" || result.status === "running") return { status: result.status };
     if (result.status === "succeeded") {
       const content = result.content && typeof result.content === "object" ? result.content as Record<string, unknown> : {};

@@ -651,7 +651,7 @@ export function studioMediaRuntimeOf(
  const still = createStudioStillTransport({ fal: { credentialMode: "hosted", fetch: deps.vendorFetch }, atlas: { credentialMode: "hosted", fetch: deps.vendorFetch } });
  function videoFor(route: StudioMediaRoute, reuseLegacyBinding = false): StudioMediaTransport {
   return createStudioVideoTransport({
-   kie: {}, atlas: { fetch: deps.vendorFetch },
+   kie: {}, atlas: { fetch: deps.vendorFetch }, sand: { fetch: deps.vendorFetch },
    async publishStartFrame(startFrame) {
     if (claim === undefined) throw new StateConflict("a video start frame needs its own claimed action");
     const policy = studioProviderInputPolicy(deps, db, address, actionId, owner, route, clock, skew);
@@ -695,11 +695,13 @@ export function studioMediaRuntimeOf(
    const directAudio = DIRECT_AUDIO_ENDPOINTS[route.endpointId] === true;
    if (directAudio && context !== undefined && (spool === undefined || spool.released)) throw new StateConflict("Direct audio spool was not reserved");
    const hold = studioRouteHold({ provider: request.provider, model: request.model, operationClass: request.operationClass }, route.endpointId);
-   if (hold !== null) throw Object.assign(new StudioAdmissionHeld("route_unavailable", hold.sentence), { routeHoldKind: hold.kind });
+   if (hold !== null && !(request.provider === "sand" && context?.admittedTransportDigest !== undefined)) throw Object.assign(new StudioAdmissionHeld("route_unavailable", hold.sentence), { routeHoldKind: hold.kind });
    return routed.prepare(request, context);
   },
   async send(prepared, context) {
    if (context === undefined) throw new StateConflict("a provider send requires its claimed operation");
+   const operation = context.operation;
+   if (operation.provider === "sand" && studioRouteHold(operation, operation.endpointId) !== null) throw new StateConflict("the Sand pilot is held");
    return routed.send(prepared, context);
   },
   async poll(context) {

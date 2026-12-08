@@ -52,6 +52,7 @@ import { bindStudioMediaFetch, checkedStudioSpooledFile, type StudioMediaFetchBi
 import { readStudioPolicy } from "./production.ts";
 import { publishStudioProviderInput, type StudioArtifactSigner } from "./provider-asset.ts";
 import { captureStudioSynchronousReceipt, recordStudioCapturedProviderFailure, type UnverifiedHoldRoute } from "./settlement.ts";
+import { STUDIO_POLL_UNUSABLE_LIMIT_MS } from "./poll-limits.ts";
 import { markStudioOpenWork, prepareStudioOpenWork } from "./open-work-index.ts";
 import { readStageCalls, readStageCallsHead, readStageSourceFence, stageCallState } from "./stage-calls.ts";
 import { armStudioActionAfterWork, studioActionAdmitted } from "./work-index.ts";
@@ -1110,7 +1111,6 @@ async function resumeResult(db: StateDatabase, address: StudioAddress, lease: Le
  * Atlas answers are not marked yet, so Atlas unusable answers retry without a hold.
  * An answer that parses but has no usable output (no media URL, an unapproved host, a failed download) is not marked either, so it retries without a hold.
  */
-export const STUDIO_POLL_UNUSABLE_LIMIT_MS = 6 * 60 * 60 * 1000;
 
 interface StudioMediaPollState {
  readonly format: "studio-media-poll-v1";

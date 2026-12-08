@@ -12,8 +12,9 @@ export interface ProviderPollEvidence {
 }
 
 /** Outbox operations (no endpointId) keep the KIE pair they always had. A studio operation names its endpoint (L42, L46). */
-const STUDIO_POLL_EVIDENCE_ENDPOINTS: readonly string[] = ["kie.video", "kie.music", "atlas.image", "atlas.video", "atlas.audio", "atlas.3d", "oxen.video", "fal.queue"];
+const STUDIO_POLL_EVIDENCE_ENDPOINTS: readonly string[] = ["kie.video", "kie.music", "atlas.image", "atlas.video", "atlas.audio", "atlas.3d", "oxen.video", "sand.video", "fal.queue"];
 function pollEvidenceEndpoint(operation: ProviderOperation): boolean {
+ if (operation.endpointId === "sand.video") return operation.provider === "sand" && operation.operationClass === "shot-video" && operation.model === "magi-2";
  if (operation.endpointId === "fal.queue") return operation.provider === "fal" && (operation.operationClass === "still-edit" || operation.operationClass === "model-3d");
  return operation.endpointId === undefined ? ["kie.video", "kie.music"].includes(operation.provider) : STUDIO_POLL_EVIDENCE_ENDPOINTS.includes(operation.endpointId);
 }

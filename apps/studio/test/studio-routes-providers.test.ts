@@ -12,7 +12,7 @@ import { hostedActionPath, hostedProductionPath, type Action, type Lease } from 
 import { loadProviderCatalog } from "../../../packages/pipeline/src/hosted/provider-catalog.ts";
 import { captureProviderPollEvidence } from "../../../packages/pipeline/src/hosted/provider-poll-evidence.ts";
 import type { StudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
-import { STUDIO_POLL_UNUSABLE_LIMIT_MS } from "../../../packages/pipeline/src/hosted/studio/media-jobs.ts";
+import { STUDIO_POLL_UNUSABLE_LIMIT_MS } from "../../../packages/pipeline/src/hosted/studio/poll-limits.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
 import { planStudioInvitation, studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { studioInvitationPath, studioMemberIndexPath } from "../../../packages/pipeline/src/hosted/studio/access.ts";

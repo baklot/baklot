@@ -16,7 +16,7 @@ import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/stu
 import { studioDigest, studioPolicyPath } from "../../src/hosted/studio/contract.ts";
 import { studioModelUsageEvidencePath, STUDIO_SETTLEMENT_HOLD_LINES } from "../../src/hosted/studio/settlement.ts";
 import { unverifiedWriteOffHold } from "../../src/hosted/studio/unverified-write-off.ts";
-import { STUDIO_POLL_UNUSABLE_LIMIT_MS } from "../../src/hosted/studio/media-jobs.ts";
+import { STUDIO_POLL_UNUSABLE_LIMIT_MS } from "../../src/hosted/studio/poll-limits.ts";
 import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";

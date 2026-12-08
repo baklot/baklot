@@ -43,7 +43,8 @@ import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.
 import { AUDIO_UNIT, CUT_UNIT, INTENT_UNIT, shotUnit, STUDIO_UNIT_GATES, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioReviewHeadPath, type StudioInputRef, type StudioMediaRequest, type StudioMediaRequestDraft, type StudioMediaTransport, type StudioQuoteSource, type StudioRunValue } from "../../src/hosted/studio/contract.ts";
 import { studioLibraryAddress, ensureStudioLibrary } from "../../src/hosted/studio/library.ts";
 import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../src/hosted/studio/media-fetch.ts";
-import { advanceStudioMediaJob, cancelStudioMediaJob, enqueueStudioMediaJob as enqueueUnfundedMediaJob, readStudioMediaJob, STUDIO_POLL_UNUSABLE_LIMIT_MS, studioMediaJobIdentity, type StudioMediaJobInput, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
+import { advanceStudioMediaJob, cancelStudioMediaJob, enqueueStudioMediaJob as enqueueUnfundedMediaJob, readStudioMediaJob, studioMediaJobIdentity, type StudioMediaJobInput, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
+import { STUDIO_POLL_UNUSABLE_LIMIT_MS } from "../../src/hosted/studio/poll-limits.ts";
 import { STUDIO_GREENLIGHT_HELD_DETAIL } from "../../src/hosted/studio/animatic-greenlight.ts";
 import { newStudioCallBudget, readStudioCallBudget, studioCallBudgetId, studioCallBudgetPath, type StudioCallBudget } from "../../src/hosted/studio/call-budget.ts";
 import { studioProviderInputHasRecording } from "../../src/hosted/studio/audio/consent.ts";

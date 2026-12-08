@@ -14,9 +14,12 @@ import type { GenerationRequest } from "../../../core/src/ports.ts";
 import { atlasRequestShape } from "../../../core/src/atlas-request-shape.ts";
 import { KIE_SHOT_VIDEO_MODEL, kieRequestShape } from "../../../core/src/kie-request-shape.ts";
 import { oxenRequestShape, oxenResolutionOf } from "../../../core/src/oxen-request-shape.ts";
+import { sandRequestShape } from "../../../core/src/sand-request-shape.ts";
+import type { CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
 import { studioShotExtraField } from "../../../core/src/studio-generation-fields.ts";
 import { operationTransportDigest, type OperationTransport } from "../../../pipeline/src/hosted/operation-state.ts";
 import { loadStudioPack } from "../../../pipeline/src/hosted/studio/pack/load.ts";
+import { loadProviderCatalog } from "../../../pipeline/src/hosted/provider-catalog.ts";
 import type {
   StudioGenerationRequest,
   StudioMediaTransport,
@@ -38,6 +41,8 @@ import {
 } from "../../../providers/src/kie.ts";
 import { OXEN_POLL_ENDPOINT, OXEN_VIDEO_ENDPOINT } from "../../../providers/src/oxen-client.ts";
 import { OxenVideoGenerator, type PreparedOxenRequest } from "../../../providers/src/oxen-video.ts";
+import { SandClient, SAND_TASKS_URL } from "../../../providers/src/sand-client.ts";
+import { SAND_MAGI_2, SandVideoGenerator } from "../../../providers/src/sand-video.ts";
 import { responseContainsCredential } from "../../../core/src/secret-scan.ts";
 
 /** The one KIE model with a sourced first-frame fact (kie.json, kling-3.0/video). Its first frame is `image_urls[0]`. */
@@ -57,6 +62,8 @@ export interface StudioVideoTransportOptions {
   readonly atlas?: { readonly baseUrl?: string; readonly fetch?: FetchFn | undefined } | undefined;
   /** Routes the Oxen models. `targetRepo` names the repository the generations are queued into. */
   readonly oxen?: { readonly targetRepo: string; readonly targetNamespace?: string; readonly fetch?: FetchFn | undefined } | undefined;
+  /** Sand remains held by the host until its pilot and output policy are authorized. */
+  readonly sand?: { readonly fetch?: FetchFn | undefined; readonly catalog?: () => CatalogEntry | null } | undefined;
   /**
    * Publishes the take's approved still behind the URL its model reads (L49). The process runs it under the take's claim
    * and signs once per action and digest. The transport takes the URL from here and from nowhere else.
@@ -72,11 +79,14 @@ export class StudioVideoRefused extends Error {
   }
 }
 
-/** What prepare hands to send: the provider, the model and the adapter's own prepared request, typed by its provider. */
+type PreparedSandRequest = { readonly endpointId: "sand.video"; readonly url: string; readonly method: "POST"; readonly body: string };
+
+/** What prepare hands to send, typed by provider. */
 type VideoHandle =
   | { readonly provider: "kie"; readonly model: string; readonly prepared: PreparedKieVideoRequest }
   | { readonly provider: "atlasCloud"; readonly model: string; readonly prepared: PreparedProviderRequest }
-  | { readonly provider: "oxen"; readonly model: string; readonly prepared: PreparedOxenRequest };
+  | { readonly provider: "oxen"; readonly model: string; readonly prepared: PreparedOxenRequest }
+  | { readonly provider: "sand"; readonly model: string; readonly prepared: PreparedSandRequest };
 
 /** One poll read as the adapters report it. */
 type PollOutcome =
@@ -92,6 +102,7 @@ export function startFramePlacement(provider: string, model: string): string | n
   if (provider === "kie" && model === KIE_START_FRAME_MODEL) return "image_urls";
   if (provider === "atlasCloud" && model === ATLAS_KLING_IMAGE) return "image";
   if (provider === "oxen" && loadStudioPack().code.providerData.oxen.some((fact) => fact.id === model)) return "input_image";
+  if (provider === "sand" && model === SAND_MAGI_2) return "content.image_url.first_frame";
   return null;
 }
 
@@ -101,8 +112,10 @@ export function createStudioVideoTransport(options: StudioVideoTransportOptions)
       const startFrame = refuseUnroutable(request, options);
       if (context?.admittedTransportDigest === undefined) {
         const offer = { model: request.model, operationClass: request.operationClass };
+        const sandEntry = request.provider === "sand" ? (options.sand?.catalog?.() ?? loadProviderCatalog().entry("sand", request.model)) : null;
         const shape = request.provider === "kie" ? kieRequestShape(offer, request)
           : request.provider === "atlasCloud" ? atlasRequestShape(offer, request)
+          : request.provider === "sand" ? (sandEntry == null ? { usable: false as const, reason: "videoModel" } : sandRequestShape(sandEntry, request))
           : oxenRequestShape(offer, request, loadStudioPack().code.providerData.oxen);
         if (!shape.usable) throw new StudioVideoRefused(`${request.provider} cannot prepare this take: ${shape.reason}`);
       }
@@ -126,6 +139,12 @@ export function createStudioVideoTransport(options: StudioVideoTransportOptions)
         prepared.transport.url !== handle.prepared.url || prepared.transport.method !== handle.prepared.method ||
         prepared.transport.bodyDigest !== digestOf(handle.prepared.body))) {
         throw new StudioVideoRefused("the Oxen operation does not match its prepared transport");
+      }
+      if (handle.provider === "sand" && (context.operation.provider !== "sand" || context.operation.endpointId !== "sand.video" ||
+        context.operation.model !== handle.model || prepared.transport.endpointId !== handle.prepared.endpointId ||
+        prepared.transport.url !== handle.prepared.url || prepared.transport.method !== handle.prepared.method ||
+        prepared.transport.bodyDigest !== digestOf(handle.prepared.body))) {
+        throw new StudioVideoRefused("the Sand operation does not match its prepared transport");
       }
       return sendVideo(handle, context, options);
     },
@@ -215,6 +234,7 @@ function refuseUnroutable(request: StudioGenerationRequest, options: StudioVideo
   if (request.provider === "kie" && options.kie === undefined) throw new StudioVideoRefused("kie has no configuration in this video transport");
   if (request.provider === "atlasCloud" && options.atlas === undefined) throw new StudioVideoRefused("atlasCloud has no configuration in this video transport");
   if (request.provider === "oxen" && options.oxen === undefined) throw new StudioVideoRefused("oxen has no configuration in this video transport");
+  if (request.provider === "sand" && options.sand === undefined) throw new StudioVideoRefused("sand has no configuration in this video transport");
   if (request.frames === null || request.fps === null) throw new StudioVideoRefused("a take needs its frame count and frame rate");
   return startFrame;
 }
@@ -243,6 +263,11 @@ async function prepareVideo(request: StudioGenerationRequest, startFrame: Studio
     });
     const prepared = await generator.prepareSubmission(request.model, generationRequest(request, startFrame, { aspect_ratio: request.aspect, sound }, legacy));
     return wrap({ provider: "atlasCloud", model: request.model, prepared });
+  }
+  if (request.provider === "sand") {
+    const generator = new SandVideoGenerator({ credentialMode: "prepare", resolveAssetUrl });
+    const body = await generator.prepareSubmission(request.model, generationRequest(request, startFrame, { generate_audio: false }, legacy));
+    return wrap({ provider: "sand", model: request.model, prepared: { endpointId: "sand.video", url: SAND_TASKS_URL, method: "POST", body: JSON.stringify(body) } });
   }
   const oxen = options.oxen;
   if (oxen === undefined) throw new StudioVideoRefused("oxen has no configuration in this video transport");
@@ -346,6 +371,11 @@ async function sendVideo(handle: VideoHandle, context: StudioSendContext, option
         throw new StudioVideoRefused("Oxen submission outcome is unknown.");
       }
     }
+    case "sand": {
+      if (options.sand === undefined) throw new StudioVideoRefused("sand has no configuration in this video transport");
+      const client = new SandClient(context.apiKey, safeProviderFetch(options.sand.fetch, context.apiKey));
+      return submitted(async () => ({ providerJobId: await client.createPrepared(handle.prepared.body) }), context.apiKey);
+    }
   }
 }
 
@@ -414,6 +444,19 @@ async function pollVideo(context: StudioSendContext & { readonly providerJobId: 
       return settle(outcome, tap.evidence());
     } catch {
       throw new StudioVideoRefused("Oxen poll could not be read safely.");
+    }
+  }
+  if (context.operation.provider === "sand" && endpoint === "sand.video" && options.sand !== undefined) {
+    if (context.operation.model !== SAND_MAGI_2 || context.operation.providerJobId !== context.providerJobId) throw new StudioVideoRefused("the poll does not match the acknowledged Sand job");
+    const tap = evidenceTap(options.sand.fetch, /\/compatible\/ark\/api\/v3\/contents\/generations\/tasks\//, context.apiKey);
+    const generator = new SandVideoGenerator({
+      apiKey: context.apiKey, resolveAssetUrl: async () => { throw new StudioVideoRefused("poll does not publish inputs"); },
+      downloadMedia: mediaOf(context, "sand.video"), fetchFn: tap.fetch,
+    });
+    try {
+      return settle(await generator.poll(context.providerJobId), tap.evidence());
+    } catch {
+      throw new StudioVideoRefused("The Sand poll could not be read safely.");
     }
   }
   throw new StudioVideoRefused(`no video poll route for ${context.operation.provider} at ${endpoint}`);
@@ -511,7 +554,7 @@ function handleOf(prepared: StudioPreparedTransport): VideoHandle {
   if (typeof handle !== "object" || handle === null || !("provider" in handle) || !("model" in handle) || !("prepared" in handle)) {
     throw new StudioVideoRefused("the prepared transport is not a take this transport prepared");
   }
-  if (handle.provider !== "kie" && handle.provider !== "atlasCloud" && handle.provider !== "oxen") {
+  if (handle.provider !== "kie" && handle.provider !== "atlasCloud" && handle.provider !== "oxen" && handle.provider !== "sand") {
     throw new StudioVideoRefused("the prepared transport is not a take this transport prepared");
   }
   return handle as VideoHandle;

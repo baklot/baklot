@@ -1,6 +1,6 @@
 import type { ProviderOperation } from "../operation-state.ts";
 import type { Action } from "../production-state.ts";
-import { STUDIO_POLL_UNUSABLE_LIMIT_MS } from "./media-jobs.ts";
+import { STUDIO_POLL_UNUSABLE_LIMIT_MS } from "./poll-limits.ts";
 import { unverifiedHoldOf, type UnverifiedHold } from "./settlement.ts";
 
 /**

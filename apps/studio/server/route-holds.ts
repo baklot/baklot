@@ -46,6 +46,14 @@ export function studioRouteHold(binding: HoldBinding, endpointId: string, policy
       sentence: "3D models are held. Nothing was sent or reserved.",
     };
   }
+  // The Sand pilot has no authorized account or verified result host yet.
+  if (binding.provider === "sand" && endpointId === "sand.video") {
+    return {
+      kind: "result_route_unverified",
+      reason: "its pilot and result route are not authorized yet",
+      sentence: STUDIO_ROUTE_HOLD_SENTENCES.result_route_unverified,
+    };
+  }
   const deferred = DEFERRED_ROUTES.find((route) => route.provider === binding.provider && route.endpointId === endpointId);
   if (deferred !== undefined) {
     return {

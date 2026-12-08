@@ -78,7 +78,8 @@
       "launchProviders": [
         "kie",
         "atlasCloud",
-        "oxen"
+        "oxen",
+        "sand"
       ],
       "job": "Shot video from an approved still",
       "sharedLibrary": false,

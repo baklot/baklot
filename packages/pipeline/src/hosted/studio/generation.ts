@@ -35,6 +35,8 @@ import { loadStudioAppliedEscalations } from "./applied-escalations.ts";
 import { studioShotAttempts } from "./attempts.ts";
 import { coverageKey, STUDIO_ACT_USE_FORMAT, studioActCoverage, studioActPaths, studioAttemptHeld, studioPersonsAct, studioRetryNamesHold, type StudioActUseRecord } from "./production-authority.ts";
 import { STUDIO_ROUTE_HOLD_SENTENCES, type StudioVisibleRouteHold } from "./production-words.ts";
+import { STUDIO_POLL_UNUSABLE_LIMIT_MS } from "./poll-limits.ts";
+import type { UnverifiedHoldRoute } from "./settlement.ts";
 import { studioShotWork } from "./production-starts.ts";
 import { StudioCallBudgetExceeded, StudioConfirmedPriceRequired } from "./call-budget.ts";
 import {
@@ -135,7 +137,7 @@ export type StudioGenerationOutcome =
  | { readonly outcome: "result"; readonly artifactId: string; readonly revision: number; readonly digest: string; readonly operationId: string | null }
  | { readonly outcome: "failed"; readonly reason: string; readonly operationId: string | null }
  | { readonly outcome: "not_submitted"; readonly operationId: string | null; readonly reason?: StudioAdmissionHoldReason | "catalog_changed" | "request_changed" | "dispatch_refused" | "admission_refused"; readonly detail?: string; readonly notSubmittedReason?: "catalog_changed" }
- | { readonly outcome: "held"; readonly reason: string; readonly detail: string }
+ | { readonly outcome: "held"; readonly reason: string; readonly detail: string; readonly route?: UnverifiedHoldRoute }
  | { readonly outcome: "waiting_provider"; readonly operationId: string };
 
 export interface StudioGenerationFinished {
@@ -1082,11 +1084,21 @@ async function pollAcknowledged(db: StateDatabase, address: StudioAddress, claim
  const fetchState = { refusal: null } as StudioMediaFetchState;
  const poll = apiKey === null ? null : await pollOnce(db, address, claim, runtime, payload, operation, apiKey, fetchState);
  if (fetchState.refusal !== null) {
-  const outcome: StudioGenerationOutcome = { outcome: "held", reason: "route_unavailable", detail: fetchState.refusal.detail };
+  const outcome: StudioGenerationOutcome = { outcome: "held", reason: "route_unavailable", detail: fetchState.refusal.detail, ...(operation.provider === "sand" ? { route: "B" as const } : {}) };
   return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "held" }, (runtime.clock ?? Date.now)()), outcome);
  }
- if (poll === null || poll.state === "pending") return waitingProvider(db, address, claim, runtime, context, operation.id);
+ if (poll === null || poll.state === "pending") {
+  if (operation.provider === "sand" && operation.createdAtMs !== undefined && (runtime.clock ?? Date.now)() - operation.createdAtMs >= STUDIO_POLL_UNUSABLE_LIMIT_MS) {
+   const outcome: StudioGenerationOutcome = { outcome: "held", reason: "submission_unknown", detail: "The provider did not return a usable result before the poll limit. The reservation remains until the owner resolves it.", route: "C" };
+   return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "held" }, (runtime.clock ?? Date.now)()), outcome);
+  }
+  return waitingProvider(db, address, claim, runtime, context, operation.id);
+ }
  await captureEvidence(db, address, claim, runtime, operation, poll.evidence);
+ if (poll.state === "failed" && operation.provider === "sand") {
+  const outcome: StudioGenerationOutcome = { outcome: "held", reason: "submission_unknown", detail: "The provider reported a terminal failure. The reservation remains until the owner resolves it.", route: "A" };
+  return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "held" }, (runtime.clock ?? Date.now)()), outcome);
+ }
  if (poll.state === "failed") {
   const outcome: StudioGenerationOutcome = { outcome: "failed", reason: poll.reason, operationId: operation.id };
   return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "failed" }, (runtime.clock ?? Date.now)()), outcome, "failed");
