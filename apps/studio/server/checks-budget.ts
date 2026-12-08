@@ -8,6 +8,7 @@ import type { StudioServerDeps } from "./deps.ts";
 import { FormRefused, microsOf, objectOf, stringOf } from "./forms.ts";
 import { studioOwnerActOptions } from "./limits.ts";
 import { createStudioAssertionVerifier, type PasskeyRelyingParty } from "./passkeys.ts";
+import type { LiveSession } from "./session.ts";
 
 const FIELDS: ReadonlySet<string> = new Set(["checksBudgetMicros"]);
 
@@ -21,13 +22,13 @@ export function parseChecksBudgetForm(input: unknown): number {
 }
 
 /** Prepares the passkey challenge that sets the Checks budget. The caller has already confirmed the person may check. */
-export async function prepareChecksBudget(deps: StudioServerDeps, person: StudioPerson, input: unknown, sessionToken?: string): Promise<PreparedOwnerAct> {
+export async function prepareChecksBudget(deps: StudioServerDeps, person: StudioPerson, input: unknown, sessionToken?: string | LiveSession): Promise<PreparedOwnerAct> {
  const limitMicros = parseChecksBudgetForm(input);
  return prepareOwnerAct(deps.db, person.accountId, { actor: person, act: { kind: "set_checks_budget", limitMicros } }, await studioOwnerActOptions(deps, sessionToken));
 }
 
 /** Records the signed challenge: the budget row and the owner act commit together, or not at all. */
-export async function recordChecksBudget(deps: StudioServerDeps, rp: PasskeyRelyingParty, person: StudioPerson, input: unknown, sessionToken?: string): Promise<OwnerActRecord> {
+export async function recordChecksBudget(deps: StudioServerDeps, rp: PasskeyRelyingParty, person: StudioPerson, input: unknown, sessionToken?: string | LiveSession): Promise<OwnerActRecord> {
  const body = objectOf(input, "the Checks budget request");
  const challengeId = stringOf(body.challengeId, "challengeId");
  if (body.response === undefined) throw new FormRefused("invalid_payload", "response is required");

@@ -8,7 +8,7 @@ import { authDatabaseUidMatches } from "./auth-database-uid.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { HttpError } from "./http.ts";
 import { accountPath, digestOf, operatorProofVerified, type StudioAccountRecord } from "./identity.ts";
-import type { StudioSessionRecord } from "./session.ts";
+import { readOwnerSessionFrom, type LiveSession, type StudioSessionRecord } from "./session.ts";
 
 /** The only scope newly granted to an agent. Older grants keep their recorded scope. */
 export const AGENT_SCOPE = "studio:work";
@@ -159,13 +159,13 @@ export type AgentProofGate = { readonly accountEmail: string } | undefined;
  * marker for the configured proof account. Turning the proof off makes the marker unverifiable, so every derived grant ends
  * with it. A grant approved by an ordinary session names no parent and is unaffected.
  */
-async function parentSessionLive(reader: Pick<StateTransaction, "get">, parent: string | undefined, accountId: string, now: number, proof: AgentProofGate, databaseUid: string | undefined): Promise<boolean> {
+async function parentSessionLive(reader: Pick<StateTransaction, "get">, parent: string | undefined, accountId: string, now: number | (() => number), proof: AgentProofGate, databaseUid: string | undefined): Promise<boolean> {
   if (parent === undefined) return true;
   const session = await reader.get<StudioSessionRecord | { readonly revokedAt: number }>(`studioSessions/${parent}`);
   if (session === null || !("accountId" in session) || session.origin !== "operator" || session.accountId !== accountId
-    || now >= session.expiresAt || !authDatabaseUidMatches(databaseUid, session.databaseUid)) return false;
+    || !authDatabaseUidMatches(databaseUid, session.databaseUid)) return false;
   const account = await reader.get<StudioAccountRecord>(accountPath(accountId));
-  return account !== null && operatorProofVerified(proof, account);
+  return account !== null && operatorProofVerified(proof, account) && (typeof now === "function" ? now() : now) < session.expiresAt;
 }
 
 async function ordinaryOwnerLive(reader: Pick<StateTransaction, "get">, accountId: string, admission: AgentOwnerAdmission | undefined, required = false): Promise<boolean> {
@@ -530,16 +530,22 @@ export async function consentView(deps: StudioServerDeps, requestId: string, acc
  * code bound to the challenge; a deny returns access_denied to the registered redirect URI. `proofSession` is the digest of
  * the operator session that decided, when one did: the code, and the grant it becomes, are then bound to that session.
  */
-export async function decideConsent(deps: StudioServerDeps, requestId: string, accountId: string, decision: "allow" | "deny", proofSession?: string): Promise<string> {
-  const now = deps.clock.now();
+export async function decideConsent(deps: StudioServerDeps, requestId: string, accountId: string, decision: "allow" | "deny", proofSession?: string, approver?: LiveSession): Promise<string> {
   return deps.db.transaction(async (tx) => {
-    const record = openRequest(await tx.get<AuthorizationRequestRecord>(requestPath(requestId)), accountId, now, deps.databaseUid);
-    if (decision === "allow" && (deps.databaseUid !== undefined || requiresStrictAdmission(tx))) {
+    const record = openRequest(await tx.get<AuthorizationRequestRecord>(requestPath(requestId)), accountId, deps.clock.now(), deps.databaseUid);
+    const strict = deps.databaseUid !== undefined || requiresStrictAdmission(tx);
+    if (decision === "allow" && strict) {
       const authorized = record.operatorProof === true
-        ? proofSession !== undefined && record.proofSession === proofSession && await parentSessionLive(tx, proofSession, accountId, now, deps.proof, deps.databaseUid)
+        ? proofSession !== undefined && record.proofSession === proofSession && await parentSessionLive(tx, proofSession, accountId, () => deps.clock.now(), deps.proof, deps.databaseUid)
         : proofSession === undefined && await ordinaryOwnerLive(tx, accountId, record.ownerAdmission, true);
       if (!authorized) throw new OAuthRefused("access_denied");
     }
+    if (approver !== undefined && (approver.accountId !== accountId
+      || !await readOwnerSessionFrom(deps, tx, approver, { fresh: decision === "allow" }))) throw new OAuthRefused("access_denied");
+    if (strict && approver === undefined) throw new OAuthRefused("access_denied");
+    const now = deps.clock.now();
+    openRequest(record, accountId, now, deps.databaseUid);
+    if (decision === "allow" && approver !== undefined && !approver.operatorIssued && now >= approver.freshUntil) throw new OAuthRefused("access_denied");
     tx.set<AuthorizationRequestRecord>(requestPath(requestId), { ...record, consumedAt: now });
     if (decision === "deny") return redirectWith(record.redirectUri, { error: "access_denied" }, record.state);
     const code = secret();
@@ -600,16 +606,18 @@ async function exchangeCode(deps: StudioServerDeps, form: URLSearchParams): Prom
   const redirectUri = requiredField(form, "redirect_uri");
   const verifier = requiredField(form, "code_verifier");
   if (!VERIFIER.test(verifier)) throw new OAuthRefused("invalid_request");
-  const now = deps.clock.now();
   const outcome = await deps.db.transaction(async (tx): Promise<TokenOutcome> => {
-    const client = liveClient(await tx.get<AgentClientRecord>(clientPath(clientId)), now);
+    const client = await tx.get<AgentClientRecord>(clientPath(clientId));
     const record = await tx.get<CodeRecord>(codePath(code));
-    if (client === null) return refused("invalid_client");
-    if (record === null || record.clientId !== clientId || record.redirectUri !== redirectUri || record.consumedAt !== null || now >= record.expiresAt
+    if (liveClient(client, deps.clock.now()) === null) return refused("invalid_client");
+    if (record === null || record.clientId !== clientId || record.redirectUri !== redirectUri || record.consumedAt !== null
       || !authDatabaseUidMatches(deps.databaseUid, record.databaseUid)) return refused("invalid_grant");
     const index = await tx.get<GrantIndexRecord>(grantIndexPath(record.accountId));
-    const parentLive = await parentSessionLive(tx, record.proofSession, record.accountId, now, deps.proof, deps.databaseUid);
     const ownerLive = record.proofSession !== undefined || await ordinaryOwnerLive(tx, record.accountId, record.ownerAdmission, deps.databaseUid !== undefined);
+    const parentLive = await parentSessionLive(tx, record.proofSession, record.accountId, () => deps.clock.now(), deps.proof, deps.databaseUid);
+    const now = deps.clock.now();
+    if (liveClient(client, now) === null) return refused("invalid_client");
+    if (now >= record.expiresAt) return refused("invalid_grant");
     // The presentation spends the code whatever its verifier says, so a guessed verifier gets one try per code.
     tx.set<CodeRecord>(codePath(code), { ...record, consumedAt: now });
     if (!parentLive || !ownerLive) return refused("invalid_grant");
@@ -619,7 +627,7 @@ async function exchangeCode(deps: StudioServerDeps, form: URLSearchParams): Prom
       format: "studio-agent-grant-v1",
       grantId,
       clientId,
-      clientName: client.clientName,
+      clientName: client!.clientName,
       accountId: record.accountId,
       scope: record.scope,
       createdAt: now,
@@ -642,7 +650,6 @@ async function refreshTokens(deps: StudioServerDeps, form: URLSearchParams): Pro
   const clientId = clientIdOf(requiredField(form, "client_id"));
   const token = requiredField(form, "refresh_token");
   const scope = form.get("scope");
-  const now = deps.clock.now();
   const outcome = await deps.db.transaction(async (tx): Promise<TokenOutcome> => {
     const record = await tx.get<TokenRecord>(tokenPath(token));
     if (record !== null && !authDatabaseUidMatches(deps.databaseUid, record.databaseUid)) return refused("invalid_grant");
@@ -650,20 +657,24 @@ async function refreshTokens(deps: StudioServerDeps, form: URLSearchParams): Pro
       // Reuse of a spent refresh token means the family leaked: the grant is revoked with its access and refresh tokens (SR1-SERVER-002).
       const reused = await tx.get<AgentGrantRecord>(grantPath(record.grantId));
       if (reused !== null && reused.revokedAt === null && reused.accountId === record.accountId && reused.clientId === clientId
-        && authDatabaseUidMatches(deps.databaseUid, reused.databaseUid)) tx.set<AgentGrantRecord>(grantPath(record.grantId), { ...reused, revokedAt: now });
+        && authDatabaseUidMatches(deps.databaseUid, reused.databaseUid)) tx.set<AgentGrantRecord>(grantPath(record.grantId), { ...reused, revokedAt: deps.clock.now() });
       return refused("invalid_grant");
     }
     // A client past its registration expiry cannot refresh, as it cannot authorize or exchange a code (N3).
-    if (liveClient(await tx.get<AgentClientRecord>(clientPath(clientId)), now) === null) return refused("invalid_client");
-    if (record === null || record.kind !== "refresh" || record.clientId !== clientId || now >= record.expiresAt) {
+    const client = await tx.get<AgentClientRecord>(clientPath(clientId));
+    if (liveClient(client, deps.clock.now()) === null) return refused("invalid_client");
+    if (record === null || record.kind !== "refresh" || record.clientId !== clientId) {
       return refused("invalid_grant");
     }
     const grant = await tx.get<AgentGrantRecord>(grantPath(record.grantId));
     if (grant === null || grant.revokedAt !== null || grant.accountId !== record.accountId || grant.clientId !== clientId
       || !authDatabaseUidMatches(deps.databaseUid, grant.databaseUid)) return refused("invalid_grant");
     if (scope !== null && scope !== "" && scope !== grant.scope) return refused("invalid_scope");
-    if (!(await parentSessionLive(tx, grant.proofSession, grant.accountId, now, deps.proof, deps.databaseUid))) return refused("invalid_grant");
     if (grant.proofSession === undefined && !await ordinaryOwnerLive(tx, grant.accountId, grant.ownerAdmission, deps.databaseUid !== undefined)) return refused("invalid_grant");
+    if (!(await parentSessionLive(tx, grant.proofSession, grant.accountId, () => deps.clock.now(), deps.proof, deps.databaseUid))) return refused("invalid_grant");
+    const now = deps.clock.now();
+    if (liveClient(client, now) === null) return refused("invalid_client");
+    if (now >= record.expiresAt) return refused("invalid_grant");
     // Rotation: the presented refresh token is spent, and the new pair replaces it.
     tx.set<TokenRecord>(tokenPath(token), { ...record, rotatedAt: now });
     return { ok: true, tokens: issueTokens(tx, { grantId: record.grantId, clientId, accountId: record.accountId, now,
@@ -718,14 +729,19 @@ export class AgentAccessLost extends Error {
   }
 }
 
+/** Shared grant standing for bearer authentication and the Connected agents view. */
+async function grantAdmissionLive(reader: Pick<StateTransaction, "get">, grant: AgentGrantRecord, now: number, proof: AgentProofGate, databaseUid: string | undefined, required: boolean): Promise<boolean> {
+  if (grant.revokedAt !== null || !authDatabaseUidMatches(databaseUid, grant.databaseUid)) return false;
+  if (!await parentSessionLive(reader, grant.proofSession, grant.accountId, now, proof, databaseUid)) return false;
+  return grant.proofSession !== undefined || await ordinaryOwnerLive(reader, grant.accountId, grant.ownerAdmission, required);
+}
+
 async function agentAccessFrom(reader: Pick<StateTransaction, "get">, token: string, now: number, proof: AgentProofGate, databaseUid: string | undefined, required = false): Promise<AgentAccess | null> {
   const record = await reader.get<TokenRecord>(tokenPath(token));
   if (record === null || record.kind !== "access" || now >= record.expiresAt || !authDatabaseUidMatches(databaseUid, record.databaseUid)) return null;
   const grant = await reader.get<AgentGrantRecord>(grantPath(record.grantId));
-  if (grant === null || grant.revokedAt !== null || grant.grantId !== record.grantId ||
-      grant.accountId !== record.accountId || grant.clientId !== record.clientId || !authDatabaseUidMatches(databaseUid, grant.databaseUid)) return null;
-  if (!(await parentSessionLive(reader, grant.proofSession, grant.accountId, now, proof, databaseUid))) return null;
-  if (grant.proofSession === undefined && !await ordinaryOwnerLive(reader, grant.accountId, grant.ownerAdmission, required)) return null;
+  if (grant === null || grant.grantId !== record.grantId || grant.accountId !== record.accountId || grant.clientId !== record.clientId
+    || !await grantAdmissionLive(reader, grant, now, proof, databaseUid, required)) return null;
   return { token, accountId: record.accountId, clientId: record.clientId, grantId: record.grantId, scope: grant.scope, expiresAt: record.expiresAt,
     ...(databaseUid === undefined ? {} : { databaseUid }), ...((required || requiresStrictAdmission(reader)) ? { ownerAdmissionRequired: true as const } : {}) };
 }
@@ -764,6 +780,20 @@ export async function listAgentGrants(deps: Pick<StudioServerDeps, "db">, accoun
   return grants
     .sort((a, b) => b.createdAt - a.createdAt)
     .map((grant) => ({ grantId: grant.grantId, clientId: grant.clientId, clientName: grant.clientName, scope: grant.scope, createdAt: grant.createdAt, revokedAt: grant.revokedAt }));
+}
+
+/** A grant can require reconnection even when it was never manually revoked. */
+export async function listEffectiveAgentGrants(deps: StudioServerDeps, accountId: string): Promise<Array<AgentGrantView & { readonly effectiveStatus: "connected" | "reconnect_required" | "revoked" }>> {
+  return deps.db.transaction(async (tx) => {
+    const index = await tx.get<GrantIndexRecord>(grantIndexPath(accountId));
+    const records = await Promise.all((index?.grantIds ?? []).map((id) => tx.get<AgentGrantRecord>(grantPath(id))));
+    const grants = records.filter((grant): grant is AgentGrantRecord => grant !== null && grant.accountId === accountId);
+    return Promise.all(grants.sort((a, b) => b.createdAt - a.createdAt).map(async (grant) => ({
+      grantId: grant.grantId, clientId: grant.clientId, clientName: grant.clientName, scope: grant.scope, createdAt: grant.createdAt, revokedAt: grant.revokedAt,
+      effectiveStatus: grant.revokedAt !== null ? "revoked" as const
+        : await grantAdmissionLive(tx, grant, deps.clock.now(), deps.proof, deps.databaseUid, deps.databaseUid !== undefined) ? "connected" as const : "reconnect_required" as const,
+    })));
+  });
 }
 
 /** Revokes one of the account's grants from the Connected agents list. A grant of another account is not found. */

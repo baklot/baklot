@@ -369,7 +369,9 @@ test("owner removal during passkey verification cannot commit a limits act", asy
  const session = await signIn(deps, ACCOUNT);
  await db.transaction(async (tx) => { tx.create(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([`${ACCOUNT.toLowerCase()}@example.test`])); });
  const actor = { kind: "person" as const, accountId: ACCOUNT };
- const options = await studioOwnerActOptions(deps, session.token);
+ const binding = await loadSession(deps, session.token, START);
+ if (binding === null) throw new Error("owner session missing");
+ const options = await studioOwnerActOptions(deps, binding);
  const prepared = await prepareOwnerAct(db, ACCOUNT, {
   actor, act: { kind: "set_limit", targets: [{ operationClass: INTERPRETATION_CLASS, maxOperationMicroUsd: 1000 }] },
  }, options);

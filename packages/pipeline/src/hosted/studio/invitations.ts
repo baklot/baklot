@@ -329,7 +329,7 @@ function prepareInvitationAdmission(email: string, accountId: string) {
 }
 
 /** Archive and Restore may change admission for every live invitee, including by introducing an ambiguous match. */
-export async function prepareStudioProductionAdmissions(reader: StateTransaction, address: StudioAddress): Promise<(staged: StateTransaction) => Promise<void>> {
+export async function prepareStudioProductionAdmissions(reader: StateTransaction, address: StudioAddress): Promise<((staged: StateTransaction) => Promise<void>) & { readonly maxWrites: number }> {
   const subjects = new Map<string, string>();
   for (const invitation of await readStudioInvitationRecords(reader, address)) {
     if (invitation.withdrawn) continue;
@@ -339,9 +339,9 @@ export async function prepareStudioProductionAdmissions(reader: StateTransaction
   }
   const finishers: Array<(staged: StateTransaction) => Promise<void>> = [];
   for (const [accountId, email] of subjects) finishers.push(await prepareInvitationAdmission(email, accountId)(reader));
-  return async (staged) => {
+  return Object.assign(async (staged: StateTransaction) => {
     for (const finish of finishers) await finish(staged);
-  };
+  }, { maxWrites: finishers.length });
 }
 
 /** The reviewed owner list and every resulting loss of person admission commit together. */

@@ -75,7 +75,7 @@ export function archiveRoutes(rt: StudioRuntime): StudioRouteModule {
         requireEmptyBody(ctx);
         const address = { accountId: session.accountId, productionId };
         const person = { kind: "person" as const, accountId: session.accountId };
-        const checkOwner = (await studioOwnerActOptions(ctx.deps, session.token)).ownerFence;
+        const checkOwner = (await studioOwnerActOptions(ctx.deps, session)).ownerFence;
         if (checkOwner === undefined) throw new Error("the owner fence is missing");
         const ownerFence = (tx: StateTransaction) => checkOwner(tx, session.accountId, person);
         try {
@@ -110,7 +110,7 @@ export function archiveRoutes(rt: StudioRuntime): StudioRouteModule {
         const productionId = productionIdOf(ctx);
         const address = { accountId: session.accountId, productionId };
         const person = { kind: "person" as const, accountId: session.accountId };
-        const ownerFence = (await studioOwnerActOptions(ctx.deps, token)).ownerFence;
+        const ownerFence = (await studioOwnerActOptions(ctx.deps, session.ownerBinding)).ownerFence;
         if (ownerFence === undefined) throw new Error("the owner fence is missing");
         try {
           const view = await readStudioResumeView(rt, address, person,
@@ -148,7 +148,7 @@ export function archiveRoutes(rt: StudioRuntime): StudioRouteModule {
         const person = { kind: "person" as const, accountId: session.accountId };
         // Session and standing only: resumeStudioProduction checks the listing and the archive in its own transaction, so
         // an archived production answers 409 archived, and one that is not the owner's answers 404.
-        const ownerFence = (await studioOwnerActOptions(ctx.deps, session.token)).ownerFence;
+        const ownerFence = (await studioOwnerActOptions(ctx.deps, session)).ownerFence;
         if (ownerFence === undefined) throw new Error("the owner fence is missing");
         try {
           const resumed = await resumeStudioProduction(rt, { accountId: session.accountId, productionId }, person, input,

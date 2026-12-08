@@ -30,8 +30,8 @@ import { HttpError, type StudioContext, type StudioRoute, type StudioRouteModule
 import { keyStatuses } from "../keys.ts";
 import { limitsWebAuthnChallenge, studioOwnerActOptions } from "../limits.ts";
 import { createStudioAssertionVerifier, relyingPartyOf } from "../passkeys.ts";
-import { readOwnerSessionFrom, requireBrowserSession, requireSignedInWrite, sessionCookieName, sessionTokenOf } from "../session.ts";
-import { listAgentGrants, type AgentGrantView } from "../oauth.ts";
+import { readOwnerSessionFrom, requireBrowserSession, requireSignedInWrite, type LiveSession } from "../session.ts";
+import { listEffectiveAgentGrants } from "../oauth.ts";
 import { ownerRefusals } from "./browser-act.ts";
 /** A production id is `studio-` and base32 (front-door.ts). Anything else is not an id and never reaches a store path. */
 const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
@@ -71,7 +71,7 @@ export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
     const session = await requireBrowserSession(ctx);
     const person: StudioPerson = { kind: "person", accountId: session.accountId };
     const [grants, keys, work] = await Promise.all([
-     grantsOf(rt, session.accountId),
+     listEffectiveAgentGrants(ctx.deps, session.accountId),
      keyStatuses(ctx.deps, session.accountId),
      rt.db.transaction(async (tx) => {
       const [executor, open, listing] = await Promise.all([
@@ -186,7 +186,7 @@ export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
     const body = objectBodyOf(ctx);
     if (Object.keys(body).length !== 1 || Reflect.get(body, "acknowledgeLostAnswer") !== true) throw new HttpError(400, "invalid_body");
     const person: StudioPerson = { kind: "person", accountId: session.accountId };
-    const options = await stopWaitingOptions(rt, ctx, address);
+    const options = await stopWaitingOptions(rt, ctx, address, session);
     const prepared = await ownerRefusals(() => prepareOwnerAct(rt.db, session.accountId, {
      actor: person, act: { kind: "stop_waiting_change", productionId: address.productionId, requestId, acknowledgeLostAnswer: true },
     }, options));
@@ -210,7 +210,7 @@ export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
     if (challenge === null || challenge.act.kind !== "stop_waiting_change" || challenge.act.productionId !== address.productionId
      || challenge.act.requestId !== requestId) throw new HttpError(404, "not_found");
     const person: StudioPerson = { kind: "person", accountId: session.accountId };
-    const options = await stopWaitingOptions(rt, ctx, address);
+    const options = await stopWaitingOptions(rt, ctx, address, session);
     await ownerRefusals(() => recordOwnerAct(rt.db, session.accountId, { challengeId, actor: person, response: response as Json }, {
      ...options, verifier: createStudioAssertionVerifier({ db: rt.db, rp: relyingPartyOf(ctx.deps.config), person }),
     }));
@@ -281,10 +281,6 @@ async function studioAddressOf(rt: StudioRuntime, ctx: StudioContext, accountId:
  return address;
 }
 
-/** The account's agent grants, read for the views that show an intent gate's agent row and the Connected agents list. */
-async function grantsOf(rt: StudioRuntime, accountId: string): Promise<AgentGrantView[]> {
- return listAgentGrants({ db: rt.db }, accountId);
-}
 
 /** The proposal the path names. A proposal of another account, or a missing one, answers 404 and nothing else. */
 async function proposalOf(rt: StudioRuntime, ctx: StudioContext, address: StudioAddress): Promise<string> {
@@ -304,9 +300,9 @@ function requestIdOf(ctx: StudioContext): string {
  * The owner-act options Stop waiting is prepared and recorded under: the owner's live session and standing, the production
  * it names (an archived one refuses), and the skew the send claims use, so a live original send is never closed.
  */
-async function stopWaitingOptions(rt: StudioRuntime, ctx: StudioContext, address: StudioAddress): Promise<OwnerActOptions> {
+async function stopWaitingOptions(rt: StudioRuntime, ctx: StudioContext, address: StudioAddress, session: LiveSession): Promise<OwnerActOptions> {
  return {
-  ...await studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config)), { productionId: address.productionId }),
+  ...await studioOwnerActOptions(ctx.deps, session, { productionId: address.productionId }),
   maxClockSkewMs: rt.maxClockSkewMs,
  };
 }

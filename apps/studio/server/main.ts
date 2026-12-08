@@ -18,6 +18,7 @@ import type { StateDatabase } from "../../../packages/pipeline/src/hosted/produc
 import { studioDatabaseIdentity } from "../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
 import { loadStudioStageRegistry } from "../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
 import { createStudioApp } from "./app.ts";
+import { STUDIO_AUTH_ACTIVATION_PATH, validateAuthActivation } from "./auth-database-uid.ts";
 import type { StudioAppComposition } from "./composition.ts";
 import { readDeployedConfig } from "./config.ts";
 import type { StudioClock, StudioMail, StudioProviderIo, StudioSecretReader, StudioServerDeps, VendorFetch } from "./deps.ts";
@@ -89,9 +90,11 @@ export async function startDeployedStudio(env: Readonly<Record<string, string | 
     if (apiKey === "") throw new Error("the STUDIO_RESEND_KEY_SECRET payload is empty");
     mail = { from: environment.mail.from, apiKey };
   }
+  const database = injected.openDatabase(environment.gcpProject, environment.firestoreDatabase);
+  validateAuthActivation(await database.get<unknown>(STUDIO_AUTH_ACTIVATION_PATH), environment.databaseUid);
   const baseDeps: StudioServerDeps = {
     config: environment.config,
-    db: injected.openDatabase(environment.gcpProject, environment.firestoreDatabase),
+    db: database,
     databaseIdentity: studioDatabaseIdentity(environment.gcpProject, environment.firestoreDatabase),
     ...(environment.databaseUid === undefined ? {} : { databaseUid: environment.databaseUid }),
     ...(environment.holdAttestationPublicKey === undefined ? {} : { holdAttestationPublicKey: environment.holdAttestationPublicKey }),

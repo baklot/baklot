@@ -1,6 +1,7 @@
 import { randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { studioInvitationAdmitsFrom } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { requiresStrictAdmission } from "../../../packages/pipeline/src/hosted/studio/admission-reader.ts";
+import type { StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioOwnerTermFrom, studioPersonGeneration } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
 import { authDatabaseUidMatches } from "./auth-database-uid.ts";
 import type { StudioMail, StudioServerDeps } from "./deps.ts";
@@ -31,7 +32,28 @@ export interface StudioEmailCodeRecord {
   readonly expiresAt: number;
   readonly attempts: number;
   readonly databaseUid?: string;
+  readonly admission?: StudioCodeAdmission;
   readonly consumedAt?: number;
+}
+
+export type StudioCodeAdmission =
+  | { readonly kind: "person"; readonly accountId: string; readonly generation: number }
+  | { readonly kind: "unclaimed_owner"; readonly ownerTerm: number };
+
+/** The admission that authorizes issuance, read in the same transaction as the code. */
+export async function codeAdmissionFrom(deps: StudioServerDeps, tx: Pick<StateTransaction, "get">, email: string): Promise<StudioCodeAdmission | null> {
+  const accountId = await readIdentity(tx, email);
+  const account = accountId === null ? null : await tx.get<StudioAccountRecord>(accountPath(accountId));
+  if (!await personAdmitted(deps, tx, { email, accountId, account })) return null;
+  if (accountId !== null) return { kind: "person", accountId, generation: studioPersonGeneration(account) };
+  const ownerTerm = await studioOwnerTermFrom(tx, email);
+  return ownerTerm === null ? null : { kind: "unclaimed_owner", ownerTerm };
+}
+
+export function sameCodeAdmission(stored: StudioCodeAdmission | undefined, current: StudioCodeAdmission | null): boolean {
+  if (stored === undefined || current === null || stored === null || typeof stored !== "object") return false;
+  if (stored.kind === "person" && current.kind === "person") return stored.accountId === current.accountId && stored.generation === current.generation;
+  return stored.kind === "unclaimed_owner" && current.kind === "unclaimed_owner" && stored.ownerTerm === current.ownerTerm;
 }
 
 export type CodeRequestOutcome =
@@ -275,12 +297,13 @@ export async function verifySignInCode(deps: StudioServerDeps, rawEmail: string,
   }
   return deps.db.transaction(async (tx): Promise<VerifyOutcome> => {
     const record = await tx.get<StudioEmailCodeRecord>(codePath(email));
+    const attemptNow = deps.clock.now();
 
-    const usable = record !== null && record.consumedAt === undefined && record.attempts < MAX_ATTEMPTS && now < record.expiresAt
+    const usable = record !== null && record.consumedAt === undefined && record.attempts < MAX_ATTEMPTS && attemptNow < record.expiresAt
       && authDatabaseUidMatches(deps.databaseUid, record.databaseUid);
     if (record === null || !usable) {
       // One record write, as a wrong code makes, so a missing record and a listed one take the same store path (SR1-SERVER-006).
-      const next = record ?? decoyRecord(now);
+      const next = record ?? decoyRecord(attemptNow);
       tx.set<StudioEmailCodeRecord>(codePath(email), { ...next, attempts: next.attempts + 1 });
       dummyCompare(email, code);
       return { kind: "refused" };
@@ -300,12 +323,20 @@ export async function verifySignInCode(deps: StudioServerDeps, rawEmail: string,
     }
     const strict = deps.databaseUid !== undefined || requiresStrictAdmission(tx);
     const admissionGeneration = strict ? (existing === null ? 1 : studioPersonGeneration(account)) : undefined;
-    tx.set<StudioEmailCodeRecord>(codePath(email), { ...record, consumedAt: now });
+    if (strict) {
+      const current: StudioCodeAdmission | null = existing === null
+        ? await studioOwnerTermFrom(tx, email).then((ownerTerm) => ownerTerm === null ? null : { kind: "unclaimed_owner", ownerTerm })
+        : { kind: "person", accountId: existing, generation: admissionGeneration! };
+      if (!sameCodeAdmission(record.admission, current)) return { kind: "refused" };
+    }
+    const commitNow = deps.clock.now();
+    if (commitNow >= record.expiresAt) return { kind: "refused" };
+    tx.set<StudioEmailCodeRecord>(codePath(email), { ...record, consumedAt: commitNow });
     const accountId = existing ?? mintAccountId();
-    if (existing === null) writeIdentity(tx, email, accountId, now, 0, undefined, strict);
-    const token = openSession(tx, { accountId, email, origin: "email_code", now, fresh: true,
+    if (existing === null) writeIdentity(tx, email, accountId, commitNow, 0, undefined, strict);
+    const token = openSession(tx, { accountId, email, origin: "email_code", now: commitNow, fresh: true,
       ...(deps.databaseUid === undefined ? {} : { databaseUid: deps.databaseUid }),
       ...(admissionGeneration === undefined ? {} : { admissionGeneration }) });
-    return { kind: "signed_in", accountId, token, expiresAt: sessionExpiryFor("email_code", now) };
+    return { kind: "signed_in", accountId, token, expiresAt: sessionExpiryFor("email_code", commitNow) };
   });
 }

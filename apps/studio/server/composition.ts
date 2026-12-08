@@ -108,7 +108,7 @@ export const STUDIO_LOCAL_OPTIONS: { readonly [K in keyof StudioLocalStackOption
   port: { deployed: "PORT", reason: "the deployed listener binds the platform's port (apps/studio/server/config.ts:133-134)" },
   host: { deployed: null, reason: "the local stack binds 127.0.0.1 only (apps/studio/server/local-stack.ts:40,212); the deployed entry binds 0.0.0.0 (apps/studio/server/main.ts:156)" },
   db: { deployed: "STUDIO_GCP_PROJECT,STUDIO_FIRESTORE_DATABASE", reason: "the deployed entry opens Firestore named by these (apps/studio/server/main.ts:84)" },
-  testOnlyDatabaseUid: { deployed: null, reason: "test-only UID injection is restricted to the in-memory local stack; deployed UID comes from Firestore metadata" },
+  testOnlyDatabaseUid: { deployed: null, reason: "test-only UID injection is restricted to the in-memory local stack (apps/studio/server/local-stack.ts); deployed UID comes from Firestore metadata (apps/studio/server/main.ts)" },
   testOnlyDelivery: { deployed: null, reason: "hooks for in-memory delivery proofs (apps/studio/server/local-stack.ts:128-129)" },
   testOnlySimulatedHoldWriterCutover: { deployed: null, reason: "in-memory simulation, never deployment evidence (apps/studio/server/deps.ts:40-41)" },
   recordings: { deployed: null, reason: "a deployed studio's recording gate is closed and has no environment switch (apps/studio/server/local-stack.ts:133-136)" },

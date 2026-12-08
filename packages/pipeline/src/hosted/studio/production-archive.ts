@@ -402,10 +402,10 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
         return "cleanup";
       }
       if (changeSends.recover.length > 0) return { recover: changeSends.recover.slice(0, 16), epoch: fence.epoch };
+      const finishAdmission = requiresStrictAdmission(tx) ? await prepareStudioProductionAdmissions(tx, address) : undefined;
       const idle = { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, state: "idle" } as const;
-      // Leave room for the index, archived entry, hold and act, and for the notice cutoff and the two discovery writes (the index and
-      // the member entry) that Archive adds when notices are owed: seven documents beside the change-send claims.
-      if (changeSends.clear.length > STATE_MUTATION_MAX_DOCUMENTS - 7) {
+      // Reserve the archive metadata and every potential account-generation update in the final batch.
+      if (changeSends.clear.length > STATE_MUTATION_MAX_DOCUMENTS - 7 - (finishAdmission?.maxWrites ?? 0)) {
         const batch = changeSends.clear.slice(0, STATE_MUTATION_MAX_DOCUMENTS - 1);
         const remaining = changeSends.clear.slice(batch.length);
         assertStateMutationBudget([{ format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: remaining }, ...batch.map(() => idle)]);
@@ -428,7 +428,6 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
         throw error;
       });
       const discoveryRelease = noticesCancelled.any && !keptByWork ? await prepareStudioOpenWorkRelease(tx, address, { epoch: fence.epoch, requireActive: false, ignoreNotices: true }) : null;
-      const finishAdmission = requiresStrictAdmission(tx) ? await prepareStudioProductionAdmissions(tx, address) : undefined;
       const at = new Date(now).toISOString();
       const holdId = randomUUID();
       const hold: StudioResumeHold = {

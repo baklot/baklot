@@ -154,7 +154,7 @@ export function readDeployedJobConfig(env: Env): DeployedJobEnvironment {
   if (!GCP_PROJECT.test(gcpProject)) throw new Error("STUDIO_GCP_PROJECT must be a Google Cloud project id");
   const firestoreDatabase = required(env, "STUDIO_FIRESTORE_DATABASE");
   if (!FIRESTORE_DATABASE.test(firestoreDatabase)) throw new Error("STUDIO_FIRESTORE_DATABASE must be a Firestore database id");
-  const databaseUid = optional(env, "STUDIO_FIRESTORE_DATABASE_UID");
+  const databaseUid = env["STUDIO_FIRESTORE_DATABASE_UID"] === undefined ? undefined : env["STUDIO_FIRESTORE_DATABASE_UID"]!.trim();
   if (databaseUid !== undefined && !validAuthDatabaseUid(databaseUid)) throw new Error("STUDIO_FIRESTORE_DATABASE_UID must be a Firestore database UID");
   const vaultMasterSecret = parseSecretVersion(required(env, "STUDIO_VAULT_MASTER_SECRET"), "STUDIO_VAULT_MASTER_SECRET");
   const sourceRevision = parseRevision(required(env, "STUDIO_SOURCE_REVISION"), "STUDIO_SOURCE_REVISION");

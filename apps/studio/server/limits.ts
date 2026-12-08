@@ -13,7 +13,7 @@ import type { StudioServerDeps } from "./deps.ts";
 import { accountPath, type StudioAccountRecord } from "./identity.ts";
 import { FormRefused, microsOf, objectOf, stringOf } from "./forms.ts";
 import { createStudioAssertionVerifier, type PasskeyRelyingParty } from "./passkeys.ts";
-import { loadSession, readOwnerSessionFrom } from "./session.ts";
+import { loadSession, readOwnerSessionFrom, type LiveSession } from "./session.ts";
 import { studioStandingOf } from "./standing.ts";
 
 const EMPTY_LIMITS_FORM = "set at least one limit";
@@ -81,8 +81,8 @@ export function limitsAct(form: LimitsForm): Extract<OwnerAct, { kind: "set_limi
 }
 
 /** Rechecks the owner's live account and standing inside preparation and commit transactions. */
-export async function studioOwnerActOptions(deps: StudioServerDeps, sessionToken?: string, target?: { readonly productionId?: string; readonly challengeId?: string }): Promise<OwnerActOptions> {
- const expected = sessionToken === undefined ? null : await loadSession(deps, sessionToken, deps.clock.now());
+export async function studioOwnerActOptions(deps: StudioServerDeps, sessionToken?: string | LiveSession, target?: { readonly productionId?: string; readonly challengeId?: string }): Promise<OwnerActOptions> {
+ const expected = sessionToken === undefined ? null : typeof sessionToken === "string" ? (deps.databaseUid === undefined ? await loadSession(deps, sessionToken, deps.clock.now()) : null) : sessionToken;
  return {
   authority: personAccountAuthority,
   clock: () => deps.clock.now(),
@@ -108,13 +108,13 @@ export async function studioOwnerActOptions(deps: StudioServerDeps, sessionToken
  };
 }
 
-export async function prepareLimits(deps: StudioServerDeps, person: StudioPerson, input: unknown, sessionToken?: string): Promise<PreparedOwnerAct> {
+export async function prepareLimits(deps: StudioServerDeps, person: StudioPerson, input: unknown, sessionToken?: string | LiveSession): Promise<PreparedOwnerAct> {
  const form = parseLimitsForm(input);
  if (form.productionId !== null) await studioProductionOf(deps.db, { accountId: person.accountId, productionId: form.productionId });
  return prepareOwnerAct(deps.db, person.accountId, { actor: person, act: limitsAct(form) }, await studioOwnerActOptions(deps, sessionToken, form.productionId === null ? undefined : { productionId: form.productionId }));
 }
 
-export async function recordLimits(deps: StudioServerDeps, rp: PasskeyRelyingParty, person: StudioPerson, input: unknown, sessionToken?: string): Promise<OwnerActRecord> {
+export async function recordLimits(deps: StudioServerDeps, rp: PasskeyRelyingParty, person: StudioPerson, input: unknown, sessionToken?: string | LiveSession): Promise<OwnerActRecord> {
  const body = objectOf(input, "the limits request");
  const challengeId = stringOf(body.challengeId, "challengeId");
  if (body.response === undefined) throw new FormRefused("invalid_payload", "response is required");

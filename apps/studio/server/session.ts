@@ -132,7 +132,9 @@ export function sessionExpiryFor(origin: SessionOrigin, now: number): number {
  * revokeIfInadmissible), so readmission later does not bring an old cookie back.
  */
 export async function loadSession(deps: StudioServerDeps, token: string, now: number): Promise<LiveSession | null> {
-  const decided = await deps.db.transaction((tx) => evaluate(deps, tx, token, () => now));
+  const decided = deps.databaseUid === undefined && !requiresStrictAdmission(deps.db)
+    ? await evaluate(deps, deps.db, token, () => now)
+    : await deps.db.transaction((tx) => evaluate(deps, tx, token, () => now));
   if (decided.kind === "live") return decided.live;
   if (decided.kind === "inadmissible") await revokeIfInadmissible(deps, token, now);
   return null;
@@ -293,6 +295,8 @@ export interface BrowserSession {
   /** Epoch milliseconds the fresh window closes; 0 when the sign-in was never fresh. */
   readonly freshUntil: number;
   readonly operatorIssued: boolean;
+  /** Request-local authority captured with this browser session; never returned to the browser. */
+  readonly ownerBinding: LiveSession;
   readonly csrfToken: string;
 }
 
@@ -302,7 +306,7 @@ export async function browserSessionOf(ctx: StudioContext, options?: { readonly 
   const session = token === undefined ? null : await loadSession(ctx.deps, token, ctx.deps.clock.now());
   if (session === null) return null;
   if (session.standing === "member" && !options?.members) throw new HttpError(403, "not_an_owner");
-  return { accountId: session.accountId, email: session.email, standing: session.standing, freshUntil: session.freshUntil, operatorIssued: session.operatorIssued, csrfToken: csrfTokenFor(session.token) };
+  return { accountId: session.accountId, email: session.email, standing: session.standing, freshUntil: session.freshUntil, operatorIssued: session.operatorIssued, ownerBinding: session, csrfToken: csrfTokenFor(session.token) };
 }
 
 /** The browser session a read acts for: 401 when there is none. */

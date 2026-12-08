@@ -152,7 +152,7 @@ function agentItem(agent: StudioAgentView, session: SessionView, refresh: (notic
   const connected = agent.status === "connected";
   // A grant made under the earlier scope can no longer do the work: it is shown as needing to connect again.
   const current = connected && agent.scope === "studio:work";
-  const stamp = connected ? (current ? "Connected" : "Connect again") : "Revoked";
+  const stamp = agent.status === "revoked" ? "Revoked" : current ? "Connected" : "Connect again";
   const status = h("p", { class: "status-line", role: "status" });
   return h(
     "li",

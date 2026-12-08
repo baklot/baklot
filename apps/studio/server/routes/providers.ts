@@ -17,7 +17,7 @@ import { HttpError, type StudioContext, type StudioRouteModule } from "../http.t
 import { limitsWebAuthnChallenge, studioOwnerActOptions } from "../limits.ts";
 import { createStudioAssertionVerifier, relyingPartyOf } from "../passkeys.ts";
 import { PROVIDER_STANDING, studioRouteHoldOf } from "../route-holds.ts";
-import { requireBrowserSession, requireSignedInWrite, sessionCookieName, sessionTokenOf } from "../session.ts";
+import { requireBrowserSession, requireSignedInWrite } from "../session.ts";
 import { ownerRefusals } from "./browser-act.ts";
 import { studioReferenceQuotes } from "../reference-quotes.ts";
 
@@ -138,14 +138,16 @@ export function providerRoutes(deps: StudioServerDeps): StudioRouteModule {
   {
    method: "POST", path: "/api/studio/productions/:id/spend/settle/options", bearerRefusalStatus: 401,
    handle: async (ctx) => {
-    const person = await owner(ctx, true);
+    const session = await requireSignedInWrite(ctx, { members: true });
+    if (session.standing !== "owner") throw new HttpError(404, "not_found");
+    const person: StudioPerson = { kind: "person", accountId: session.accountId };
     const address = await addressOf(ctx, person.accountId);
     const body = bodyOf(ctx);
     const operationIds = body.operationIds;
     if (Object.keys(body).some((key) => key !== "operationIds") || !Array.isArray(operationIds) || operationIds.length < 1 || operationIds.length > 50 ||
      operationIds.some((id) => typeof id !== "string" || id.length === 0 || Buffer.byteLength(id, "utf8") > 500) ||
      new Set(operationIds).size !== operationIds.length) throw new HttpError(400, "invalid_payload");
-    const options = await studioOwnerActOptions(deps, sessionTokenOf(ctx.headers, sessionCookieName(deps.config)));
+    const options = await studioOwnerActOptions(deps, session);
     const prepared = await ownerRefusals(() => prepareOwnerAct(deps.db, person.accountId, {
      actor: person, act: { kind: "write_off_many", productionId: address.productionId, operationIds },
     }, { ...options, ...(providerFailure === undefined ? {} : { providerFailure }) }));
@@ -155,13 +157,15 @@ export function providerRoutes(deps: StudioServerDeps): StudioRouteModule {
   {
    method: "POST", path: "/api/studio/productions/:id/spend/settle", bearerRefusalStatus: 401,
    handle: async (ctx) => {
-    const person = await owner(ctx, true);
+    const session = await requireSignedInWrite(ctx, { members: true });
+    if (session.standing !== "owner") throw new HttpError(404, "not_found");
+    const person: StudioPerson = { kind: "person", accountId: session.accountId };
     const address = await addressOf(ctx, person.accountId);
     const body = bodyOf(ctx);
     if (Object.keys(body).some((key) => key !== "challengeId" && key !== "response") || typeof body.challengeId !== "string" || body.challengeId.length === 0 || body.response === undefined) throw new HttpError(400, "invalid_payload");
     const challenge = await deps.db.get<OwnerActChallengeRecord>(ownerActChallengePath(person.accountId, body.challengeId));
     if (challenge === null || challenge.act.kind !== "write_off_many" || challenge.act.productionId !== address.productionId) throw new HttpError(404, "not_found");
-    const options = await studioOwnerActOptions(deps, sessionTokenOf(ctx.headers, sessionCookieName(deps.config)));
+    const options = await studioOwnerActOptions(deps, session);
     const result = await ownerRefusals(() => recordOwnerAct(deps.db, person.accountId, { challengeId: body.challengeId as string, actor: person, response: body.response as Json }, {
      ...options, ...(providerFailure === undefined ? {} : { providerFailure }), verifier: createStudioAssertionVerifier({ db: deps.db, rp: relyingPartyOf(deps.config), person }),
     }));

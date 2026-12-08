@@ -1,12 +1,9 @@
 import { createHmac, randomBytes } from "node:crypto";
-import { studioInvitationAdmitsFrom } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
-import { studioOwnerTermFrom } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
-import type { StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { validAuthDatabaseUid } from "./auth-database-uid.ts";
 import type { StudioServerDeps } from "./deps.ts";
-import { digestOf, proofAddress, proofIdentityReserved } from "./identity.ts";
+import { digestOf } from "./identity.ts";
 import { createResendSender } from "./mail.ts";
-import { CLIENT_WINDOW_MS, CODE_TTL_MS, HOUR_MS, MAX_ATTEMPTS, MAX_SENDS_PER_ADDRESS_PER_HOUR, MAX_SENDS_PER_CLIENT, MIN_SEND_INTERVAL_MS, codeHash, codePath, type CodeRequestOutcome, type StudioEmailCodeRecord } from "./sign-in.ts";
+import { CLIENT_WINDOW_MS, CODE_TTL_MS, HOUR_MS, MAX_ATTEMPTS, MAX_SENDS_PER_ADDRESS_PER_HOUR, MAX_SENDS_PER_CLIENT, MIN_SEND_INTERVAL_MS, codeAdmissionFrom, codeHash, codePath, sameCodeAdmission, type CodeRequestOutcome, type StudioEmailCodeRecord } from "./sign-in.ts";
 import { registrationKeyOf } from "./oauth.ts";
 import { signInMail } from "./sign-in-mail.ts";
 
@@ -28,6 +25,7 @@ interface SignInTask {
   readonly databaseUid: string;
   readonly lease: { readonly id: string; readonly until: number } | null;
   readonly issued: boolean;
+  readonly codeExpiresAt: number | null;
 }
 
 interface SignInOutbox {
@@ -38,10 +36,11 @@ interface SignInOutbox {
 function taskOf(value: unknown): SignInTask | null {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
   const task = value as Record<string, unknown>;
-  if (Object.keys(task).length !== 7 || typeof task.id !== "string" || !TASK_ID.test(task.id)
+  if (Object.keys(task).length !== 8 || typeof task.id !== "string" || !TASK_ID.test(task.id)
     || typeof task.email !== "string" || task.email.length > 254 || task.email !== task.email.trim().toLowerCase() || !EMAIL.test(task.email)
     || !Number.isSafeInteger(task.createdAt) || (task.createdAt as number) < 0 || !Number.isSafeInteger(task.expiresAt)
-    || (task.expiresAt as number) <= (task.createdAt as number) || !validAuthDatabaseUid(task.databaseUid) || typeof task.issued !== "boolean") return null;
+    || (task.expiresAt as number) <= (task.createdAt as number) || !validAuthDatabaseUid(task.databaseUid) || typeof task.issued !== "boolean"
+    || (task.issued ? !Number.isSafeInteger(task.codeExpiresAt) || (task.codeExpiresAt as number) <= (task.createdAt as number) : task.codeExpiresAt !== null)) return null;
   if (task.lease !== null) {
     if (typeof task.lease !== "object" || Array.isArray(task.lease)) return null;
     const lease = task.lease as Record<string, unknown>;
@@ -98,7 +97,7 @@ export async function enqueueSignIn(deps: StudioServerDeps, email: string, clien
   if (!validAuthDatabaseUid(databaseUid) || deps.sweeperEmail === undefined || deps.mail === undefined) return { kind: "unavailable" };
   if (email.length > 254 || !EMAIL.test(email) || email !== email.trim().toLowerCase()) return { kind: "invalid_email" };
   if (!Number.isSafeInteger(now) || now < 0 || now > Number.MAX_SAFE_INTEGER - HOUR_MS) throw new Error("invalid sign-in outbox clock");
-  const task: SignInTask = { id: randomBytes(16).toString("hex"), email, createdAt: now, expiresAt: now + CODE_TTL_MS, databaseUid, lease: null, issued: false };
+  const task: SignInTask = { id: randomBytes(16).toString("hex"), email, createdAt: now, expiresAt: now + CODE_TTL_MS, databaseUid, lease: null, issued: false, codeExpiresAt: null };
   const clientPath = `studioSignInClientLimits/${digestOf(registrationKeyOf(client))}`;
   const addressPath = `studioSignInAddressLimits/${digestOf(email)}`;
   return deps.db.transaction(async (tx): Promise<CodeRequestOutcome> => {
@@ -109,7 +108,7 @@ export async function enqueueSignIn(deps: StudioServerDeps, email: string, clien
     const idle = maxIdleMs(control, databaseUid);
     if (idle === null || !sweepHealthy(health, databaseUid, now, idle)) return { kind: "unavailable" };
     const outbox = outboxOf(raw);
-    const tasks = outbox.tasks.filter((entry) => entry.expiresAt > now && entry.databaseUid === databaseUid);
+    const tasks = outbox.tasks.filter((entry) => (entry.codeExpiresAt ?? entry.expiresAt) > now && entry.databaseUid === databaseUid);
     if (tasks.length >= MAX_PENDING) return { kind: "unavailable" };
     const clients = limitStamps(clientRaw, databaseUid, now, CLIENT_WINDOW_MS, MAX_SENDS_PER_CLIENT);
     const addresses = limitStamps(addressRaw, databaseUid, now, HOUR_MS, MAX_SENDS_PER_ADDRESS_PER_HOUR);
@@ -138,38 +137,38 @@ function taskCode(master: Uint8Array, task: SignInTask): string {
   throw new Error("could not derive sign-in code");
 }
 
-async function admitted(deps: StudioServerDeps, tx: StateTransaction, email: string): Promise<boolean> {
-  if (proofAddress(deps.proof, email) || await proofIdentityReserved(tx, email)) return false;
-  return await studioOwnerTermFrom(tx, email) !== null || await studioInvitationAdmitsFrom(tx, email);
-}
 
 async function claim(deps: StudioServerDeps): Promise<{ readonly task: SignInTask; readonly code: string } | null> {
   const uid = deps.databaseUid;
   if (!validAuthDatabaseUid(uid)) return null;
-  const now = deps.clock.now();
-  if (!Number.isSafeInteger(now) || now < 0 || now > Number.MAX_SAFE_INTEGER - LEASE_MS) throw new Error("invalid sign-in outbox clock");
   return deps.db.transaction(async (tx) => {
+    const now = deps.clock.now();
+    if (!Number.isSafeInteger(now) || now < 0 || now > Number.MAX_SAFE_INTEGER - HOUR_MS) throw new Error("invalid sign-in outbox clock");
     const [control, raw] = await Promise.all([tx.get<unknown>(SIGN_IN_DISPATCH_PATH), tx.get<unknown>(SIGN_IN_OUTBOX_PATH)]);
     if (!accepting(control, uid)) return null;
     const outbox = outboxOf(raw);
-    const tasks = outbox.tasks.filter((task) => task.databaseUid === uid && task.expiresAt > now);
+    const tasks = outbox.tasks.filter((task) => task.databaseUid === uid && (task.codeExpiresAt ?? task.expiresAt) > now);
     const task = tasks.find((item) => item.lease === null || item.lease.until <= now);
     if (task === undefined) {
       if (tasks.length !== outbox.tasks.length) tx.set<SignInOutbox>(SIGN_IN_OUTBOX_PATH, { format: outbox.format, tasks });
       return null;
     }
-    const allowed = deps.mail !== undefined && await admitted(deps, tx, task.email);
+    const admission = deps.mail === undefined ? null : await codeAdmissionFrom(deps, tx, task.email);
     const code = taskCode(deps.vaultMaster, task);
     const previous = await tx.get<StudioEmailCodeRecord>(codePath(task.email));
     const hash = codeHash(task.id, task.email, code);
+    const commitNow = deps.clock.now();
+    if (!Number.isSafeInteger(commitNow) || commitNow < 0 || commitNow > Number.MAX_SAFE_INTEGER - HOUR_MS) throw new Error("invalid sign-in outbox clock");
     const retryable = !task.issued || (previous !== null && previous.salt === task.id && previous.hash === hash
-      && previous.databaseUid === uid && previous.consumedAt === undefined && previous.attempts < MAX_ATTEMPTS && previous.expiresAt > now);
-    if (!allowed || !retryable) {
+      && previous.databaseUid === uid && previous.consumedAt === undefined && previous.attempts < MAX_ATTEMPTS
+      && previous.expiresAt === task.codeExpiresAt && sameCodeAdmission(previous.admission, admission));
+    if (admission === null || !retryable || (task.codeExpiresAt ?? task.expiresAt) <= commitNow) {
       tx.set<SignInOutbox>(SIGN_IN_OUTBOX_PATH, { format: outbox.format, tasks: tasks.filter((item) => item.id !== task.id) });
       return { task, code: "" };
     }
-    const claimed: SignInTask = { ...task, issued: true, lease: { id: randomBytes(16).toString("hex"), until: now + LEASE_MS } };
-    if (!task.issued) tx.set<StudioEmailCodeRecord>(codePath(task.email), { salt: task.id, hash, expiresAt: task.expiresAt, attempts: 0, databaseUid: uid });
+    const codeExpiresAt = task.codeExpiresAt ?? commitNow + CODE_TTL_MS;
+    const claimed: SignInTask = { ...task, issued: true, codeExpiresAt, lease: { id: randomBytes(16).toString("hex"), until: commitNow + LEASE_MS } };
+    if (!task.issued) tx.set<StudioEmailCodeRecord>(codePath(task.email), { salt: task.id, hash, expiresAt: codeExpiresAt, attempts: 0, databaseUid: uid, admission });
     tx.set<SignInOutbox>(SIGN_IN_OUTBOX_PATH, { format: outbox.format, tasks: tasks.map((item) => item.id === task.id ? claimed : item) });
     return { task: claimed, code };
   });
@@ -185,10 +184,13 @@ async function confirm(deps: StudioServerDeps, task: SignInTask, code: string): 
     if (!accepting(control, uid)) return false;
     const outbox = outboxOf(raw);
     const current = outbox.tasks.find((item) => item.id === task.id);
-    if (current === undefined || current.lease?.id !== task.lease!.id || deps.clock.now() >= current.expiresAt
-      || record === null || record.salt !== task.id || record.hash !== codeHash(task.id, task.email, code)
-      || record.databaseUid !== uid || record.consumedAt !== undefined || record.attempts >= MAX_ATTEMPTS) return false;
-    return admitted(deps, tx, task.email);
+    if (current === undefined || current.lease?.id !== task.lease!.id || record === null
+      || record.salt !== task.id || record.hash !== codeHash(task.id, task.email, code)
+      || record.databaseUid !== uid || record.consumedAt !== undefined || record.attempts >= MAX_ATTEMPTS
+      || current.codeExpiresAt !== record.expiresAt) return false;
+    const admission = await codeAdmissionFrom(deps, tx, task.email);
+    const now = deps.clock.now();
+    return now < record.expiresAt && now < current.lease.until && sameCodeAdmission(record.admission, admission);
   });
 }
 

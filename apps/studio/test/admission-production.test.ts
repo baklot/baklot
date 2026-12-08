@@ -4,7 +4,9 @@ import type { StateDatabase, StateTransaction } from "../../../packages/pipeline
 import { StateValueIntegrityError } from "../../../packages/pipeline/src/hosted/state-values.ts";
 import { seedStarterFixture } from "../../../packages/pipeline/test/studio/fixtures/starter-production.ts";
 import { TEST_READINESS } from "../proof/archive-readiness-fixture.ts";
-import { studioChangeSendReadinessPath } from "../../../packages/pipeline/src/hosted/studio/change-send-index.ts";
+import { studioChangeSendIndexPath, studioChangeSendReadinessPath } from "../../../packages/pipeline/src/hosted/studio/change-send-index.ts";
+import { studioChangeSendPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { isStudioProductionArchived, studioArchivedPath } from "../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { studioRuntimeOf } from "../server/app.ts";
 import { readIdentity } from "../server/identity.ts";
 import { loadSession, sessionPath } from "../server/session.ts";
@@ -16,7 +18,7 @@ import { studioRefreshFencedDatabase } from "../../../packages/pipeline/src/host
 import { changeStudioOwnerRoster } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { initialStudioOwnerRoster, nextStudioOwnerRoster, parseStudioOwnerRoster, STUDIO_OWNER_ROSTER_PATH } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
 import { studioStageNotesHeadPath } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
-import { ACCOUNT, OTHER_ACCOUNT, authorizePath, CLIENT_REDIRECT, connectAgent, fieldOf, json, parse, registeredClient, requestIdOf, signIn, verifierOf, withServer, type SignedIn } from "./agent-support.ts";
+import { ACCOUNT, OTHER_ACCOUNT, authorizePath, CLIENT_REDIRECT, connectAgent, fieldOf, json, member, parse, registeredClient, requestIdOf, signIn, verifierOf, withServer, type SignedIn } from "./agent-support.ts";
 import { commissionBody, loopbackRequest, testDeps, type LoopbackResponse } from "./support.ts";
 
 const UID = "11111111-1111-4111-8111-111111111111";
@@ -176,6 +178,55 @@ describe("owner admission on mounted production routes", () => {
     });
   });
 
+  test("archive batches stale sends without splitting admission loss from visibility", async () => {
+    class ArchiveDatabase extends MemoryStateDatabase {
+      archiveWrites: string[] = [];
+      override async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+        const writes: string[] = [];
+        const result = await super.transaction((tx) => body({
+          ...tx,
+          create: (path, value) => { writes.push(path); tx.create(path, value); },
+          set: (path, value) => { writes.push(path); tx.set(path, value); },
+          delete: (path) => { writes.push(path); tx.delete(path); },
+        }));
+        if (writes.includes(studioArchivedPath(ACCOUNT))) this.archiveWrites = writes;
+        return result;
+      }
+    }
+    const db = new ArchiveDatabase();
+    const deps = testDeps({ db, databaseUid: UID, testOnlySimulatedHoldWriterCutover: async () => true });
+    const owner = await signIn(deps, ACCOUNT);
+    await db.transaction(async (tx) => { tx.create(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([OWNER_EMAIL])); });
+    await withServer(deps, [], async (port) => {
+      const created = await request(port, owner, "POST", "/api/studio/productions", commissionBody("Archive batch", "archive-batch"));
+      expect(created.status).toBe(200);
+      const productionId = fieldOf(parse(created), "productionId");
+      const accounts: string[] = [];
+      for (let index = 0; index < 20; index++) {
+        const email = `archive-${index}@example.test`;
+        const invited = await request(port, owner, "POST", `/api/studio/productions/${productionId}/invitations`, { email, role: "approver" });
+        expect(invited.status).toBe(200);
+        const accountId = await readIdentity(db, email);
+        if (accountId === null) throw new Error("invited account missing");
+        accounts.push(accountId);
+      }
+      const address = { accountId: ACCOUNT, productionId };
+      const requestIds = Array.from({ length: 44 }, (_, index) => `req_archive_${index}`);
+      await db.transaction(async (tx) => {
+        tx.set(studioChangeSendReadinessPath(address), TEST_READINESS);
+        tx.set(studioChangeSendIndexPath(address), { format: "studio-change-send-index-v1", requestIds });
+        for (const id of requestIds) tx.set(studioChangeSendPath(ACCOUNT, productionId, id), { format: "studio-change-request-sent-v1", state: "sending", claimId: "expired", expiresAtMs: deps.clock.now() - 60_000 });
+      });
+      const archived = await request(port, owner, "POST", `/api/studio/productions/${productionId}/archive`, {});
+      if (archived.status !== 200) throw new Error(`archive refused: ${archived.status} ${archived.body}`);
+      expect(await isStudioProductionArchived(db, address)).toBe(true);
+      for (const accountId of accounts) {
+        expect((await db.get<{ admissionGeneration: number }>(`studioAccounts/${accountId}`))?.admissionGeneration).toBe(2);
+        expect(db.archiveWrites).toContain(`studioAccounts/${accountId}`);
+      }
+    });
+  });
+
   test("a former owner keeps an unrelated invitation but cannot read or write their former production", async () => {
     const db = new MemoryStateDatabase();
     const deps = testDeps({ db, databaseUid: UID });
@@ -201,6 +252,16 @@ describe("owner admission on mounted production routes", () => {
       expect(invitation.status).toBe(200);
       const clientId = await registeredClient(port);
       const connected = await connectAgent(port, deps, owner, clientId, verifierOf());
+      const agentOf = async (id: string) => {
+        const response = await request(port, owner, "GET", "/api/studio/account/agents");
+        expect(response.status).toBe(200);
+        const rows = member(parse(response), "agents");
+        if (!Array.isArray(rows)) throw new Error("connected agents missing");
+        const row: unknown = rows.find((candidate: unknown) => member(candidate, "clientId") === id);
+        if (row === undefined) throw new Error("agent absent from connected view");
+        return row;
+      };
+      expect(fieldOf(await agentOf(clientId), "status")).toBe("connected");
       const authenticated = await verifyAccessToken(deps, connected.access);
       expect(authenticated).not.toBeNull();
       if (authenticated === null) throw new Error("agent was not admitted");
@@ -263,9 +324,16 @@ describe("owner admission on mounted production routes", () => {
       expect(await verifyAccessToken(deps, connected.access)).toBeNull();
       await expect(tokenRequest(deps, refresh)).rejects.toMatchObject({ code: "invalid_grant" });
       expect((await request(port, owner, "GET", ownRoot)).status).toBe(200);
+      const staleAgent = await agentOf(clientId);
+      expect(fieldOf(staleAgent, "status")).toBe("reconnect_required");
       const reapprovedClient = await registeredClient(port);
       const reapproved = await connectAgent(port, deps, owner, reapprovedClient, verifierOf());
       expect(await verifyAccessToken(deps, reapproved.access)).not.toBeNull();
+      expect(fieldOf(await agentOf(reapprovedClient), "status")).toBe("connected");
+      const revoke = member(staleAgent, "revoke");
+      if (revoke === null || revoke === undefined) throw new Error("stale grant cannot be revoked");
+      expect((await request(port, owner, "POST", fieldOf(revoke, "path"), {})).status).toBe(200);
+      expect(fieldOf(await agentOf(clientId), "status")).toBe("revoked");
       // Model the generation that a coordinated admission-loss writer will commit; that writer is not exercised here.
       await db.transaction(async (tx) => {
         const account = await tx.get<Record<string, unknown>>(`studioAccounts/${ACCOUNT}`);
