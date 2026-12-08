@@ -100,6 +100,10 @@ describe("master output guards", () => {
     expect(masterSoundLengthDifference({ sampleCount: null, sampleRate: 48000 }, { sampleCount: 1, sampleRate: 48000, container: "wav" })).toBeNull();
   });
   test("rejects a different output format", () => { rejected({ ...outcome, output: { ...outcome.output, facts: { ...output, container: "wav" } } }, "format_differs"); });
+  test("rejects a master with the other channel count", () => {
+    rejected({ ...outcome, output: { ...outcome.output, facts: { ...output, channels: 1 } } }, "format_differs");
+    rejected(outcome, "format_differs", { ...spec, audio: { ...spec.audio, channels: 1 } });
+  });
   test("rejects a gain the worker did not compute from the measured loudness", () => { rejected({ ...outcome, gainDb: 1 }, "loudness"); });
 });
 
