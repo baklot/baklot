@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
@@ -34,6 +34,12 @@ function violations(name: string, source: string): string[] {
     const jobs = object(workflow.jobs);
     if (object(jobs.images).environment !== "release" || JSON.stringify(object(jobs.images).needs) !== JSON.stringify(["gate", "studio-build"])) errors.push("image admission");
     if (object(jobs.promote).environment !== "release" || JSON.stringify(object(jobs.promote).needs) !== JSON.stringify(["gate", "images"])) errors.push("promotion admission");
+    if (object(jobs.images).if !== "${{ false }}" || object(jobs.promote).if !== "${{ false }}") errors.push("publisher must remain disabled");
+    const steps = object(jobs.images).steps;
+    const actions = Array.isArray(steps) ? steps.map((step) => object(step)) : [];
+    const attest = actions.findIndex((step) => typeof step.uses === "string" && step.uses.startsWith("actions/attest-build-provenance@") && !step.if && !step["continue-on-error"]);
+    const upload = actions.findIndex((step) => typeof step.uses === "string" && step.uses.startsWith("actions/upload-artifact@"));
+    if (attest < 0 || upload <= attest) errors.push("image attestation missing or skipped");
     for (const [job, expected] of Object.entries({
       gate: { contents: "read", actions: "read" },
       "studio-build": { contents: "read" },
@@ -91,6 +97,10 @@ describe("workflow policy", () => {
   test("requires unprivileged studio build", () => expect(violations("release.yml", realRelease.replace("  studio-build:\n    needs: gate\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read", "  studio-build:\n    needs: gate\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write"))).toContain("release studio-build permissions"));
   test("requires image gate dependency", () => expect(violations("release.yml", realRelease.replace("needs: [gate, studio-build]", "needs: [studio-build]"))).toContain("image admission"));
   test("requires all images before promotion", () => expect(violations("release.yml", realRelease.replace("needs: [gate, images]", "needs: [gate]"))).toContain("promotion admission"));
+  test("rejects an enabled image publisher", () => expect(violations("release.yml", realRelease.replace("    if: ${{ false }}\n", ""))).toContain("publisher must remain disabled"));
+  test("rejects an enabled promotion", () => expect(violations("release.yml", realRelease.replace("  promote:\n    if: ${{ false }}", "  promote:"))).toContain("publisher must remain disabled"));
+  test("rejects missing image attestation", () => expect(violations("release.yml", realRelease.replace("actions/attest-build-provenance@", "other/attest@"))).toContain("image attestation missing or skipped"));
+  test("rejects skipped image attestation", () => expect(violations("release.yml", realRelease.replace("      - uses: actions/attest-build-provenance@", "      - if: ${{ false }}\n        uses: actions/attest-build-provenance@"))).toContain("image attestation missing or skipped"));
   const pages = `on:\n  push:\n    branches: [main]\npermissions:\n  contents: read\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    permissions:\n      pages: write\n      id-token: write\n    steps:\n      - uses: actions/deploy-pages@0123456789012345678901234567890123456789\n`;
   test("allows the Pages deploy job to write Pages", () => expect(violations("pages.yml", pages)).toEqual([]));
   test("rejects Pages write outside the deploy job", () => expect(violations("pages.yml", pages.replace("  deploy:", "  build:"))).toContain("write permission"));
@@ -120,7 +130,7 @@ describe("release admission", () => {
     ["pr-only", false], ["wrong-sha", false], ["moved", false], ["failed", false],
     ["empty", false], ["fetch", false], ["ambiguous", false], ["missing-job", false],
     ["bad-creation", false], ["bad-immutability", false], ["rules-fetch", false], ["publisher-sha", false],
-    ["recheck", true], ["recheck-moved", false], ["annotated", true], ["annotated-moved", false],
+    ["recheck", true], ["recheck-moved", false], ["annotated", true], ["annotated-moved", false], ["missing-bypass", true], ["missing-rule-fields", false],
   ] as const) {
     test(scenario, () => {
       const dir = mkdtempSync(join(tmpdir(), "baklot-release-gate-"));
@@ -133,11 +143,10 @@ describe("release admission", () => {
           repository: repo, head_repository: scenario === "foreign" ? { full_name: "other/fork" } : repo,
         } });
         const conditions = { ref_name: { include: ["refs/tags/v*.*.*"], exclude: [] } };
-        write("creation.json", { target: "tag", enforcement: "active", conditions, rules: [{ type: "creation" }],
-          bypass_actors: scenario === "bad-creation" ? [] : [{ actor_id: 5, actor_type: "RepositoryRole", bypass_mode: "always" }] });
+        write("creation.json", { target: "tag", enforcement: "active", conditions: scenario === "missing-rule-fields" ? { ref_name: { include: ["refs/tags/v*.*.*"] } } : conditions,
+          rules: scenario === "bad-creation" ? [] : [{ type: "creation" }] });
         write("immutable.json", { target: "tag", enforcement: "active", conditions,
-          rules: [{ type: "update" }, { type: "deletion" }],
-          bypass_actors: scenario === "bad-immutability" ? [{ actor_id: 5, actor_type: "RepositoryRole", bypass_mode: "always" }] : [] });
+          rules: scenario === "bad-immutability" ? [{ type: "update" }] : [{ type: "update" }, { type: "deletion" }] });
         write("workflow.json", { id: 7, path: ".github/workflows/release-request.yml", state: "active" });
         write("branches.json", scenario === "ambiguous" ? [{ ref: "refs/heads/v1.2.3" }] : []);
         const annotated = scenario.startsWith("annotated");
@@ -180,11 +189,13 @@ esac
             GITHUB_REPOSITORY: "baklot/baklot", GITHUB_EVENT_PATH: join(dir, "event.json"), GITHUB_OUTPUT: output,
             RELEASE_TAG: "v1.2.3", RELEASE_SHA: sha, RELEASE_TAG_OBJECT: sha,
             GITHUB_SHA: scenario === "publisher-sha" ? other : sha, RELEASE_TAG_CREATION_RULESET_ID: "1",
-            RELEASE_TAG_IMMUTABLE_RULESET_ID: "2", RELEASE_TAG_CREATOR_ROLE_ID: "5" },
+            RELEASE_TAG_IMMUTABLE_RULESET_ID: "2" },
           encoding: "utf8",
         });
-        expect({ scenario, status: result.status, stderr: result.stderr }).toEqual({ scenario, status: succeeds ? 0 : 1, stderr: succeeds ? "" : result.stderr });
-        if (succeeds && !recheck) expect(readFileSync(output, "utf8")).toBe(`sha=${sha}\ntag=v1.2.3\ntag_object=${annotated ? other : sha}\n`);
+        expect(result.status).toBe(1);
+        expect(existsSync(output)).toBe(false);
+        if (succeeds) expect(result.stderr).toContain("Publication disabled:");
+        else expect(result.stderr).not.toContain("Publication disabled:");
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

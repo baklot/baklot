@@ -7,21 +7,19 @@ repo="${GITHUB_REPOSITORY:?}"
 
 check_rules() {
   local create_id="${RELEASE_TAG_CREATION_RULESET_ID:?}" immutable_id="${RELEASE_TAG_IMMUTABLE_RULESET_ID:?}"
-  local role_id="${RELEASE_TAG_CREATOR_ROLE_ID:?}" create immutable
-  [[ "$create_id" =~ ^[0-9]+$ && "$immutable_id" =~ ^[0-9]+$ && "$role_id" =~ ^[0-9]+$ && "$create_id" != "$immutable_id" ]] || fail 'Invalid tag ruleset configuration'
+  local create immutable
+  [[ "$create_id" =~ ^[0-9]+$ && "$immutable_id" =~ ^[0-9]+$ && "$create_id" != "$immutable_id" ]] || fail 'Invalid tag ruleset configuration'
   create="$(api "repos/$repo/rulesets/$create_id")"
   immutable="$(api "repos/$repo/rulesets/$immutable_id")"
-  printf '%s' "$create" | jq -e --argjson role "$role_id" '
+  printf '%s' "$create" | jq -e '
     .target == "tag" and .enforcement == "active" and
     .conditions.ref_name.include == ["refs/tags/v*.*.*"] and .conditions.ref_name.exclude == [] and
-    any(.rules[]; .type == "creation") and
-    .bypass_actors == [{"actor_id": $role, "actor_type": "RepositoryRole", "bypass_mode": "always"}]
+    any(.rules[]; .type == "creation")
   ' >/dev/null || fail 'Tag creation policy missing or unsafe'
   printf '%s' "$immutable" | jq -e '
     .target == "tag" and .enforcement == "active" and
     .conditions.ref_name.include == ["refs/tags/v*.*.*"] and .conditions.ref_name.exclude == [] and
-    any(.rules[]; .type == "update") and any(.rules[]; .type == "deletion") and
-    .bypass_actors == []
+    any(.rules[]; .type == "update") and any(.rules[]; .type == "deletion")
   ' >/dev/null || fail 'Tag immutability policy missing or unsafe'
 }
 
@@ -49,8 +47,7 @@ resolve_tag() {
 if [ "${1:-}" = recheck ]; then
   check_rules
   [ "$(resolve_tag "${RELEASE_TAG:?}")" = "${RELEASE_TAG_OBJECT:?}:${RELEASE_SHA:?}" ] || fail 'Tag moved before publication'
-  echo 'Tag still points to admitted commit'
-  exit 0
+  fail 'Publication disabled: ruleset bypass and creation-time authorization cannot be verified with this token'
 fi
 
 request="$(jq -ce '.workflow_run' "${GITHUB_EVENT_PATH:?}")" || fail 'Missing request event'
@@ -84,5 +81,4 @@ printf '%s' "$jobs" | jq -e '
   all($expected[]; . as $name | [$jobs[] | select(.name == $name and .status == "completed" and .conclusion == "success")] | length == 1)
 ' >/dev/null || fail 'CI jobs are missing or unsuccessful'
 [ "$(resolve_tag "$tag")" = "$raw:$sha" ] || fail 'Tag moved during admission'
-printf 'sha=%s\ntag=%s\ntag_object=%s\n' "$sha" "$tag" "$raw" >> "${GITHUB_OUTPUT:?}"
-echo 'CI gate passed'
+fail 'Publication disabled: ruleset bypass and creation-time authorization cannot be verified with this token'
