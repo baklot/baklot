@@ -11,6 +11,7 @@ import { loadSession, sessionPath } from "../server/session.ts";
 import { AgentAccessLost, assertAgentAccessCurrent, consentView, decideConsent, tokenRequest, verifyAccessToken } from "../server/oauth.ts";
 import { strictAdmissionDatabase } from "../../../packages/pipeline/src/hosted/studio/admission-reader.ts";
 import { assertStudioAccessCurrent, studioAccessOf, StudioAccessRefused } from "../../../packages/pipeline/src/hosted/studio/access.ts";
+import { changeStudioOwnerRoster } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { initialStudioOwnerRoster, nextStudioOwnerRoster, parseStudioOwnerRoster, STUDIO_OWNER_ROSTER_PATH } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
 import { studioStageNotesHeadPath } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { ACCOUNT, OTHER_ACCOUNT, authorizePath, CLIENT_REDIRECT, connectAgent, fieldOf, json, parse, registeredClient, requestIdOf, signIn, verifierOf, withServer, type SignedIn } from "./agent-support.ts";
@@ -27,6 +28,25 @@ function request(port: number, session: SignedIn, method: "GET" | "POST", path: 
 }
 
 describe("owner admission on mounted production routes", () => {
+  test("removing the last owner basis invalidates dormant sessions through readmission", async () => {
+    const db = new MemoryStateDatabase();
+    const deps = testDeps({ db, databaseUid: UID });
+    const owner = await signIn(deps, ACCOUNT);
+    await db.transaction(async (tx) => { tx.create(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([OWNER_EMAIL])); });
+    await withServer(deps, [], async (port) => {
+      expect((await request(port, owner, "GET", "/auth/session")).status).toBe(200);
+      await changeStudioOwnerRoster(db, { expectedRevision: 1, owners: [] });
+      expect((await db.get<{ admissionGeneration: number }>(`studioAccounts/${ACCOUNT}`))?.admissionGeneration).toBe(2);
+      const unchanged = db.exportDocuments();
+      await expect(changeStudioOwnerRoster(db, { expectedRevision: 1, owners: [OWNER_EMAIL] })).rejects.toThrow("studio owner roster changed");
+      expect(db.exportDocuments()).toEqual(unchanged);
+      await changeStudioOwnerRoster(db, { expectedRevision: 2, owners: [OWNER_EMAIL] });
+      expect((await request(port, owner, "GET", "/auth/session")).status).toBe(401);
+      const fresh = await signIn(deps, ACCOUNT);
+      expect((await request(port, fresh, "GET", "/auth/session")).status).toBe(200);
+    });
+  });
+
   test("a session sees one owner-roster snapshot when removal races its read", async () => {
     const db = new MemoryStateDatabase();
     const deps = testDeps({ db, databaseUid: UID });
@@ -214,10 +234,8 @@ describe("owner admission on mounted production routes", () => {
       const oldAccess = await studioAccessOf(strictAdmissionDatabase(db), { accountId: ACCOUNT, email: OWNER_EMAIL }, ownId);
       const savedHead = await db.get(studioStageNotesHeadPath(address, "pages"));
       expect(savedHead).not.toBeNull();
-      await db.transaction(async (tx) => {
-        const roster = parseStudioOwnerRoster(await tx.get(STUDIO_OWNER_ROSTER_PATH));
-        tx.set(STUDIO_OWNER_ROSTER_PATH, nextStudioOwnerRoster(roster, [OTHER_EMAIL]));
-      });
+      await changeStudioOwnerRoster(db, { expectedRevision: 1, owners: [OTHER_EMAIL] });
+      expect((await db.get<{ admissionGeneration: number }>(`studioAccounts/${ACCOUNT}`))?.admissionGeneration).toBe(1);
       expect((await request(port, owner, "GET", ownRoot)).status).toBe(404);
       expect(await verifyAccessToken(deps, connected.access)).toBeNull();
       await expect(consentView(deps, unapprovedId, ACCOUNT)).rejects.toMatchObject({ code: "not_found" });
@@ -232,10 +250,7 @@ describe("owner admission on mounted production routes", () => {
       expect(denied.status).toBe(404);
       expect(await db.get(studioStageNotesHeadPath(address, "pages"))).toEqual(savedHead);
       await expect(db.transaction((tx) => assertStudioAccessCurrent(tx, oldAccess))).rejects.toBeInstanceOf(StudioAccessRefused);
-      await db.transaction(async (tx) => {
-        const roster = parseStudioOwnerRoster(await tx.get(STUDIO_OWNER_ROSTER_PATH));
-        tx.set(STUDIO_OWNER_ROSTER_PATH, nextStudioOwnerRoster(roster, [OWNER_EMAIL, OTHER_EMAIL]));
-      });
+      await changeStudioOwnerRoster(db, { expectedRevision: 2, owners: [OWNER_EMAIL, OTHER_EMAIL] });
       await expect(db.transaction((tx) => assertStudioAccessCurrent(tx, oldAccess))).rejects.toBeInstanceOf(StudioAccessRefused);
       expect(await verifyAccessToken(deps, connected.access)).toBeNull();
       await expect(tokenRequest(deps, refresh)).rejects.toMatchObject({ code: "invalid_grant" });

@@ -3,9 +3,9 @@ import { normalizedEmailSchema, opaqueAccountIdSchema, productionIdSchema } from
 import { invitationSchema, type StudioInvitation, type StudioInvitedRole } from "../../../../core/src/studio/invitation.ts";
 import { validateStudioPolicySnapshot, type StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
-import { canonicalStateJson } from "../state-values.ts";
-import { requiresStrictAdmission } from "./admission-reader.ts";
-import { nextStudioPersonGeneration, studioOwnerTermFrom, studioPersonGeneration } from "./person-admission-state.ts";
+import { bufferedTransaction, canonicalStateJson } from "../state-values.ts";
+import { requiresStrictAdmission, strictAdmissionDatabase } from "./admission-reader.ts";
+import { nextStudioOwnerRoster, nextStudioPersonGeneration, parseStudioOwnerRoster, STUDIO_OWNER_ROSTER_PATH, studioOwnerTermFrom, studioPersonGeneration, studioPersonIdentityPath, type StudioOwnerRoster } from "./person-admission-state.ts";
 import {
   StudioAccessRefused, studioAccessFrom, studioInvitationPath, studioInvitationWithdrawalPath,
   studioMemberEntries, studioMemberIndexPath, type StudioMemberEntry
@@ -342,6 +342,38 @@ export async function prepareStudioProductionAdmissions(reader: StateTransaction
   return async (staged) => {
     for (const finish of finishers) await finish(staged);
   };
+}
+
+/** The reviewed owner list and every resulting loss of person admission commit together. */
+export async function changeStudioOwnerRoster(db: StateDatabase, input: { readonly expectedRevision: number; readonly owners: readonly string[] }): Promise<StudioOwnerRoster> {
+  return strictAdmissionDatabase(db).transaction(async (raw) => {
+    const staged = bufferedTransaction(raw);
+    const tx = staged.tx;
+    const before = parseStudioOwnerRoster(await tx.get(STUDIO_OWNER_ROSTER_PATH));
+    if (before.revision !== input.expectedRevision) throw new StateConflict("studio owner roster changed");
+    const next = nextStudioOwnerRoster(before, input.owners);
+    if (next.revision === before.revision) return before;
+    const active = new Set(next.owners.filter((owner) => owner.active).map((owner) => owner.email));
+    tx.set(STUDIO_OWNER_ROSTER_PATH, next);
+    for (const owner of before.owners) {
+      if (!owner.active || active.has(owner.email)) continue;
+      const identity = await tx.get<Record<string, unknown>>(studioPersonIdentityPath(owner.email));
+      if (identity === null) continue;
+      if (identity.format !== "studio-identity-v1" || identity.email !== owner.email || !opaqueAccountIdSchema.safeParse(identity.accountId).success) {
+        throw new StudioInvitationRefused("not_found");
+      }
+      const accountId = identity.accountId as string;
+      const account = await tx.get<Record<string, unknown>>(`studioAccounts/${accountId}`);
+      if (account === null || account.format !== "studio-account-v1" || account.email !== owner.email) throw new StudioInvitationRefused("not_found");
+      if (account.proof !== undefined) continue;
+      const generation = studioPersonGeneration(account);
+      if (!await studioInvitationAdmitsFrom(tx, owner.email, accountId)) {
+        tx.set(`studioAccounts/${accountId}`, { ...account, admissionGeneration: nextStudioPersonGeneration(generation, true, false) });
+      }
+    }
+    staged.flush(raw);
+    return next;
+  });
 }
 
 function invitationClock(rt: Pick<StudioRuntime, "clock">): { readonly now: number; readonly at: string } {
