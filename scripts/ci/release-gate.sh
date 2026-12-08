@@ -4,6 +4,12 @@ set -euo pipefail
 fail() { echo "$*" >&2; exit 1; }
 api() { gh api "$@" || fail 'GitHub API read failed'; }
 repo="${GITHUB_REPOSITORY:?}"
+cutoff=74a3ae97cd31ff8805c20e312ac6b3f4902958c5
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+
+check_cutoff() {
+  git -C "$root" merge-base --is-ancestor "$cutoff" "$1" || fail 'Tagged commit predates the release policy cutoff'
+}
 
 check_rules() {
   local create_id="${RELEASE_TAG_CREATION_RULESET_ID:?}" immutable_id="${RELEASE_TAG_IMMUTABLE_RULESET_ID:?}"
@@ -57,6 +63,7 @@ actor_id="${RELEASE_AUTHORIZED_ACTOR_ID:?}"
 
 if [ "${1:-}" = recheck ]; then
   [ "${GITHUB_SHA:?}" = "${RELEASE_SHA:?}" ] || fail 'Publisher revision differs from admitted source'
+  check_cutoff "$RELEASE_SHA"
   check_rules
   [ "$(resolve_tag "${RELEASE_TAG:?}")" = "${RELEASE_TAG_OBJECT:?}:${RELEASE_SHA:?}" ] || fail 'Tag moved before publication'
   exit 0
@@ -99,7 +106,8 @@ raw="${identity%%:*}"
 sha="${identity#*:}"
 [ "$sha" = "$request_sha" ] || fail 'Tag moved since request'
 [ "$sha" = "${GITHUB_SHA:?}" ] || fail 'Publisher revision differs from admitted source'
-git merge-base --is-ancestor "$sha" origin/main || fail 'Tagged commit is not reachable from main'
+check_cutoff "$sha"
+git -C "$root" merge-base --is-ancestor "$sha" origin/main || fail 'Tagged commit is not reachable from main'
 
 runs="$(api --paginate --slurp "repos/$repo/actions/workflows/ci.yml/runs?head_sha=$sha&event=push&branch=main&per_page=100")"
 ci_run_id="$(printf '%s' "$runs" | jq -er --arg sha "$sha" --arg repo "$repo" '

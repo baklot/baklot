@@ -35,6 +35,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/ci/release-gate.sh
+      - name: Verify immutable release policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci/check-release-immutability.sh
   studio-build:
     needs: gate
     runs-on: ubuntu-latest
@@ -42,6 +46,7 @@ jobs:
       contents: read
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -85,9 +90,12 @@ jobs:
           - name: media-fetch-broker
             file: packages/bridge/media-fetch-broker/Dockerfile
     steps:
+      - name: Reject image builds on reruns
+        run: test "$GITHUB_RUN_ATTEMPT" = 1
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
           path: .release-gate
           persist-credentials: false
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -95,11 +103,13 @@ jobs:
           ref: ${{ needs.gate.outputs.sha }}
           path: source
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - name: Download verified studio bundle
         if: matrix.name == 'studio'
-        with:
-          artifact-ids: ${{ needs.studio-build.outputs.artifact_id }}
-          path: source/apps/studio/dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ needs.studio-build.outputs.artifact_id }}
+          ARTIFACT_DIGEST: sha256:${{ needs.studio-build.outputs.artifact_digest }}
+        run: bash .release-gate/scripts/ci/download-release-artifact.sh "$ARTIFACT_ID" "$ARTIFACT_DIGEST" source/apps/studio/dist
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
@@ -139,40 +149,59 @@ jobs:
           name: release-digest-${{ matrix.name }}
           path: ${{ runner.temp }}/digest
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 90
   promote:
     if: ${{ false }}
     needs: [gate, images]
     environment: release
     runs-on: ubuntu-latest
+    concurrency:
+      group: baklot-release-promotion
+      cancel-in-progress: false
+      queue: max
     permissions:
-      contents: read
+      contents: write
       actions: read
       packages: read
-      attestations: read
+      attestations: write
+      id-token: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: release-digest-*
-          path: ${{ runner.temp }}/digests
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Select staged digest artifacts
+        id: staged
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_SHA: ${{ needs.gate.outputs.sha }}
+        run: bash scripts/ci/select-release-digests.sh
+      - name: Download verified digest artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAGED_ARTIFACTS: ${{ steps.staged.outputs.artifacts }}
+        run: bash scripts/ci/download-release-digests.sh "$RUNNER_TEMP/digests"
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Verify staged image attestations
+      - name: Prepare verified release manifest
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.gate.outputs.tag }}
           RELEASE_SHA: ${{ needs.gate.outputs.sha }}
           RELEASE_TAG_OBJECT: ${{ needs.gate.outputs.tag_object }}
         run: |
-          bash scripts/ci/release-gate.sh recheck
-          bash scripts/ci/verify-release-images.sh "$RUNNER_TEMP/digests" staged
-          echo 'Promotion disabled: immutable completion and conflict-safe alias writes remain unproven' >&2
-          exit 1
+          bash scripts/ci/promote-release-images.sh "$RUNNER_TEMP/digests" "$RUNNER_TEMP/release-manifest.json"
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: ${{ runner.temp }}/release-manifest.json
+      - name: Publish verified release manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.gate.outputs.tag }}
+          RELEASE_SHA: ${{ needs.gate.outputs.sha }}
+          RELEASE_TAG_OBJECT: ${{ needs.gate.outputs.tag_object }}
+        run: bash scripts/ci/publish-release-manifest.sh "$RUNNER_TEMP/digests" "$RUNNER_TEMP/release-manifest.json"
