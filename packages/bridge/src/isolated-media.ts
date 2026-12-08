@@ -26,6 +26,7 @@ import { MEDIA_PROBE_TIMEOUT_MS, REVIEW_MAX_FRAMES, REVIEW_MAX_WINDOWS, REVIEW_M
 import { studioReviewPartsDigest } from "../../core/src/studio/review-media.ts";
 import { MEASURE_FORMAT, MEASURE_MAX_ENVELOPE_BYTES, measureEnvelopeSchema, measureOutcomeSchema, unaccountedChecks, type MeasureFile, type MeasureOutcome } from "../../pipeline/src/hosted/studio/instruments/media/wire.ts";
 import { skipAllowed } from "../../pipeline/src/hosted/studio/instruments/media/measure-skips.ts";
+import { loadStudioPack } from "../../pipeline/src/hosted/studio/pack/load.ts";
 export type { ReviewImage, ReviewSound, ReviewMediaFailureCode, ReviewMediaOutcome, ReviewMediaRequest, ReviewMediaResult } from "./inspection/review-media.ts";
 export { ReviewMediaError } from "./inspection/review-media.ts";
 export type { MasterFacts, MasterFailureCode, MasterLoudness, MasterOutcome, MasterRequest } from "./inspection/master-contract.ts";
@@ -483,6 +484,12 @@ export function discardSource(stream: Readable): void {
 }
 
 
+export class TimelineInspectionUnavailableError extends Error {
+ constructor() {
+  super("Timeline archive inspection is unavailable in the linked pack");
+  this.name = "TimelineInspectionUnavailableError";
+ }
+}
 export class IsolatedMediaClient implements IsolatedMediaPort, IsolatedMeasurePort {
  private readonly audience?: string;
  private readonly tokenProvider: (audience: string) => Promise<string>;
@@ -1147,7 +1154,9 @@ export class IsolatedMediaClient implements IsolatedMediaPort, IsolatedMeasurePo
   return { sourceDigest: req.sourceDigest, controlDigest: req.controlDigest, evidence, controlResults: controls, technical, reviewStrip: { digest: persisted.digest, frames, columns, rows, cellWidth, cellHeight }, motion_presence: raw.motion_presence as Record<string, unknown>, shot_continuity: raw.shot_continuity as Record<string, unknown>, camera_stability: raw.camera_stability as Record<string, unknown> };
  }
 
+
  async inspectTimelineArchive(req: TimelineInspectionRequest): Promise<{ readonly archiveDigest: ArtifactDigest; readonly contentDigest: ArtifactDigest; readonly verified: true }> {
+  if (typeof loadStudioPack().code.decoder.inspect_timeline_archive !== "function") throw new TimelineInspectionUnavailableError();
   if (!DIGEST_REGEX.test(req.archiveDigest) || !DIGEST_REGEX.test(req.contentDigest) || !Array.isArray(req.expectedSourceDigests) || !req.expectedSourceDigests.length || req.expectedSourceDigests.some(value => !DIGEST_REGEX.test(value)) || new Set(req.expectedSourceDigests).size !== req.expectedSourceDigests.length || req.expectedSourceDigests.some((value, index) => index > 0 && req.expectedSourceDigests[index - 1]! >= value)) throw new Error("Invalid timeline archive binding");
   if (!req.expectedRequest || !Array.isArray(req.expectedRequest.shots) || !Array.isArray(req.expectedRequest.narration) || req.expectedRequest.shots.some(shot => shot.renderKind === "composed") || !req.expectedOutcome || req.expectedOutcome.timelineBundle?.archiveDigest !== req.archiveDigest || req.expectedOutcome.timelineBundle.contentDigest !== req.contentDigest) throw new Error("Invalid timeline request binding");
   const sources = [...new Set([...req.expectedRequest.shots.filter(shot => shot.renderKind !== "composed").map(shot => shot.digest), ...req.expectedRequest.narration.map(cue => cue.digest), ...(req.expectedRequest.music ? [req.expectedRequest.music] : []), ...(req.expectedRequest.captionsDigest ? [req.expectedRequest.captionsDigest] : []), ...(req.expectedRequest.ambientBeds ?? []).map(bed => bed.digest), ...(req.expectedRequest.soundEffects ?? []).map(effect => effect.digest)])].sort();

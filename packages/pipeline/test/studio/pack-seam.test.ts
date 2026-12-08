@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { ENGINE_PACK_API, ENGINE_REFERENCED_TECHNIQUES, validateStudioPack, type StudioPack } from "../../src/hosted/studio/pack/api.ts";
+import { ENGINE_DECODER_OPERATIONS, ENGINE_PACK_API, ENGINE_REFERENCED_TECHNIQUES, validateStudioPack, type StudioPack } from "../../src/hosted/studio/pack/api.ts";
 
 const root = mkdtempSync(join(tmpdir(), "pack-seam-"));
 const dir = join(root, "content/techniques");
@@ -109,7 +109,11 @@ describe("studio pack seam", () => {
  test("refuses non-callable operations and decoder collisions", () => {
   const pack = fixture();
   expect(() => validateStudioPack({ ...pack, code: { ...pack.code, inspection: { x: 1 } } }, undefined, root)).toThrow("inspection operation x is not callable");
-  expect(() => validateStudioPack({ ...pack, code: { ...pack.code, decoder: { probe: async () => null } } }, undefined, root)).toThrow("decoder operation probe collides");
+  expect(ENGINE_DECODER_OPERATIONS).toHaveLength(13);
+  for (const name of ENGINE_DECODER_OPERATIONS) {
+   expect(() => validateStudioPack({ ...pack, code: { ...pack.code, decoder: { [name]: async () => null } } }, undefined, root)).toThrow(`decoder operation ${name} collides`);
+  }
+  expect(() => validateStudioPack({ ...pack, code: { ...pack.code, decoder: { inspect_timeline_archive: async () => null } } }, undefined, root)).not.toThrow();
  });
 });
 

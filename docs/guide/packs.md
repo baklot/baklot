@@ -14,7 +14,7 @@ This reads the pack's `pack.json`, `release.json` and `content/evidence.json`, c
 
 Linking a different pack means running `pack:link` against a different folder. The engine source does not change.
 
-The studio, inspection, render and assembly images accept the Docker build argument `PACK_DIR`, defaulting to `packs/starter`. Supply another pack directory in the build context with `--build-arg PACK_DIR=packs/<id>`; each image copies it at that path, generates its own pack link and runs the pack's `release.ts --check` during the build. The media-fetch broker does not load a pack.
+The studio, inspection, render and assembly images accept the Docker build argument `PACK_DIR`, defaulting to `packs/starter`. Supply a relative path below `packs/` with `--build-arg PACK_DIR=packs/<id>`. Each build links the full pack and runs its `release.ts --check`, then copies only the declared runtime files to the same path in the image. The installed pack is loaded during the build, so missing imports or other required files fail the build. The media-fetch broker does not load a pack.
 
 ## What is in a pack
 
@@ -40,6 +40,7 @@ packs/starter/
   "version": "0.1.0",
   "engineApi": 1,
   "runtime": ["pack.json", "release.json", "index.ts", "checks/**", "controls/**",
+              "catalog/providers.json", "catalog/affiliates.json",
               "catalog/catalog-lock.json", "catalog/catalog/**", "content/**"],
   "instruments": {
     "basic-plan-schema": { "module": "checks/plan-schema.ts" }
@@ -49,7 +50,7 @@ packs/starter/
 
 - `id` is lower case words joined by hyphens.
 - `engineApi` must equal the engine's pack API version, currently `1`. A pack written for another version is refused.
-- `runtime` lists the files the deployed image carries. Anything else (sources, generators, tests) stays out of the image.
+- `runtime` lists files relative to the pack root. Literal paths and recursive globs are supported; each declaration must match at least one regular file. Absolute paths, `.` or `..` components, symlinks, and special files are rejected. The pack itself must contain no symlinks. File permissions are preserved. Anything not declared stays out of image layers.
 - `instruments` declares every instrument the pack ships, by module path inside the pack. A path outside the pack is refused.
 
 ### The code

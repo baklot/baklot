@@ -169,9 +169,11 @@ function record(value: unknown): value is Record<string, unknown> {
 function stringList(value: unknown): value is readonly string[] {
  return Array.isArray(value) && value.every((item) => typeof item === "string" && item.length > 0);
 }
-const ENGINE_DECODER_OPERATIONS: Readonly<Record<string, true>> = {
- probe: true, frame: true, strip: true, clip: true, contact_sheet: true, probe_audio: true, image_to_video: true, measure: true,
-};
+export const ENGINE_DECODER_OPERATIONS = [
+ "probe", "frame", "strip", "clip", "contact_sheet", "probe_audio", "image_to_video", "measure",
+ "probe_media", "transcribe", "review_media", "master", "listening_rough",
+] as const;
+const ENGINE_DECODER_OPERATION_SET: ReadonlySet<string> = new Set(ENGINE_DECODER_OPERATIONS);
 
 function validatePackCode(code: Record<string, unknown>, root: string | undefined): void {
  if (!record(code.techniques)) throw new StudioPackInvalidError("technique implementations are missing");
@@ -188,7 +190,7 @@ function validatePackCode(code: Record<string, unknown>, root: string | undefine
   if (!record(operations)) throw new StudioPackInvalidError(`${table} operations are missing`);
   for (const [name, operation] of Object.entries(operations)) {
    if (typeof operation !== "function") throw new StudioPackInvalidError(`${table} operation ${name} is not callable`);
-   if (table === "decoder" && Object.hasOwn(ENGINE_DECODER_OPERATIONS, name)) throw new StudioPackInvalidError(`decoder operation ${name} collides with an engine operation`);
+   if (table === "decoder" && ENGINE_DECODER_OPERATION_SET.has(name)) throw new StudioPackInvalidError(`decoder operation ${name} collides with an engine operation`);
   }
  }
  if (!record(code.inspectionSkips)) throw new StudioPackInvalidError("inspection skips are missing");
