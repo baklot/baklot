@@ -17,6 +17,7 @@ import { TRANSCRIBE_TIMEOUT_MS } from "../src/sandbox-launch.ts";
 import { FramedMediaStreamParser, writeFramedMediaStream, type ConstituentFile } from "../src/media-framing.ts";
 import { once } from "node:events";
 import { loadStudioPack } from "../../pipeline/src/hosted/studio/pack/load.ts";
+import { ENGINE_DECODER_OPERATIONS } from "../../pipeline/src/hosted/studio/pack/api.ts";
 import { measureFromStream } from "./measure.ts";
 import type { ArtifactDigest } from "../../core/src/domain.ts";
 
@@ -139,7 +140,7 @@ async function main() {
  }
 
  const decoder = loadStudioPack().code.decoder;
- const validOps = ["probe", "probe_audio", "image_to_video", "frame", "strip", "clip", "contact_sheet", "review_media", "master", "listening_rough", "probe_media", "transcribe", ...Object.keys(decoder)];
+ const validOps: readonly string[] = [...ENGINE_DECODER_OPERATIONS, ...Object.keys(decoder)];
  if (!validOps.includes(request.operation)) {
   throw new Error(`unsupported decoder operation: ${request.operation}`);
  }
