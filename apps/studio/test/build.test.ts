@@ -98,8 +98,8 @@ describe("studio client build", () => {
     expect(identity.some((name) => name.startsWith("assets/images/"))).toBe(true);
     const outputs = await outputsOf(first);
     const chunks = outputs.filter((name) => CHUNK.test(name));
-    const sheets = outputs.filter((name) => SHARED_STYLES.test(name) || BOARD_STYLES.test(name) || CHECKS_STYLES.test(name) || WORKSPACE_STYLES.test(name) || EDIT_STYLES.test(name) || CAPABILITIES_STYLES.test(name) || DELIV_STYLES.test(name));
-    expect(sheets).toHaveLength(7);
+    const sheets = outputs.filter((name) => SHARED_STYLES.test(name) || SHOTS_STYLES.test(name) || BOARD_STYLES.test(name) || CHECKS_STYLES.test(name) || WORKSPACE_STYLES.test(name) || EDIT_STYLES.test(name) || CAPABILITIES_STYLES.test(name) || DELIV_STYLES.test(name));
+    expect(sheets).toHaveLength(8);
     expect(outputs.filter((name) => !chunks.includes(name) && !sheets.includes(name))).toEqual([...identity, "app.css", "app.js", "boot.js", "index.html", STUDIO_PROVENANCE_FILE].sort());
     expect(chunks.some((name) => name.startsWith("archived-"))).toBe(true);
     expect(chunks.some((name) => name.startsWith("shared-"))).toBe(true);
@@ -349,7 +349,7 @@ describe("studio client build", () => {
       expect({ name, withinBudget: size <= 200_000 }).toEqual({ name, withinBudget: true });
       total += size;
     }
-    for (const stylesheet of (await outputsOf(first)).filter((name) => name === "app.css" || SHARED_STYLES.test(name) || BOARD_STYLES.test(name) || CHECKS_STYLES.test(name) || WORKSPACE_STYLES.test(name) || EDIT_STYLES.test(name) || CAPABILITIES_STYLES.test(name) || DELIV_STYLES.test(name))) {
+    for (const stylesheet of (await outputsOf(first)).filter((name) => name === "app.css" || SHARED_STYLES.test(name) || SHOTS_STYLES.test(name) || BOARD_STYLES.test(name) || CHECKS_STYLES.test(name) || WORKSPACE_STYLES.test(name) || EDIT_STYLES.test(name) || CAPABILITIES_STYLES.test(name) || DELIV_STYLES.test(name))) {
       const size = (await stat(path.join(first, stylesheet))).size;
       expect({ stylesheet, withinBudget: size <= 80_000 }).toEqual({ stylesheet, withinBudget: true });
     }

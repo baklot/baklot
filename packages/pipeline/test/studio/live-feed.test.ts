@@ -232,17 +232,19 @@ describe("the live feed around a database", () => {
     expect(studioLiveRead(head, 0, new Set(loadStudioStageRegistry().inPhaseOrder.map((stage) => stage.id))).events).toEqual([]);
   });
 
-  test("the shot acceptance call index is internal while its stage call and owner record notify their audiences", async () => {
+  test("the shot acceptance indexes are internal while its stage call and owner record notify their audiences", async () => {
     const db = new MemoryStateDatabase();
     const live = withStudioLiveFeed(db, { clock });
     const callId = `call_${"a".repeat(32)}`;
     const candidateId = `cand_${"b".repeat(32)}`;
     const index = `${production}/shotAcceptanceCalls/${callId}`;
     const link = { format: "studio-shot-acceptance-call-v1", productionId: address.productionId, callId, candidateId };
+    const fence = `${production}/shotAcceptanceState/readFence`;
+    const fenceValue = { format: "studio-shot-acceptance-read-fence-v1", candidateId };
     for (const method of ["create", "set", "delete"] as const) {
       await live.transaction(async (tx) => {
-        if (method === "delete") tx.delete(index);
-        else tx[method](index, link);
+        if (method === "delete") { tx.delete(index); tx.delete(fence); }
+        else { tx[method](index, link); tx[method](fence, fenceValue); }
       });
       await live.flushLive();
     }

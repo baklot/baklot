@@ -130,6 +130,7 @@ export const STUDIO_LIVE_FAMILIES: Readonly<Record<string, StudioLiveFamily>> = 
   ...family("none", "work", "The act journal and the scheduling records no page reads; `studioWork/resumeHold`, which a page shows as paused, is everyone's.", ["studioWork"]),
   ...family("none", "work", "A recovery marker retains a stale result digest; the completed action updates the production.", ["stalePictureResults"]),
   ...family("none", "work", "A call-to-acceptance index is written with the stage call and owner acceptance, which notify their audiences.", ["shotAcceptanceCalls"]),
+  ...family("none", "work", "The shot acceptance read fence is written with the owner's acceptance record, which already notifies the owner.", ["shotAcceptanceState"]),
   ...family("owner", "team", "Invitations are the owner's to send and to read; a member's page shows none.", ["invitations", "invitationIndex"]),
   ...family("owner", "work", "Final checks can report a production refusal whose details are intended for the owner.", ["editorialStatus"]),
   ...family("owner", "work", "Delivery work reports mastering and package progress and failures to the owner.", ["deliveryWork"]),
