@@ -8,6 +8,7 @@ import { readStudioConfig } from "../server/config.ts";
 import type { StudioServerDeps } from "../server/deps.ts";
 import { digestOf } from "../server/identity.ts";
 import { tokenPath, type AgentGrantRecord } from "../server/oauth.ts";
+import { operatorSigningMessage } from "../server/operator-proof.ts";
 import { csrfTokenFor, sessionPath, type StudioSessionRecord } from "../server/session.ts";
 import { authorizePath, CLIENT_REDIRECT, connectAgent, fieldOf, form, json, loopbackFetch, parse, registeredClient, requestIdOf, sessionChannel, verifierOf, withServer, type SignedIn } from "./agent-support.ts";
 import { manualClock } from "./browser-acts.ts";
@@ -32,6 +33,7 @@ function depsOver(db: MemoryStateDatabase, clock: { now(): number }, proof: bool
 async function mint(port: number, deps: StudioServerDeps): Promise<SignedIn> {
   const credential = generateKeyPairSync("ec", { namedCurve: "P-256" });
   const signed = operatorProofRequest({
+    ...(deps.databaseUid === undefined ? {} : { databaseUid: deps.databaseUid }),
     privateKey: signing.privateKey, timestamp: deps.clock.now(), origin: deps.config.publicOrigin,
     passkey: operatorPasskeyOf({ credentialId: randomBytes(32).toString("base64url"), publicKey: credential.publicKey }),
   });
@@ -68,6 +70,47 @@ async function expectEnded(port: number, tokens: { readonly access: string; read
 }
 
 describe("an agent connected from the proof session ends with it (SR1-PROOF-OAUTH)", () => {
+  test("the legacy signing format stays byte-for-byte stable", () => {
+    expect(operatorSigningMessage({ audience: ORIGIN, method: "POST", path: "/proof", timestamp: "1700000000000", nonce: "n", body: Buffer.alloc(0) }))
+      .toBe("backlot-studio-operator-v2\nhttp://localhost:4317\nPOST\n/proof\n1700000000000\nn\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  });
+
+  test("a signed mint cannot cross to a restored database even when the nonce is absent there", async () => {
+    const clock = manualClock(START);
+    const db = new MemoryStateDatabase();
+    const restoredDb = MemoryStateDatabase.fromDocuments(db.exportDocuments());
+    const firstUid = "11111111-1111-4111-8111-111111111111";
+    const secondUid = "22222222-2222-4222-8222-222222222222";
+    const first = { ...depsOver(db, clock, true), databaseUid: firstUid };
+    const restored = { ...depsOver(restoredDb, clock, true), databaseUid: secondUid };
+    const credential = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const passkey = operatorPasskeyOf({ credentialId: randomBytes(32).toString("base64url"), publicKey: credential.publicKey });
+    const nonce = randomBytes(32).toString("base64url");
+    const signed = operatorProofRequest({ privateKey: signing.privateKey, timestamp: START, origin: ORIGIN, passkey, nonce, databaseUid: firstUid });
+    const send = (port: number, request: typeof signed) => loopbackRequest(port, { method: request.method, path: request.path, headers: request.headers, body: Buffer.from(request.body) });
+    await withServer(first, [], async (port) => expect((await send(port, signed)).status).toBe(200));
+    await withServer(restored, [], async (port) => {
+      expect((await send(port, signed)).status).toBe(401);
+      const resigned = operatorProofRequest({ privateKey: signing.privateKey, timestamp: START, origin: ORIGIN, passkey, nonce, databaseUid: secondUid });
+      expect((await send(port, resigned)).status).toBe(200);
+    });
+  });
+
+  test("a proof session and its grant cannot be used from a restored database", async () => {
+    const clock = manualClock(START);
+    const db = new MemoryStateDatabase();
+    const deps = { ...depsOver(db, clock, true), databaseUid: "11111111-1111-4111-8111-111111111111" };
+    await withServer(deps, [], async (port) => {
+      const operator = await mint(port, deps);
+      const tokens = await connectAgent(port, deps, operator, await registeredClient(port), verifierOf());
+      expect((await mcp(port, tokens.access)).status).toBe(200);
+      const restoredDb = MemoryStateDatabase.fromDocuments(db.exportDocuments());
+      const restored = { ...depsOver(restoredDb, clock, true), databaseUid: "22222222-2222-4222-8222-222222222222" };
+      await withServer(restored, [], async (restoredPort) => expectEnded(restoredPort, tokens));
+      expect((await mcp(port, tokens.access)).status).toBe(200);
+    });
+  });
+
   test("the agent works while its session is live, and ends at /mcp and at refresh when the session is signed out", async () => {
     const clock = manualClock(START);
     const deps = depsOver(new MemoryStateDatabase(), clock, true);

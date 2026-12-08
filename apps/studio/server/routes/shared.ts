@@ -444,7 +444,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
      const prepared = await prepareOwnerAct(rt.db, session.accountId, { actor: owner(session.accountId), act: {
       kind: "grant_consent", productionId: address.productionId, projectId: body.projectId, subject: body.subject,
       evidence: body.evidence, commercialUse: body.commercialUse, ...(body.expires === undefined ? {} : { expires: body.expires }),
-     } }, studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))));
+     } }, await studioOwnerActOptions(ctx.deps, session));
      ctx.json(200, { challengeId: prepared.challengeId, webAuthnChallenge: limitsWebAuthnChallenge(prepared), expiresAt: prepared.challenge.expiresAt });
     });
    },
@@ -460,7 +460,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
      if (challenge === null || challenge.act.kind !== "grant_consent" || challenge.act.productionId !== address.productionId) throw new HttpError(404, "not_found");
      const actor = owner(session.accountId);
      const record = await recordOwnerAct(rt.db, session.accountId, { challengeId: body.challengeId as string, actor, response: body.response as Json }, {
-      ...studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))),
+      ...await studioOwnerActOptions(ctx.deps, session),
       verifier: createStudioAssertionVerifier({ db: rt.db, rp: relyingPartyOf(ctx.deps.config), person: actor }),
      });
      ctx.json(200, { ok: true, grant: record.after });
@@ -475,7 +475,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
     if (Object.keys(body).length) throw new HttpError(400, "invalid_body");
     await guarded(async () => {
      await readStudioAssetView(rt, session.accountId, owner(session.accountId), asset);
-     const prepared = await prepareOwnerAct(rt.db, session.accountId, { actor: owner(session.accountId), act: { kind: "withdraw_rights_grant", layer: { kind: "project", projectId: asset.projectId }, recordId: asset.key } }, studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))));
+     const prepared = await prepareOwnerAct(rt.db, session.accountId, { actor: owner(session.accountId), act: { kind: "withdraw_rights_grant", layer: { kind: "project", projectId: asset.projectId }, recordId: asset.key } }, await studioOwnerActOptions(ctx.deps, session));
      ctx.json(200, { challengeId: prepared.challengeId, webAuthnChallenge: limitsWebAuthnChallenge(prepared), expiresAt: prepared.challenge.expiresAt });
     });
    },
@@ -489,7 +489,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
      const challenge = await rt.db.get<OwnerActChallengeRecord>(ownerActChallengePath(session.accountId, body.challengeId as string));
      if (challenge === null || challenge.act.kind !== "withdraw_rights_grant" || challenge.act.layer.kind !== "project" || challenge.act.layer.projectId !== asset.projectId || challenge.act.recordId !== asset.key) throw new HttpError(404, "not_found");
      const actor = owner(session.accountId);
-     await recordOwnerAct(rt.db, session.accountId, { challengeId: body.challengeId as string, actor, response: body.response as Json }, { ...studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))), verifier: createStudioAssertionVerifier({ db: rt.db, rp: relyingPartyOf(ctx.deps.config), person: actor }) });
+     await recordOwnerAct(rt.db, session.accountId, { challengeId: body.challengeId as string, actor, response: body.response as Json }, { ...await studioOwnerActOptions(ctx.deps, session), verifier: createStudioAssertionVerifier({ db: rt.db, rp: relyingPartyOf(ctx.deps.config), person: actor }) });
      ctx.json(200, { ok: true });
     });
    },
@@ -512,7 +512,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
      rights = { holderId, basis: basis as StudioLibraryRightsDeclaration["basis"], where: note, commercialEditing: ctx.headers["x-rights-commercial"] === "true" };
     }
     await guarded(async () => {
-     const ownerFence = studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))).ownerFence;
+     const ownerFence = (await studioOwnerActOptions(ctx.deps, session)).ownerFence;
      if (ownerFence === undefined) throw new Error("the owner fence is missing");
      const file = await storeStudioLibraryUpload(rt, session.accountId, { name, declaredType, bytes: ctx.body }, owner(session.accountId), ownerFence, rights);
      ctx.json(200, { file: { artifactId: file.artifactId, digest: file.digest, mediaType: file.mediaType, bytes: file.bytes, name: file.name } });
@@ -552,7 +552,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
       }
       return;
      }
-     const ownerFence = studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))).ownerFence;
+     const ownerFence = (await studioOwnerActOptions(ctx.deps, session)).ownerFence;
      if (ownerFence === undefined) throw new Error("the owner fence is missing");
      const made = await makeStudioFreeformAsset(rt, session.accountId, {
       token: body.token as string, holderId: body.holderId as string, kind: body.kind as string, name: body.name as string, words: body.words as string,
@@ -571,7 +571,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
      || typeof body.maximumMicros !== "number" || !Number.isSafeInteger(body.maximumMicros) || body.maximumMicros < 1 || actionId.length < 1 || actionId.length > 500) throw new HttpError(400, "invalid_body");
     await guarded(async () => {
      const act = { kind: body.decision === "approve" ? "approve_asset_fee" as const : "decline_asset_fee" as const, actionId, revision: body.revision as number, maximumMicros: body.maximumMicros as number };
-     const prepared = await prepareOwnerAct(rt.db, session.accountId, { actor: owner(session.accountId), act }, studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))));
+     const prepared = await prepareOwnerAct(rt.db, session.accountId, { actor: owner(session.accountId), act }, await studioOwnerActOptions(ctx.deps, session));
      ctx.json(200, { challengeId: prepared.challengeId, webAuthnChallenge: limitsWebAuthnChallenge(prepared), expiresAt: prepared.challenge.expiresAt });
     });
    },
@@ -588,7 +588,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
      const act = challenge?.act;
      if (act === undefined || (act.kind !== "approve_asset_fee" && act.kind !== "decline_asset_fee") || act.actionId !== actionId) throw new HttpError(404, "not_found");
      const actor = owner(session.accountId);
-     await recordOwnerAct(rt.db, session.accountId, { challengeId, actor, response: body.response as Json }, { ...studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))), verifier: createStudioAssertionVerifier({ db: rt.db, rp: relyingPartyOf(ctx.deps.config), person: actor }) });
+     await recordOwnerAct(rt.db, session.accountId, { challengeId, actor, response: body.response as Json }, { ...await studioOwnerActOptions(ctx.deps, session), verifier: createStudioAssertionVerifier({ db: rt.db, rp: relyingPartyOf(ctx.deps.config), person: actor }) });
      ctx.json(200, { decision: act.kind === "approve_asset_fee" ? "approved" : "declined" });
     });
    },

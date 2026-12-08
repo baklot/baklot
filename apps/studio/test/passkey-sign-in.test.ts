@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import type { AuthenticationResponseJSON } from "@simplewebauthn/server";
+import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
+import { initialStudioOwnerRoster, STUDIO_OWNER_ROSTER_PATH } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
 import { accountPath, identityPath, OPERATOR_PROOF_KIND, writeIdentity, type StudioAccountRecord, type StudioIdentityRecord } from "../server/identity.ts";
-import { passkeySignatureChecks, passkeySignInOptions } from "../server/passkey-sign-in.ts";
+import { passkeySignatureChecks, passkeySignInOptions, verifyPasskeySignIn } from "../server/passkey-sign-in.ts";
 import { beginPasskeyEnrollment, completePasskeyEnrollment, PASSKEY_CHALLENGE_LIFETIME_MS, passkeyCredentialPath, relyingPartyOf, type StoredPasskeyCredential } from "../server/passkeys.ts";
 import { FRESH_WINDOW_MS, PERSON_IDLE_TTL_MS, sessionPath, type StudioSessionRecord } from "../server/session.ts";
 import { limiterSizes } from "../server/sign-in.ts";
-import { fieldsOf, HTTPS_ORIGIN, jsonOf, LISTED, OTHER_LISTED, PROOF, browser, latestCode, ReadHookDb, requestCode, sessionSetCookie, startHarness, tokenOf, verifyCode, type HarnessOptions, type SignInHarness } from "./sign-in-harness.ts";
+import { drainSignInOutbox } from "../server/sign-in-outbox.ts";
+import { enableSignInDispatch, fieldsOf, HTTPS_ORIGIN, jsonOf, LISTED, OTHER_LISTED, PROOF, browser, latestCode, ReadHookDb, requestCode, sessionSetCookie, startHarness, tokenOf, verifyCode, type HarnessOptions, type SignInHarness } from "./sign-in-harness.ts";
 import { SoftwareAuthenticator, type AssertionInput } from "./software-authenticator.ts";
 import { loopbackRequest, type LoopbackResponse } from "./support.ts";
 
@@ -38,6 +41,7 @@ interface Person {
 async function person(h: SignInHarness, email: string = LISTED): Promise<Person> {
   const client = freshClient();
   await requestCode(h, email, client);
+  if (h.deps.databaseUid !== undefined) await drainSignInOutbox(h.deps);
   const res = await verifyCode(h, email, latestCode(h), client);
   const accountId = fieldsOf(jsonOf(res))["accountId"];
   if (typeof accountId !== "string") throw new Error(`no account id: ${res.body}`);
@@ -111,6 +115,23 @@ async function counterOf(h: SignInHarness, who: Person): Promise<number> {
 }
 
 describe("sign in with a passkey", () => {
+  test("a challenge from the original database cannot sign in against a restored copy", async () => {
+    const db = new MemoryStateDatabase();
+    await db.transaction(async (tx) => { tx.create(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([LISTED, OTHER_LISTED])); });
+    const h = await harness({ db, databaseUid: "11111111-1111-4111-8111-111111111111" });
+    await enableSignInDispatch(h);
+    const who = await person(h);
+    const challenge = await issue(h);
+    const response = assertion(h, who, challenge);
+    const restored = MemoryStateDatabase.fromDocuments(db.exportDocuments());
+    const before = restored.exportDocuments();
+    const outcome = await verifyPasskeySignIn({ ...h.deps, db: restored, databaseUid: "22222222-2222-4222-8222-222222222222" },
+      { challenge, response }, freshClient());
+    expect(outcome).toEqual({ kind: "refused" });
+    expect(restored.exportDocuments()).toEqual(before);
+    expect((await verify(h, { challenge, response })).status).toBe(200);
+  });
+
   test("a passkey opens a fresh session: cookie, record, counter and one marker, and nothing else is written", async () => {
     const h = await harness();
     const who = await person(h);

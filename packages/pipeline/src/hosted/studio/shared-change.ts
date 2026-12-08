@@ -11,6 +11,7 @@ import { hostedProductionPath, StateConflict, type Json, type Production, type S
 import { assertStateMutationBudget, canonicalStateJson, loadJsonValueByDigest, publishJsonValue, stateScopePath, StateValueIntegrityError, type StateScope } from "../state-values.ts";
 import { loadStudioArtifacts, readStudioArtifact, StudioArtifactConflict, StudioArtifactRefused } from "./artifact-store.ts";
 import type { StudioArtifactLineage } from "./audio/lineage-classes.ts";
+import { studioRecordingsThrough } from "./audio/recording-gate.ts";
 import { studioRecordingRefsIn } from "./audio/lineage.ts";
 import { studioAfterChange, studioStaleOf, type StudioStaleItem } from "./change.ts";
 import { studioArtifactPointerPath, studioDigest, studioProductionScope, type StudioArtifactSnapshot, type StudioPerson, type StudioRuntime } from "./contract.ts";
@@ -28,7 +29,6 @@ import { bindStudioSharedAssets, SharedProposalWriteRefused, studioSharedAssetDe
 import { readStudioArchived } from "./production-listing.ts";
 import { readStudioProjects, studioPlacementOf, studioProjectUsers, studioProjectsPath } from "./projects.ts";
 import { readStageCalls, type StageId } from "./stage-calls.ts";
-import { studioRecordingsThrough } from "./audio/recording-gate.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioStageView, type StageLink } from "./stage-view.ts";
 import { parseStudioTitle, studioTitlePath } from "./title.ts";
@@ -166,6 +166,11 @@ async function proposeSharedChange(rt: Pick<StudioRuntime, "db" | "clock">, acco
  const writes: SharedProposal["writes"] = [];
  const observed: { path: string; value: unknown }[] = [];
  const deltas: { layer: StudioWriteLayer; type: ArtifactType; delta: StudioSharedAssetDelta }[] = [];
+ const publication = guard === undefined ? rt.db : studioRecordingsThrough<StateDatabase>({
+  get: rt.db.get.bind(rt.db),
+  listActions: rt.db.listActions.bind(rt.db),
+  transaction: (body) => rt.db.transaction(async (tx) => { await guard(tx); return body(tx); }),
+ }, rt.db);
  for (const write of input.writes) {
   const writeLayer = write.layer;
   if (write.type !== input.asset.type || (writeLayer.kind === "production" ? !studioProjectUsers(projects, ownerLayer.projectId).some((placement) => placement.productionId === writeLayer.productionId) : !same(writeLayer, ownerLayer))) throw new StudioSharedRefused("invalid_document", "The change names an unrelated layer.");
@@ -195,8 +200,8 @@ async function proposeSharedChange(rt: Pick<StudioRuntime, "db" | "clock">, acco
    if (sharedAssetDefinitionOf(write.type)?.merge !== "one_layer" || current?.content === null || current === null || destination === undefined || destination.remove === true || !same(normalize(current.content), normalize(destination.content))) throw new StudioSharedRefused("invalid_document", "A shared removal needs an identical document at its inherited layer.");
    writes.push({ layer: write.layer, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision, baseDigest: current.pointer.digest, remove: true });
   } else {
-   // Immutable values can be staged before the guard; the proposal transaction controls their authoritative use.
-   const published = await publishJsonValue(rt.db, scopeFor(accountId, write.layer), "studio-document", write.content);
+   // A connected grant protects each staged page and manifest, as well as the proposal itself.
+   const published = await publishJsonValue(publication, scopeFor(accountId, write.layer), "studio-document", write.content);
    writes.push({ layer: write.layer, artifactId: write.artifactId, type: write.type, baseRevision: write.baseRevision, baseDigest: current?.pointer.digest ?? null, after: published.digest });
   }
  }

@@ -1,14 +1,15 @@
 import type { StudioInvitedRole } from "../../../../packages/core/src/studio/invitation.ts";
-import { StudioAccessRefused, studioAccessOf, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
+import { assertStudioAccessCurrent, StudioAccessRefused, studioAccessOf, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
 import { kickStudioAnimatic } from "../../../../packages/pipeline/src/hosted/studio/animatic-continuation.ts";
 import type { StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { inviteToStudioProduction, listStudioInvitations, StudioInvitationRefused, withdrawStudioInvitation } from "../../../../packages/pipeline/src/hosted/studio/invitations.ts";
+import type { StateTransaction } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { readStudioTitle } from "../../../../packages/pipeline/src/hosted/studio/views.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
 import { digestOf, normalizeEmail, resolveAccount } from "../identity.ts";
 import { invitationMail } from "../invitation-mail.ts";
 import { createResendSender, ResendRefusal } from "../mail.ts";
-import { requireBrowserSession, requireFreshSignedInWrite } from "../session.ts";
+import { readOwnerSessionFrom, requireBrowserSession, requireFreshSignedInWrite, type LiveSession } from "../session.ts";
 
 const PRODUCTION_ID = /^[A-Za-z0-9_-]{1,100}$/;
 const INVITATION_ID = /^inv_[A-Za-z0-9_-]{1,128}$/;
@@ -34,6 +35,13 @@ async function ownerAccess(rt: StudioRuntime, ctx: StudioContext, accountId: str
   const access = await studioAccessOf(rt.db, { accountId, email }, productionId);
   if (access.viewer.kind !== "owner") throw new HttpError(404, "not_found");
   return access;
+}
+
+function invitationAuthority(ctx: StudioContext, session: LiveSession, access: StudioAccess): (tx: StateTransaction) => Promise<void> {
+  return async (tx) => {
+    if (!await readOwnerSessionFrom(ctx.deps, tx, session, { fresh: true })) throw new StudioAccessRefused();
+    await assertStudioAccessCurrent(tx, access);
+  };
 }
 
 function objectBody(ctx: StudioContext, keys: readonly string[]): Record<string, unknown> {
@@ -71,6 +79,7 @@ export function studioInvitationRoutes(rt: StudioRuntime): StudioRouteModule {
         const session = await requireFreshSignedInWrite(ctx);
         await guarded(async () => {
           const access = await ownerAccess(rt, ctx, session.accountId, session.email, session.standing);
+          const authorize = invitationAuthority(ctx, session, access);
           const body = objectBody(ctx, ["email", "role"]);
           const email = body["email"];
           if (typeof email !== "string") throw new HttpError(400, "invalid_email");
@@ -78,12 +87,12 @@ export function studioInvitationRoutes(rt: StudioRuntime): StudioRouteModule {
           const title = await readStudioTitle(rt.db, access.address);
           if (title === null) throw new Error("studio production has no title record");
           const invitation = await inviteToStudioProduction(rt, access.address, {
-            owner: access.person, email, role,
+            owner: access.person, email, role, authorize,
             mintAccount: async (value) => {
               // SR1-PROOF-MEMBERSHIP: the configured proof address is reserved while the switch is on, so an invitation never
               // mints an identity for it. An identity that already carries a proof marker is refused by the engine.
               if (ctx.deps.proof !== undefined && normalizeEmail(value) === normalizeEmail(ctx.deps.proof.accountEmail)) throw new StudioInvitationRefused("reserved_address");
-              return resolveAccount(rt.db, value, ctx.deps.clock.now());
+              return resolveAccount(rt.db, value, ctx.deps.clock.now(), authorize);
             },
           });
           void sendInvitation(ctx, invitation.email, access.ownerEmail, title, invitation.role, access.address.productionId);
@@ -113,7 +122,7 @@ export function studioInvitationRoutes(rt: StudioRuntime): StudioRouteModule {
           const invitationId = ctx.params["invitationId"] ?? "";
           if (!INVITATION_ID.test(invitationId)) throw new HttpError(404, "not_found");
           objectBody(ctx, []);
-          await withdrawStudioInvitation(rt, access.address, { by: access.person, invitationId });
+          await withdrawStudioInvitation(rt, access.address, { by: access.person, invitationId, authorize: invitationAuthority(ctx, session, access) });
           await kickStudioAnimatic(rt, access.address);
           ctx.json(200, { invitationId });
         });

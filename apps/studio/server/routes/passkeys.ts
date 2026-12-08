@@ -1,11 +1,13 @@
 import { timingSafeEqual } from "node:crypto";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
 import { beginPasskeyEnrollment, completePasskeyEnrollment, PasskeyRefused, relyingPartyOf, type PasskeyRefusalCode, type PasskeySession } from "../passkeys.ts";
+import type { LiveSession } from "../session.ts";
 
 /** A browser session as the routes need it: the passkey facts plus the CSRF token it expects (L69). */
 export interface PasskeyBrowserSession extends PasskeySession {
   /** HMAC-SHA256(session token, "backlot-studio-csrf-v1") (D-L61). */
   readonly csrfToken: string;
+  readonly ownerBinding?: LiveSession;
 }
 
 /** Resolves the session of a request. SV1 supplies it; null means no session. */

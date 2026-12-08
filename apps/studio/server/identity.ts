@@ -1,5 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { requiresStrictAdmission } from "../../../packages/pipeline/src/hosted/studio/admission-reader.ts";
+import { studioPersonIdentityPath } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
 import { passkeySummaryPath, type StoredPasskeySummary } from "./passkeys.ts";
 
 const BASE32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -24,6 +26,7 @@ export interface StudioAccountRecord {
   readonly format: "studio-account-v1";
   readonly email: string;
   readonly createdAt: number;
+  readonly admissionGeneration?: number;
   readonly proof?: StudioProofMarker;
 }
 
@@ -70,7 +73,7 @@ export function digestOf(text: string): string {
 }
 
 export function identityPath(email: string): string {
-  return `studioIdentities/${digestOf(normalizeEmail(email))}`;
+  return studioPersonIdentityPath(email);
 }
 
 export function accountPath(accountId: string): string {
@@ -104,10 +107,11 @@ export async function readIdentity(tx: Pick<StateTransaction, "get">, email: str
 }
 
 /** Writes both identity records. Call it after every read in the transaction (the store refuses a read after a write). */
-export function writeIdentity(tx: StateTransaction, email: string, accountId: string, now: number, enrolledPasskeys: number = 0, proof?: StudioProofMarker): void {
+export function writeIdentity(tx: StateTransaction, email: string, accountId: string, now: number, enrolledPasskeys: number = 0, proof?: StudioProofMarker, requireGeneration = requiresStrictAdmission(tx)): void {
   const normalized = normalizeEmail(email);
   tx.create<StudioIdentityRecord>(identityPath(normalized), { format: "studio-identity-v1", accountId, email: normalized, createdAt: now });
-  tx.create<StudioAccountRecord>(accountPath(accountId), { format: "studio-account-v1", email: normalized, createdAt: now, ...(proof === undefined ? {} : { proof }) });
+  tx.create<StudioAccountRecord>(accountPath(accountId), { format: "studio-account-v1", email: normalized, createdAt: now,
+    ...(proof === undefined ? (requireGeneration ? { admissionGeneration: 1 } : {}) : { proof }) });
   tx.create<StoredPasskeySummary>(passkeySummaryPath(accountId), { format: "studio-passkey-summary-v1", active: enrolledPasskeys, complete: true });
 }
 
@@ -115,9 +119,10 @@ export function writeIdentity(tx: StateTransaction, email: string, accountId: st
  * The account for an address, minted on its first use. Both records are written in one transaction, so concurrent
  * first uses converge on the record the first transaction wrote.
  */
-export async function resolveAccount(db: StateDatabase, email: string, now: number): Promise<string> {
+export async function resolveAccount(db: StateDatabase, email: string, now: number, authorize?: (tx: StateTransaction) => Promise<void>): Promise<string> {
   return db.transaction(async (tx) => {
     const existing = await readIdentity(tx, email);
+    if (authorize !== undefined) await authorize(tx);
     if (existing !== null) return existing;
     const accountId = mintAccountId();
     writeIdentity(tx, email, accountId, now);

@@ -1,5 +1,6 @@
 import { MemoryStateDatabase } from "../../memory-state.ts";
 import type { StateDatabase } from "../../production-state.ts";
+import { inheritStrictAdmission } from "../admission-reader.ts";
 import { studioLiveInner } from "../live-inner.ts";
 
 /**
@@ -39,7 +40,7 @@ export function studioRecordingsOpen(db: StateDatabase): boolean {
  */
 export function studioRecordingsThrough<T extends StateDatabase>(wrapper: T, over: StateDatabase): T {
   THROUGH.set(wrapper, over);
-  return wrapper;
+  return inheritStrictAdmission(over, wrapper);
 }
 
 export function openStudioRecordingsForTest(db: StateDatabase): void {

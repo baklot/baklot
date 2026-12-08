@@ -21,6 +21,7 @@ import { sessionCookieName, sessionPath, type StudioSessionRecord } from "./sess
 export const OPERATOR_PROOF_PATH = "/__operator/proof-session";
 /** The first line of the signed message. A version label, so a future format cannot be confused with this one. v2 signs the deployment's origin on the line after it. */
 export const OPERATOR_SIGNING_LABEL = "backlot-studio-operator-v2";
+export const OPERATOR_UID_SIGNING_LABEL = "backlot-studio-operator-v3";
 /** A request's timestamp is accepted within this distance of the server clock, in either direction (L75). */
 export const OPERATOR_TIMESTAMP_WINDOW_MS = 120_000;
 /** A nonce is remembered this long. A signed timestamp is only accepted inside the window, so this covers replay. */
@@ -126,6 +127,7 @@ export function operatorProofRoutes(proof: StudioProofEnvironment | undefined): 
  */
 export function operatorSigningMessage(input: {
   readonly audience?: string;
+  readonly databaseUid?: string;
   readonly method: string;
   readonly path: string;
   readonly timestamp: string;
@@ -133,7 +135,7 @@ export function operatorSigningMessage(input: {
   readonly body: Uint8Array;
 }, label = OPERATOR_SIGNING_LABEL): string {
   const bodyDigest = createHash("sha256").update(input.body).digest("hex");
-  const head = input.audience === undefined ? [label] : [label, input.audience];
+  const head = input.audience === undefined ? [label] : input.databaseUid === undefined ? [label, input.audience] : [label, input.audience, input.databaseUid];
   return [...head, input.method, input.path, input.timestamp, input.nonce, bodyDigest].join("\n");
 }
 
@@ -144,7 +146,7 @@ export function operatorSigningMessage(input: {
  */
 export function verifyOperatorRequest(
   ctx: Pick<StudioContext, "method" | "headers" | "body">,
-  input: { readonly publicKey: KeyObject; readonly path: string; readonly label: string; readonly now: number; readonly audience?: string },
+  input: { readonly publicKey: KeyObject; readonly path: string; readonly label: string; readonly now: number; readonly audience?: string; readonly databaseUid?: string },
 ): { readonly timestamp: string; readonly nonce: string } {
   const timestamp = headerText(ctx.headers["x-operator-timestamp"]);
   const nonce = headerText(ctx.headers["x-operator-nonce"]);
@@ -155,7 +157,7 @@ export function verifyOperatorRequest(
   if (signature === undefined || !BASE64URL.test(signature)) throw new HttpError(401, "invalid_signature");
   const signatureBytes = Buffer.from(signature, "base64url");
   if (signatureBytes.length !== SIGNATURE_BYTES) throw new HttpError(401, "invalid_signature");
-  const message = operatorSigningMessage({ ...(input.audience === undefined ? {} : { audience: input.audience }), method: ctx.method, path: input.path, timestamp, nonce, body: ctx.body }, input.label);
+  const message = operatorSigningMessage({ ...(input.audience === undefined ? {} : { audience: input.audience }), ...(input.databaseUid === undefined ? {} : { databaseUid: input.databaseUid }), method: ctx.method, path: input.path, timestamp, nonce, body: ctx.body }, input.label);
   if (!verify(null, Buffer.from(message, "utf8"), input.publicKey, signatureBytes)) throw new HttpError(401, "invalid_signature");
   return { timestamp, nonce };
 }
@@ -191,7 +193,7 @@ async function proofSession(ctx: StudioContext, armed: ArmedProof): Promise<void
 }
 
 async function issue(ctx: StudioContext, armed: ArmedProof, now: number): Promise<Issued> {
-  const { nonce } = verifyOperatorRequest(ctx, { publicKey: armed.publicKey, path: OPERATOR_PROOF_PATH, label: OPERATOR_SIGNING_LABEL, now, audience: ctx.deps.config.publicOrigin });
+  const { nonce } = verifyOperatorRequest(ctx, { publicKey: armed.publicKey, path: OPERATOR_PROOF_PATH, label: ctx.deps.databaseUid === undefined ? OPERATOR_SIGNING_LABEL : OPERATOR_UID_SIGNING_LABEL, now, audience: ctx.deps.config.publicOrigin, ...(ctx.deps.databaseUid === undefined ? {} : { databaseUid: ctx.deps.databaseUid }) });
 
   const passkey = parseBody(ctx.body);
   const sessionToken = randomBytes(32).toString("hex");
@@ -256,7 +258,8 @@ async function issue(ctx: StudioContext, armed: ArmedProof, now: number): Promis
     tx.create<StoredPasskeyCredential>(credentialPath, stored);
     if (identity !== null) tx.set<StoredPasskeySummary>(passkeySummaryPath(accountId), { format: "studio-passkey-summary-v1", active, complete: summary?.complete ?? false });
     tx.set<OperatorPasskeyIndex>(operatorIndexPath(accountId), { format: INDEX_FORMAT, credentialIds: [passkey.credentialId] });
-    const session: StudioSessionRecord = { format: "studio-session-v1", accountId, email: armed.email, origin: "operator", createdAt: now, expiresAt };
+    const session: StudioSessionRecord = { format: "studio-session-v1", accountId, email: armed.email, origin: "operator", createdAt: now, expiresAt,
+      ...(ctx.deps.databaseUid === undefined ? {} : { databaseUid: ctx.deps.databaseUid }) };
     tx.create<StudioSessionRecord>(sessionPath(sessionToken), session);
     tx.set<OperatorSessionsIndex>(operatorSessionsPath(accountId), { format: SESSIONS_FORMAT, sessionDigests: [digestOf(sessionToken)] });
     const event: OperatorEventRecord = {

@@ -5,7 +5,7 @@ import type { StudioProjects } from "../../../core/src/studio/projects.ts";
 import type { SharedProposal } from "../../../core/src/studio/shared-proposal.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedProductionPath, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
-import { publishJsonValue } from "../../src/hosted/state-values.ts";
+import { JSON_VALUE_PAGE_BYTES, publishJsonValue } from "../../src/hosted/state-values.ts";
 import { readStudioArtifact, STUDIO_REMOVED_DIGEST, studioPointerRemoved, StudioArtifactConflict, StudioArtifactRefused, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { studioArtifactIndexPath, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioProductionScope, type StudioPerson, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
@@ -217,6 +217,7 @@ test("a failed connected-agent fence propagates unchanged and creates no proposa
  const assetIndexPath = studioSharedAssetIndexPath(accountId, seriesId);
  const beforeIndex = await db.get(indexPath);
  const beforeAssetIndex = await db.get(assetIndexPath);
+ const before = db.exportDocuments();
  const authoritativeWrites: string[] = [];
  const probe: StateDatabase = {
   get: db.get.bind(db),
@@ -240,10 +241,41 @@ test("a failed connected-agent fence propagates unchanged and creates no proposa
   answers: [{ noteId, body: "The source is checked." }],
  }, async () => { throw error; })).rejects.toBe(error);
  expect(authoritativeWrites).toEqual([]);
+ expect(db.exportDocuments()).toEqual(before);
  expect((await readStudioAssetState(db, accountId, referenceAsset)).pending).toBeNull();
  expect(await db.get(indexPath)).toEqual(beforeIndex);
  expect(await db.get(assetIndexPath)).toEqual(beforeAssetIndex);
  expect(await db.get(`${root}/assetNoteAnswers/${noteId}`)).toBeNull();
+});
+
+test("a connected grant revoked between publication batches stops further pages and the proposal", async () => {
+ const { db, rt } = await setup();
+ const authorityPath = "testAuthority/current";
+ await db.transaction(async (tx) => { tx.set(authorityPath, { allowed: true }); });
+ let pageBatches = 0;
+ const probe: StateDatabase = {
+  get: db.get.bind(db), listActions: db.listActions.bind(db),
+  transaction: async (body) => {
+   let wrotePage = false;
+   const result = await db.transaction((tx) => body({
+    ...tx, create: (path, value) => { if (path.includes("/stateValues/") && path.includes("/pages/")) wrotePage = true; tx.create(path, value); },
+   }));
+   if (wrotePage && ++pageBatches === 1) await db.transaction(async (tx) => { tx.set(authorityPath, { allowed: false }); });
+   return result;
+  },
+ };
+ const maker = { kind: "agent", role: "fact-checker", executor: "connected", model: null, clientId: "assistant" } as const;
+ const content: Json = { schemaVersion: 1, scope: "project", seriesId, entries: [{ id: "source-one", claim: "A source", classification: "external_fact", location: "A location", revisionOrDigest: "Version 1", supportingPassage: "x".repeat(JSON_VALUE_PAGE_BYTES * 33), sourceAccess: "opened", useLimit: "Use with attribution" }] };
+ await expect(proposeStudioSharedChange({ ...rt, db: probe }, accountId, {
+  asset: referenceAsset, maker, summary: "Add a reference", writes: [{ ...referenceWrites[0]!, content }], request: null,
+ }, async (tx) => {
+  if ((await tx.get<{ allowed: boolean }>(authorityPath))?.allowed !== true) throw new Error("grant revoked");
+ })).rejects.toThrow("grant revoked");
+ const added = [...db.exportDocuments().keys()].filter((path) => path.includes("/stateValues/"));
+ expect(pageBatches).toBe(1);
+ expect(added.filter((path) => path.includes("/pages/"))).toHaveLength(32);
+ expect(added.filter((path) => !path.includes("/pages/"))).toHaveLength(0);
+ expect((await readStudioAssetState(db, accountId, referenceAsset)).pending).toBeNull();
 });
 
 test("a connected agent without a fence is refused before any database read", async () => {

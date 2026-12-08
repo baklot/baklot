@@ -5,6 +5,8 @@
 import { createPublicKey } from "node:crypto";
 import { isIP } from "node:net";
 import type { StudioPricing } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { validAuthDatabaseUid } from "./auth-database-uid.ts";
+import { AUTH_INGRESS_MAX_REQUESTS } from "./auth-ingress.ts";
 
 export interface StudioConfig {
   /** The origin the browser sees, for example https://studio.example or http://localhost:8080. */
@@ -15,6 +17,8 @@ export interface StudioConfig {
   readonly https: boolean;
   /** Normalized addresses allowed to sign in (STUDIO_ACCOUNTS, L69). */
   readonly accounts: readonly string[];
+  /** Shared rolling ingress budget; absent until sized and supplied by the deployment. */
+  readonly authIngress?: { readonly requests: number; readonly windowMs: number };
   /** The exact addresses of the load balancer in front of this service, App Hosting's address for the public origin.
    * Set only where every request arrives through it. Empty means the last X-Forwarded-For entry is the client,
    * as on a direct Cloud Run request. */
@@ -69,6 +73,8 @@ export interface DeployedJobEnvironment {
   readonly config: StudioConfig;
   readonly gcpProject: string;
   readonly firestoreDatabase: string;
+  /** Firestore's system-generated database UID. Private deployment supplies it during the admission rollout. */
+  readonly databaseUid?: string;
   /** The Secret Manager version of the 32-byte vault master (L68). */
   readonly vaultMasterSecret: string;
   readonly mail?: StudioMailEnvironment;
@@ -122,6 +128,7 @@ export function readStudioConfig(env: Env): StudioConfig {
     accounts: parseAccounts(env["STUDIO_ACCOUNTS"] ?? ""),
     trustedProxies: parseTrustedProxies(env["STUDIO_TRUSTED_PROXIES"] ?? ""),
     sourceRevision: parseRevision(optional(env, "STUDIO_SOURCE_REVISION") ?? LOCAL_SOURCE_REVISION, "STUDIO_SOURCE_REVISION"),
+    ...authIngressOf(env),
     ...imageDigestOf(env),
     ...rolloutIdOf(env),
   };
@@ -133,7 +140,11 @@ export function readStudioConfig(env: Env): StudioConfig {
  */
 export function readDeployedConfig(env: Env): DeployedEnvironment {
   const port = parsePort(required(env, "PORT"));
-  return { ...readDeployedJobConfig(env), bindHost: DEPLOYED_BIND_HOST, port };
+  const deployed = readDeployedJobConfig(env);
+  if (deployed.databaseUid !== undefined && (deployed.config.authIngress === undefined || deployed.config.authIngress.requests < 2)) {
+    throw new Error("STUDIO_AUTH_GLOBAL_LIMIT and STUDIO_AUTH_GLOBAL_WINDOW_MS are required for UID-bound admission; the limit must be at least 2");
+  }
+  return { ...deployed, bindHost: DEPLOYED_BIND_HOST, port };
 }
 
 /**
@@ -147,6 +158,8 @@ export function readDeployedJobConfig(env: Env): DeployedJobEnvironment {
   if (!GCP_PROJECT.test(gcpProject)) throw new Error("STUDIO_GCP_PROJECT must be a Google Cloud project id");
   const firestoreDatabase = required(env, "STUDIO_FIRESTORE_DATABASE");
   if (!FIRESTORE_DATABASE.test(firestoreDatabase)) throw new Error("STUDIO_FIRESTORE_DATABASE must be a Firestore database id");
+  const databaseUid = env["STUDIO_FIRESTORE_DATABASE_UID"] === undefined ? undefined : env["STUDIO_FIRESTORE_DATABASE_UID"]!.trim();
+  if (databaseUid !== undefined && !validAuthDatabaseUid(databaseUid)) throw new Error("STUDIO_FIRESTORE_DATABASE_UID must be a Firestore database UID");
   const vaultMasterSecret = parseSecretVersion(required(env, "STUDIO_VAULT_MASTER_SECRET"), "STUDIO_VAULT_MASTER_SECRET");
   const sourceRevision = parseRevision(required(env, "STUDIO_SOURCE_REVISION"), "STUDIO_SOURCE_REVISION");
   if (env["RESEND_API_KEY"] !== undefined) {
@@ -244,11 +257,13 @@ export function readDeployedJobConfig(env: Env): DeployedJobEnvironment {
       accounts: parseAccounts(env["STUDIO_ACCOUNTS"] ?? ""),
       trustedProxies: parseTrustedProxies(env["STUDIO_TRUSTED_PROXIES"] ?? ""),
       sourceRevision,
+      ...authIngressOf(env),
       ...imageDigestOf(env),
       ...rolloutIdOf(env),
     },
     gcpProject,
     firestoreDatabase,
+    ...(databaseUid === undefined ? {} : { databaseUid }),
     vaultMasterSecret,
     ...(mail === undefined ? {} : { mail }),
     ...(proof === undefined ? {} : { proof }),
@@ -268,6 +283,19 @@ export function readDeployedJobConfig(env: Env): DeployedJobEnvironment {
 function optional(env: Env, name: string): string | undefined {
   const value = env[name]?.trim();
   return value === undefined || value === "" ? undefined : value;
+}
+
+function authIngressOf(env: Env): { readonly authIngress?: { readonly requests: number; readonly windowMs: number } } {
+  const requestsRaw = optional(env, "STUDIO_AUTH_GLOBAL_LIMIT");
+  const windowRaw = optional(env, "STUDIO_AUTH_GLOBAL_WINDOW_MS");
+  if (requestsRaw === undefined && windowRaw === undefined) return {};
+  if (requestsRaw === undefined || windowRaw === undefined || !/^[0-9]+$/.test(requestsRaw) || !/^[0-9]+$/.test(windowRaw)) {
+    throw new Error("STUDIO_AUTH_GLOBAL_LIMIT and STUDIO_AUTH_GLOBAL_WINDOW_MS must be positive integers together");
+  }
+  const requests = Number(requestsRaw), windowMs = Number(windowRaw);
+  if (!Number.isSafeInteger(requests) || requests < 1 || requests > AUTH_INGRESS_MAX_REQUESTS
+    || !Number.isSafeInteger(windowMs) || windowMs < 1) throw new Error("invalid authentication ingress budget");
+  return { authIngress: { requests, windowMs } };
 }
 
 function holdWriterInventoryOf(env: Env): DeployedJobEnvironment["holdWriterInventory"] {

@@ -50,15 +50,20 @@ export async function agentWorkAvailability(rt: StudioRuntime, address: StudioAd
     }
   }
   if (choice.choice === "assistant") {
-    const index = await rt.db.get<{ readonly format: string; readonly grantIds: readonly string[] }>(`studioAccountAgentGrants/${address.accountId}`);
-    if (index !== null && (index.format !== "studio-agent-grant-index-v1" || !Array.isArray(index.grantIds) || index.grantIds.some((id) => typeof id !== "string" || !/^[A-Za-z0-9_-]+$/.test(id)))) throw new StateValueIntegrityError("invalid agent grant index");
-    const grants = await Promise.all((index?.grantIds ?? []).map((id) => rt.db.get<{ readonly format: string; readonly grantId: string; readonly accountId: string; readonly clientName: string; readonly scope: string; readonly revokedAt: number | null }>(`studioAgentGrants/${id}`)));
-    const connected = grants.find((grant) => grant !== null && grant.format === "studio-agent-grant-v1" && grant.accountId === address.accountId && grant.revokedAt === null && grant.scope === "studio:work");
-    if (connected == null) {
+    let connectedName: string | null;
+    if (rt.connectedWorkAgent !== undefined) {
+      connectedName = await rt.connectedWorkAgent(address.accountId);
+    } else {
+      const index = await rt.db.get<{ readonly format: string; readonly grantIds: readonly string[] }>(`studioAccountAgentGrants/${address.accountId}`);
+      if (index !== null && (index.format !== "studio-agent-grant-index-v1" || !Array.isArray(index.grantIds) || index.grantIds.some((id) => typeof id !== "string" || !/^[A-Za-z0-9_-]+$/.test(id)))) throw new StateValueIntegrityError("invalid agent grant index");
+      const grants = await Promise.all((index?.grantIds ?? []).map((id) => rt.db.get<{ readonly format: string; readonly grantId: string; readonly accountId: string; readonly clientName: string; readonly scope: string; readonly revokedAt: number | null }>(`studioAgentGrants/${id}`)));
+      connectedName = grants.find((grant) => grant !== null && grant.format === "studio-agent-grant-v1" && grant.accountId === address.accountId && grant.revokedAt === null && grant.scope === "studio:work")?.clientName ?? null;
+    }
+    if (connectedName === null) {
       if (kind === "read") return { state: "needs_executor", line: "Connect an assistant to read it.", links: [{ text: "Connect an assistant", path: "/account/agents" }], reason: "route_unavailable" };
       return { state: "needs_executor", line: `This stage is made by the ${role}. Connect an assistant, or choose the studio, to have it made.`, links: [{ text: "Connect an assistant", path: "/account/agents" }], reason: "route_unavailable" };
     }
-    return { state: "ready", line: `Waiting for ${connected.clientName} to ${kind === "read" ? "read" : "make"} it.`, links: [], reason: null };
+    return { state: "ready", line: `Waiting for ${connectedName} to ${kind === "read" ? "read" : "make"} it.`, links: [], reason: null };
   }
   const index = await readAgentWorkIndex(rt.db, address);
   const now = (rt.clock ?? Date.now)();

@@ -7,6 +7,7 @@ import { prepareOperationIndexTransition } from "../operation-index.ts";
 import { hostedOperationPath, OperationRepository, type OperationAuthority, type ProviderOperation } from "../operation-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, ProductionRepository, StateConflict, type Action, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget } from "../state-values.ts";
+import { inheritStrictAdmission } from "./admission-reader.ts";
 import { assertStudioLease, fenceStudioWorkDatabase, type StudioAddress } from "./controller-core.ts";
 import { recompileStudioPlan, StudioIntentBindingChanged } from "./controller.ts";
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_GENERATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_KIND, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
@@ -204,14 +205,14 @@ export class StudioRefreshSuperseded extends Error {
  * Reads outside a transaction pass through: a read changes nothing.
  */
 export function studioRefreshFencedDatabase(db: StateDatabase, fence: StudioRefreshFence): StateDatabase {
- return {
+ return inheritStrictAdmission(db, {
   get: db.get.bind(db),
   listActions: db.listActions.bind(db),
   transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction(async (tx) => {
    if (!await fence(tx)) throw new StudioRefreshSuperseded();
    return body(tx);
   }),
- };
+ });
 }
 
 /**

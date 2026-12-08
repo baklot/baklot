@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { hostedAccountKey, hostedProductionPath, StateConflict, type Json, type StateDatabase, type StateTransaction } from "./production-state.ts";
 import { encodeFirestoreDocument } from "./firestore-codec.ts";
 import { assertOutsideStateTransaction } from "./state-transaction-guard.ts";
+import { inheritStrictAdmission } from "./studio/admission-reader.ts";
 
 export const JSON_VALUE_PAGE_BYTES = 65_536;
 export const JSON_VALUE_PUBLICATION_BATCH = 32;
@@ -50,7 +51,7 @@ export function bufferedTransaction(reader: Pick<StateTransaction, "get">) {
   delete: (path) => { writes.set(path, { kind: "delete" }); },
  };
  return {
-  tx: buffered,
+  tx: inheritStrictAdmission(reader, buffered),
   flush: (target: StateTransaction) => {
    assertStateMutationBudget([...writes.values()].filter((item) => item.kind !== "delete").map((item) => item.value));
    for (const [path, item] of writes) {

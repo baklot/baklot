@@ -5,6 +5,7 @@ import {
   type StudioLiveEvent, type StudioLiveHead, type StudioLiveKind, type StudioLivePositions, type StudioLiveWireEvent, type StudioPresence,
 } from "../../../../core/src/studio/live.ts";
 import { hostedProductionPath, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { inheritStrictAdmission } from "./admission-reader.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import type { CreativeStation as StageId } from "../../../../core/src/studio/common.ts";
 import { STUDIO_LIVE_WRAPPED, studioLiveInner } from "./live-inner.ts";
@@ -479,7 +480,7 @@ export function withStudioLiveFeed(db: StateDatabase, options: StudioLiveClock):
       const attempt = async (tx: StateTransaction): Promise<T> => {
         // The store may run the body again; only the attempt that commits is kept.
         touched = new Map();
-        return body(recording(tx, touched));
+        return body(inheritStrictAdmission(tx, recording(tx, touched)));
       };
       Object.defineProperty(attempt, "name", { value: body.name, configurable: true });
       const result = await db.transaction(attempt);
@@ -494,5 +495,5 @@ export function withStudioLiveFeed(db: StateDatabase, options: StudioLiveClock):
     },
   };
   STUDIO_LIVE_WRAPPED.add(wrapped);
-  return wrapped;
+  return inheritStrictAdmission(db, wrapped);
 }

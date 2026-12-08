@@ -1,5 +1,6 @@
 import type { StudioGateRelease } from "../../../packages/core/src/studio/gate-release.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
+import { strictAdmissionInner } from "../../../packages/pipeline/src/hosted/studio/admission-reader.ts";
 import { studioLiveInner } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import type { StudioServerDeps } from "./deps.ts";
@@ -49,7 +50,7 @@ export function createLocalReleaseScope(db: StateDatabase, initial?: StudioGateR
 
 /** Associate only the dependency objects built by this local stack with its scope. */
 export function attachLocalReleaseScope(deps: StudioServerDeps, scope: LocalReleaseScope): void {
-  const inner = studioLiveInner(deps.db);
+  const inner = strictAdmissionInner(studioLiveInner(deps.db));
   if (!(inner instanceof MemoryStateDatabase) || scopeDatabases.get(scope) !== inner) throw new Error("local release scope belongs to another database");
   scopes.set(deps, scope);
 }

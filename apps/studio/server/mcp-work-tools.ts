@@ -1,6 +1,6 @@
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 import { AGENT_GENERATION_SCHEMA, AGENT_MADE_SCHEMA, AGENT_READ_SCHEMA } from "../../../packages/pipeline/src/hosted/studio/agent-answers.ts";
-import { isAgentWorkRefusalCode, type StudioAgentPrincipal, type StudioAgentWorkPort, type StudioWorkRead } from "./agent-work-port.ts";
+import { isAgentWorkRefusalCode, type StudioAgentAuthorityFence, type StudioAgentPrincipal, type StudioAgentWorkPort, type StudioWorkRead } from "./agent-work-port.ts";
 import { logRequestFailure } from "./http.ts";
 
 const id = { type: "string", minLength: 1, maxLength: 200 } as const;
@@ -103,7 +103,7 @@ async function run(name: string, call: () => Promise<CallToolResult>): Promise<C
   }
 }
 
-async function dispatch(port: StudioAgentWorkPort, principal: StudioAgentPrincipal, name: string, args: unknown): Promise<CallToolResult> {
+async function dispatch(port: StudioAgentWorkPort, principal: StudioAgentPrincipal, name: string, args: unknown, authority: StudioAgentAuthorityFence): Promise<CallToolResult> {
   if (name === "studio_work_list") {
     if (!closed(args, ["productionId"]) || (Object.hasOwn(args, "productionId") && !validId(args.productionId))) return failure("invalid_arguments");
     const productionId = args.productionId;
@@ -112,7 +112,7 @@ async function dispatch(port: StudioAgentWorkPort, principal: StudioAgentPrincip
   if (name === "studio_work_read") {
     if (!closed(args, ["workId"]) || !validId(args.workId)) return failure("invalid_arguments");
     const workId = args.workId;
-    return run(name, async () => readResponse(await port.read({ principal, workId })));
+    return run(name, async () => readResponse(await port.read({ principal, workId, authority })));
   }
   if (name === "studio_work_submit") {
     if (!closed(args, ["workId", "challengeId", "documents", "expectedEffects", "generation", "answers"])
@@ -123,11 +123,11 @@ async function dispatch(port: StudioAgentWorkPort, principal: StudioAgentPrincip
     const hasGeneration = Object.hasOwn(args, "generation");
     if (hasDocuments && hasEffects && !hasGeneration) {
       const { documents, expectedEffects } = args;
-      return run(name, async () => response(await port.submitWork({ principal, workId, challengeId, answer: { kind: "made", documents, expectedEffects, answers } })));
+      return run(name, async () => response(await port.submitWork({ principal, workId, challengeId, authority, answer: { kind: "made", documents, expectedEffects, answers } })));
     }
     if (hasGeneration && !hasDocuments && !hasEffects && closed(args.generation, ["unit", "steeringNote", "requirements"])) {
       const generation = args.generation;
-      return run(name, async () => response(await port.submitWork({ principal, workId, challengeId, answer: { kind: "generation", generation, answers } })));
+      return run(name, async () => response(await port.submitWork({ principal, workId, challengeId, authority, answer: { kind: "generation", generation, answers } })));
     }
     return failure("invalid_arguments");
   }
@@ -135,15 +135,15 @@ async function dispatch(port: StudioAgentWorkPort, principal: StudioAgentPrincip
     if (!closed(args, ["workId", "challengeId", "outcome", "text", "evidence"]) || !validId(args.workId) || !validId(args.challengeId)
       || !Object.hasOwn(args, "outcome") || !Object.hasOwn(args, "text") || !Object.hasOwn(args, "evidence")) return failure("invalid_arguments");
     const { workId, challengeId, outcome, text, evidence } = args;
-    return run(name, async () => response(await port.submitRead({ principal, workId, challengeId, answer: { outcome, text, evidence } })));
+    return run(name, async () => response(await port.submitRead({ principal, workId, challengeId, authority, answer: { outcome, text, evidence } })));
   }
   return failure("unknown_tool");
 }
 
-async function call(port: StudioAgentWorkPort, principal: StudioAgentPrincipal, name: string, args: unknown): Promise<CallToolResult> {
+async function call(port: StudioAgentWorkPort, principal: StudioAgentPrincipal, name: string, args: unknown, authority: StudioAgentAuthorityFence): Promise<CallToolResult> {
   if (!tools.some((tool) => tool.name === name)) return failure("unknown_tool");
-  return dispatch(port, principal, name, args);
+  return dispatch(port, principal, name, args, authority);
 }
 
 /** The module registry is composed with other work modules in mcp.ts. */
-export const MCP_WORK_TOOLS: { readonly tools: readonly Tool[]; call(port: StudioAgentWorkPort, principal: StudioAgentPrincipal, name: string, args: unknown): Promise<CallToolResult> } = { tools, call };
+export const MCP_WORK_TOOLS: { readonly tools: readonly Tool[]; call(port: StudioAgentWorkPort, principal: StudioAgentPrincipal, name: string, args: unknown, authority: StudioAgentAuthorityFence): Promise<CallToolResult> } = { tools, call };

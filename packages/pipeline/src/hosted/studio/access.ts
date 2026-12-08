@@ -2,6 +2,8 @@ import { normalizedEmailSchema, opaqueAccountIdSchema, productionIdSchema } from
 import { invitationSchema, type StudioInvitedRole } from "../../../../core/src/studio/invitation.ts";
 import { validateStudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import { hostedProductionPath, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { requiresStrictAdmission } from "./admission-reader.ts";
+import { studioOwnerAdmissionFrom, type StudioOwnerAdmissionStamp } from "./person-admission-state.ts";
 import { studioPolicyPath, type StudioPerson } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { isImportedState } from "./imported-kind.ts";
@@ -16,9 +18,11 @@ export interface StudioAccess {
   readonly person: StudioPerson;
   readonly viewer: StudioViewer;
   readonly ownerEmail: string;
+  /** The mode observed at resolution is carried into every later transactional recheck. */
+  readonly ownerAdmissionRequired?: true;
   /** The authorization observed in the same snapshot as the access decision. */
   readonly authorization:
-    | { readonly kind: "owner"; readonly email: string }
+    | { readonly kind: "owner"; readonly email: string; readonly ownerStamp?: StudioOwnerAdmissionStamp }
     | { readonly kind: "member"; readonly email: string; readonly invitationId: string; readonly policyVersion: number };
 }
 
@@ -126,21 +130,25 @@ async function memberAccess(reader: Pick<StateTransaction, "get">, person: Studi
 
 /** Resolve access using the caller's snapshot or write transaction. */
 export async function studioAccessFrom(reader: Pick<StateTransaction, "get">,
-  session: { readonly accountId: string; readonly email: string }, productionId: string): Promise<StudioAccess> {
+  session: { readonly accountId: string; readonly email: string; readonly ownerAdmissionRequired?: true }, productionId: string): Promise<StudioAccess> {
   if (!opaqueAccountIdSchema.safeParse(session.accountId).success || !normalizedEmailSchema.safeParse(session.email).success
     || !productionIdSchema.safeParse(productionId).success) throw new StudioAccessRefused();
   const person: StudioPerson = { kind: "person", accountId: session.accountId };
   const account = await accountOf(reader, session.accountId);
   if (account?.email !== session.email) throw new StudioAccessRefused();
+  const strict = session.ownerAdmissionRequired === true || requiresStrictAdmission(reader);
   const ownAddress = { accountId: session.accountId, productionId };
   const own = await reader.get<Production>(hostedProductionPath(session.accountId, productionId));
   if (studioOrImported(own, productionId)) {
-    if (await isStudioProductionArchived(reader, ownAddress)) throw new StudioAccessRefused();
-    return { address: ownAddress, person, viewer: { kind: "owner" }, ownerEmail: session.email,
-      authorization: { kind: "owner", email: session.email } };
+    const ownerStamp = strict && !account.proof ? await studioOwnerAdmissionFrom(reader, session) : null;
+    if (!strict || account.proof || ownerStamp !== null) {
+      if (await isStudioProductionArchived(reader, ownAddress)) throw new StudioAccessRefused();
+      return { address: ownAddress, person, viewer: { kind: "owner" }, ownerEmail: session.email,
+        ...(strict ? { ownerAdmissionRequired: true as const } : {}),
+        authorization: { kind: "owner", email: session.email, ...(ownerStamp === null ? {} : { ownerStamp }) } };
+    }
   }
-  // SR1-PROOF-MEMBERSHIP: a proof account (the operator proof's) resolves only productions it owns. An operator session never
-  // becomes a member of another account's production, whatever grant or index names it.
+  // A proof account resolves only its own productions, never a member invitation.
   if (account.proof) throw new StudioAccessRefused();
   const entries = studioMemberEntries(await reader.get<unknown>(studioMemberIndexPath(session.accountId)))
     .filter((entry) => entry.productionId === productionId);
@@ -150,7 +158,7 @@ export async function studioAccessFrom(reader: Pick<StateTransaction, "get">,
     if (access !== null) matches.push(access);
   }
   if (matches.length !== 1) throw new StudioAccessRefused();
-  return matches[0]!;
+  return strict ? { ...matches[0]!, ownerAdmissionRequired: true } : matches[0]!;
 }
 
 /** The session is supplied by the authenticated server, not by request data. */
@@ -163,9 +171,15 @@ export async function studioAccessOf(db: StateDatabase, session: { readonly acco
 export async function assertStudioAccessCurrent(reader: Pick<StateTransaction, "get">, access: StudioAccess): Promise<void> {
   const authorization = access.authorization;
   if (authorization === undefined) throw new StudioAccessRefused();
-  const current = await studioAccessFrom(reader, { accountId: access.person.accountId, email: authorization.email }, access.address.productionId);
+  const current = await studioAccessFrom(reader, { accountId: access.person.accountId, email: authorization.email,
+    ...(access.ownerAdmissionRequired ? { ownerAdmissionRequired: true as const } : {}) }, access.address.productionId);
   if (current.address.accountId !== access.address.accountId || current.ownerEmail !== access.ownerEmail
     || current.viewer.kind !== access.viewer.kind || current.authorization.kind !== authorization.kind) throw new StudioAccessRefused();
+  if (authorization.kind === "owner" && current.authorization.kind === "owner" && access.ownerAdmissionRequired) {
+    const before = authorization.ownerStamp, after = current.authorization.ownerStamp;
+    if ((before === undefined) !== (after === undefined) || (before !== undefined && after !== undefined
+      && (before.ownerTerm !== after.ownerTerm || before.admissionGeneration !== after.admissionGeneration))) throw new StudioAccessRefused();
+  }
   if (authorization.kind === "member") {
     if (current.authorization.kind !== "member" || access.viewer.kind !== "member" || current.viewer.kind !== "member"
       || current.viewer.role !== access.viewer.role || current.authorization.invitationId !== authorization.invitationId
