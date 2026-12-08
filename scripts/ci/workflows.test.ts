@@ -14,7 +14,7 @@ function violations(name: string, source: string): string[] {
   const workflow = object(Bun.YAML.parse(source));
   const events = workflow.on;
   const triggers = typeof events === "string" ? [events] : Array.isArray(events) ? events : Object.keys(object(events));
-  if (triggers.some((event: unknown) => event === "pull_request_target" || (event === "workflow_run" && name !== "release.yml"))) errors.push("forbidden trigger");
+  if (triggers.some((event: unknown) => event === "pull_request_target" || (event === "workflow_run" && name !== "release-publish.yml"))) errors.push("forbidden trigger");
   if (name === "ci.yml") {
     if (triggers.some((event: unknown) => typeof event !== "string" || !["pull_request", "push", "workflow_call", "schedule"].includes(event))) errors.push("unexpected CI trigger");
     const permissions = object(workflow.permissions);
@@ -26,7 +26,7 @@ function violations(name: string, source: string): string[] {
     if (!Array.isArray(tags) || tags.length !== 1 || tags[0] !== "v*.*.*" || Object.keys(object(object(events).push)).some((key) => key !== "tags")) errors.push("unexpected release tags");
     if (!workflow.permissions || Object.keys(object(workflow.permissions)).length !== 0) errors.push("request permissions");
   }
-  if (name === "release.yml") {
+  if (name === "release-publish.yml") {
     if (triggers.length !== 1 || triggers[0] !== "workflow_run") errors.push("unexpected release trigger");
     const trigger = object(object(events).workflow_run);
     if (JSON.stringify(trigger.workflows) !== JSON.stringify(["Release request"]) || JSON.stringify(trigger.types) !== JSON.stringify(["completed"])) errors.push("release workflow source");
@@ -65,7 +65,7 @@ function violations(name: string, source: string): string[] {
           Object.entries(object(permissions)).some(([key, level]) => level === "write" &&
             !(name === "ci.yml" && job && key === "id-token") &&
             !(name === "pages.yml" && job === "deploy" && (key === "pages" || key === "id-token")) &&
-            !(name === "release.yml" && job === "images" && ["packages", "id-token", "attestations"].includes(key)))) errors.push("write permission");
+            !(name === "release-publish.yml" && job === "images" && ["packages", "id-token", "attestations"].includes(key)))) errors.push("write permission");
     }
     for (const child of Object.values(record)) check(child, job);
   };
@@ -85,21 +85,34 @@ describe("workflow policy", () => {
   test("rejects pull_request_target", () => expect(violations("ci.yml", valid.replace("pull_request,", "pull_request_target,"))).toContain("forbidden trigger"));
   test("rejects a write permission", () => expect(violations("ci.yml", valid.replace("contents: read", "contents: write"))).toContain("write permission"));
   const release = `on:\n  workflow_run:\n    workflows: [Release request]\n    types: [completed]\npermissions: {}\njobs:\n  gate:\n    permissions: {contents: read, actions: read}\n  images:\n    permissions: {contents: read, actions: read, packages: write, id-token: write, attestations: write}\n`;
-  test("rejects release dispatch", () => expect(violations("release.yml", release.replace("  workflow_run:", "  workflow_dispatch:\n  workflow_run:"))).toContain("unexpected release trigger"));
-  test("rejects release write access outside image job", () => expect(violations("release.yml", release.replace("actions: read", "actions: write"))).toContain("write permission"));
-  const realRelease = readFileSync(join(dir, "release.yml"), "utf8");
+  test("rejects release dispatch", () => expect(violations("release-publish.yml", release.replace("  workflow_run:", "  workflow_dispatch:\n  workflow_run:"))).toContain("unexpected release trigger"));
+  test("rejects release write access outside image job", () => expect(violations("release-publish.yml", release.replace("actions: read", "actions: write"))).toContain("write permission"));
+  const realRelease = readFileSync(join(dir, "release-publish.yml"), "utf8");
   const realRequest = readFileSync(join(dir, "release-request.yml"), "utf8");
+  test("rejects the legacy publisher workflow path", () => expect(violations("release.yml", realRelease)).toContain("forbidden trigger"));
+  test("binds the request and publisher to the same authorized creator", () => {
+    const request = object(Bun.YAML.parse(realRequest));
+    const steps = object(object(request.jobs).request).steps as unknown[];
+    const requestEnv = object(object(steps[0]).env);
+    const publisherEnv = object(object(Bun.YAML.parse(realRelease)).env);
+    expect(requestEnv.RELEASE_AUTHORIZED_ACTOR_LOGIN).toBe("jwaldrip");
+    expect(requestEnv.RELEASE_AUTHORIZED_ACTOR_ID).toBe("43164");
+    expect(publisherEnv.RELEASE_AUTHORIZED_ACTOR_LOGIN).toBe(requestEnv.RELEASE_AUTHORIZED_ACTOR_LOGIN);
+    expect(publisherEnv.RELEASE_AUTHORIZED_ACTOR_ID).toBe(requestEnv.RELEASE_AUTHORIZED_ACTOR_ID);
+    expect(publisherEnv.RELEASE_TAG_CREATION_BYPASS_TYPE).toBe("User");
+    expect(publisherEnv.RELEASE_TAG_CREATION_BYPASS_ID).toBe(requestEnv.RELEASE_AUTHORIZED_ACTOR_ID);
+  });
   test("requires explicit request permissions", () => expect(violations("release-request.yml", realRequest.replace("permissions: {}\n", ""))).toContain("request permissions"));
   test("rejects branch-triggered requests", () => expect(violations("release-request.yml", realRequest.replace("    tags:", "    branches: [main]\n    tags:"))).toContain("unexpected release tags"));
-  test("requires expected workflow source", () => expect(violations("release.yml", realRelease.replace("workflows: [Release request]", "workflows: [CI]"))).toContain("release workflow source"));
-  test("requires protected image environment", () => expect(violations("release.yml", realRelease.replace("    environment: release\n", ""))).toContain("image admission"));
-  test("requires unprivileged studio build", () => expect(violations("release.yml", realRelease.replace("  studio-build:\n    needs: gate\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read", "  studio-build:\n    needs: gate\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write"))).toContain("release studio-build permissions"));
-  test("requires image gate dependency", () => expect(violations("release.yml", realRelease.replace("needs: [gate, studio-build]", "needs: [studio-build]"))).toContain("image admission"));
-  test("requires all images before promotion", () => expect(violations("release.yml", realRelease.replace("needs: [gate, images]", "needs: [gate]"))).toContain("promotion admission"));
-  test("rejects an enabled image publisher", () => expect(violations("release.yml", realRelease.replace("    if: ${{ false }}\n", ""))).toContain("publisher must remain disabled"));
-  test("rejects an enabled promotion", () => expect(violations("release.yml", realRelease.replace("  promote:\n    if: ${{ false }}", "  promote:"))).toContain("publisher must remain disabled"));
-  test("rejects missing image attestation", () => expect(violations("release.yml", realRelease.replace("actions/attest-build-provenance@", "other/attest@"))).toContain("image attestation missing or skipped"));
-  test("rejects skipped image attestation", () => expect(violations("release.yml", realRelease.replace("      - uses: actions/attest-build-provenance@", "      - if: ${{ false }}\n        uses: actions/attest-build-provenance@"))).toContain("image attestation missing or skipped"));
+  test("requires expected workflow source", () => expect(violations("release-publish.yml", realRelease.replace("workflows: [Release request]", "workflows: [CI]"))).toContain("release workflow source"));
+  test("requires protected image environment", () => expect(violations("release-publish.yml", realRelease.replace("    environment: release\n", ""))).toContain("image admission"));
+  test("requires unprivileged studio build", () => expect(violations("release-publish.yml", realRelease.replace("  studio-build:\n    needs: gate\n    runs-on: ubuntu-latest\n    permissions:\n      contents: read", "  studio-build:\n    needs: gate\n    runs-on: ubuntu-latest\n    permissions:\n      contents: write"))).toContain("release studio-build permissions"));
+  test("requires image gate dependency", () => expect(violations("release-publish.yml", realRelease.replace("needs: [gate, studio-build]", "needs: [studio-build]"))).toContain("image admission"));
+  test("requires all images before promotion", () => expect(violations("release-publish.yml", realRelease.replace("needs: [gate, images]", "needs: [gate]"))).toContain("promotion admission"));
+  test("rejects an enabled image publisher", () => expect(violations("release-publish.yml", realRelease.replace("    if: ${{ false }}\n", ""))).toContain("publisher must remain disabled"));
+  test("rejects an enabled promotion", () => expect(violations("release-publish.yml", realRelease.replace("  promote:\n    if: ${{ false }}", "  promote:"))).toContain("publisher must remain disabled"));
+  test("rejects missing image attestation", () => expect(violations("release-publish.yml", realRelease.replace("actions/attest-build-provenance@", "other/attest@"))).toContain("image attestation missing or skipped"));
+  test("rejects skipped image attestation", () => expect(violations("release-publish.yml", realRelease.replace("      - uses: actions/attest-build-provenance@", "      - if: ${{ false }}\n        uses: actions/attest-build-provenance@"))).toContain("image attestation missing or skipped"));
   const pages = `on:\n  push:\n    branches: [main]\npermissions:\n  contents: read\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    permissions:\n      pages: write\n      id-token: write\n    steps:\n      - uses: actions/deploy-pages@0123456789012345678901234567890123456789\n`;
   test("allows the Pages deploy job to write Pages", () => expect(violations("pages.yml", pages)).toEqual([]));
   test("rejects Pages write outside the deploy job", () => expect(violations("pages.yml", pages.replace("  deploy:", "  build:"))).toContain("write permission"));
@@ -132,7 +145,7 @@ describe("release admission", () => {
     ["recheck", true], ["recheck-moved", false], ["recheck-rerun", false], ["annotated", false], ["annotated-moved", false],
     ["missing-bypass", true], ["missing-baseline", false], ["stale-policy", false], ["unsafe-creation-bypass", false],
     ["unsafe-immutable-bypass", false], ["missing-rule-fields", false], ["wrong-actor", false],
-    ["request-rerun", false], ["publisher-rerun", false], ["attempt-mismatch", false],
+    ["request-rerun", false], ["publisher-rerun", false], ["attempt-mismatch", false], ["wrong-bypass-type", false], ["wrong-bypass-id", false], ["wrong-visible-bypass", false],
     ["missing-authorization", false], ["failed-authorization", false], ["failed-authorization-step", false],
     ["request-fetch", false], ["latest-ci-failed", false],
   ] as const) {
@@ -154,11 +167,11 @@ describe("release admission", () => {
         const conditions = { ref_name: { include: ["refs/tags/v*.*.*"], exclude: [] } };
         const common = { source_type: "Repository", source: "baklot/baklot", target: "tag", enforcement: "active",
           updated_at: "2026-01-01T00:00:00Z" };
-        const bypass = { actor_type: "RepositoryRole", actor_id: 5, bypass_mode: "always" };
+        const bypass = { actor_type: "User", actor_id: 123, bypass_mode: "always" };
         write("creation.json", { ...common, id: 1, updated_at: scenario === "stale-policy" ? "2026-01-02T00:00:00Z" : common.updated_at,
           conditions: scenario === "missing-rule-fields" ? { ref_name: { include: ["refs/tags/v*.*.*"] } } : conditions,
           rules: scenario === "bad-creation" ? [] : [{ type: "creation" }],
-          ...(scenario === "missing-bypass" ? {} : { bypass_actors: [scenario === "unsafe-creation-bypass" ? { ...bypass, bypass_mode: "pull_request" } : bypass] }) });
+          ...(scenario === "missing-bypass" ? {} : { bypass_actors: [scenario === "unsafe-creation-bypass" ? { ...bypass, bypass_mode: "pull_request" } : scenario === "wrong-visible-bypass" ? { ...bypass, actor_id: 124 } : bypass] }) });
         write("immutable.json", { ...common, id: 2, conditions,
           rules: scenario === "bad-immutability" ? [{ type: "update" }] : [{ type: "update" }, { type: "deletion" }],
           ...(scenario === "missing-bypass" ? {} : { bypass_actors: scenario === "unsafe-immutable-bypass" ? [bypass] : [] }) });
@@ -216,8 +229,8 @@ esac
             RELEASE_TAG: "v1.2.3", RELEASE_SHA: sha, RELEASE_TAG_OBJECT: sha,
             GITHUB_SHA: scenario === "publisher-sha" ? other : sha, RELEASE_TAG_CREATION_RULESET_ID: "1",
             RELEASE_TAG_IMMUTABLE_RULESET_ID: "2", RELEASE_TAG_CREATION_RULESET_UPDATED_AT: scenario === "missing-baseline" ? "" : common.updated_at,
-            RELEASE_TAG_IMMUTABLE_RULESET_UPDATED_AT: common.updated_at, RELEASE_TAG_CREATION_BYPASS_TYPE: "RepositoryRole",
-            RELEASE_TAG_CREATION_BYPASS_ID: "5" },
+            RELEASE_TAG_IMMUTABLE_RULESET_UPDATED_AT: common.updated_at, RELEASE_TAG_CREATION_BYPASS_TYPE: scenario === "wrong-bypass-type" ? "RepositoryRole" : "User",
+            RELEASE_TAG_CREATION_BYPASS_ID: scenario === "wrong-bypass-id" ? "124" : "123" },
           encoding: "utf8",
         });
         expect(result.status).toBe(succeeds ? 0 : 1);
@@ -239,7 +252,7 @@ describe("release request authorization", () => {
   const script = steps.find((step) => step.name === "Verify tag creation")?.run as string;
   const event = {
     ref: "refs/tags/v1.2.3", repository: { full_name: "baklot/baklot" },
-    created: true, deleted: false, before: "0".repeat(40), after: "a".repeat(40),
+    created: true, deleted: false, forced: false, before: "0".repeat(40), after: "a".repeat(40),
     sender: { login: "release-owner", id: 123 },
   };
   for (const [name, changes, envChanges, allowed] of [
@@ -250,6 +263,8 @@ describe("release request authorization", () => {
     ["wrong actor id", {}, { GITHUB_ACTOR_ID: "124" }, false],
     ["missing configured identity", {}, { RELEASE_AUTHORIZED_ACTOR_ID: "" }, false],
     ["tag update", { created: false, before: "b".repeat(40) }, {}, false],
+    ["forced creation", { forced: true }, {}, false],
+    ["missing forced flag", { forced: null }, {}, false],
     ["tag deletion", { deleted: true, after: "0".repeat(40) }, {}, false],
     ["wrong creation commit", { after: "b".repeat(40) }, {}, false],
     ["missing created flag", { created: null }, {}, false],
@@ -311,7 +326,7 @@ test "$2" = verify
 test "$4" = --repo
 test "$5" = baklot/baklot
 test "$6" = --signer-workflow
-test "$7" = baklot/baklot/.github/workflows/release.yml
+test "$7" = baklot/baklot/.github/workflows/release-publish.yml
 test "$8" = --signer-digest
 test "$9" = "$EXPECTED_SHA"
 test "\${10}" = --source-ref
@@ -393,7 +408,7 @@ fi
           const cliEnv = { ...env, SCENARIO: "argument-check", TRACE: join(dir, "argument-trace") };
           const commands = [
             ["gh", ["attestation", "verify", `oci://ghcr.io/baklot/studio@${digests.studio}`, "--repo", "baklot/baklot",
-              "--signer-workflow", "baklot/baklot/.github/workflows/release.yml", "--signer-digest", sha,
+              "--signer-workflow", "baklot/baklot/.github/workflows/release-publish.yml", "--signer-digest", sha,
               "--source-ref", "refs/heads/main", "--source-digest", sha, "--format", "json"]],
             ["docker", ["buildx", "imagetools", "inspect", "--format", "{{json .Manifest}}", "ghcr.io/baklot/studio:v1.2.3"]],
           ] as const;

@@ -28,7 +28,7 @@ for i in "${!names[@]}"; do
   digest="${digests[$i]}"
   image="ghcr.io/$owner/$name"
   verification="$(gh attestation verify "oci://$image@$digest" \
-    --repo "$repo" --signer-workflow "$repo/.github/workflows/release.yml" \
+    --repo "$repo" --signer-workflow "$repo/.github/workflows/release-publish.yml" \
     --signer-digest "$sha" --source-ref refs/heads/main --source-digest "$sha" --format json)" || fail "Attestation verification failed for $name"
   printf '%s' "$verification" | jq -e --arg name "$image" --arg digest "${digest#sha256:}" '
     type == "array" and any(.[];

@@ -13,8 +13,7 @@ check_rules() {
   local bypass_type="${RELEASE_TAG_CREATION_BYPASS_TYPE:?}" bypass_id="${RELEASE_TAG_CREATION_BYPASS_ID:?}"
   local create immutable
   [[ "$create_id" =~ ^[1-9][0-9]*$ && "$immutable_id" =~ ^[1-9][0-9]*$ && "$create_id" != "$immutable_id" ]] || fail 'Invalid tag ruleset configuration'
-  [[ "$bypass_type" = RepositoryRole || "$bypass_type" = OrganizationAdmin ]] || fail 'Invalid creation bypass role'
-  [[ "$bypass_id" = null || "$bypass_id" =~ ^[1-9][0-9]*$ ]] || fail 'Invalid creation bypass ID'
+  [[ "$bypass_type" = User && "$bypass_id" =~ ^[1-9][0-9]*$ && "$bypass_id" = "${RELEASE_AUTHORIZED_ACTOR_ID:?}" ]] || fail 'Invalid creation bypass identity'
   create="$(api "repos/$repo/rulesets/$create_id")"
   immutable="$(api "repos/$repo/rulesets/$immutable_id")"
   printf '%s' "$create" | jq -e --arg repo "$repo" --arg id "$create_id" --arg updated "$create_updated" \

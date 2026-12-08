@@ -5,12 +5,15 @@ on:
     types: [completed]
 permissions: {}
 env:
-  RELEASE_AUTHORIZED_ACTOR_LOGIN: ${{ vars.RELEASE_AUTHORIZED_ACTOR_LOGIN }}
-  RELEASE_AUTHORIZED_ACTOR_ID: ${{ vars.RELEASE_AUTHORIZED_ACTOR_ID }}
-  RELEASE_TAG_CREATION_RULESET_UPDATED_AT: ${{ vars.RELEASE_TAG_CREATION_RULESET_UPDATED_AT }}
-  RELEASE_TAG_IMMUTABLE_RULESET_UPDATED_AT: ${{ vars.RELEASE_TAG_IMMUTABLE_RULESET_UPDATED_AT }}
-  RELEASE_TAG_CREATION_BYPASS_TYPE: ${{ vars.RELEASE_TAG_CREATION_BYPASS_TYPE }}
-  RELEASE_TAG_CREATION_BYPASS_ID: ${{ vars.RELEASE_TAG_CREATION_BYPASS_ID }}
+  # Admin readback at the cutoff; timestamps detect visible drift only.
+  RELEASE_AUTHORIZED_ACTOR_LOGIN: jwaldrip
+  RELEASE_AUTHORIZED_ACTOR_ID: '43164'
+  RELEASE_TAG_CREATION_RULESET_ID: '29000595'
+  RELEASE_TAG_IMMUTABLE_RULESET_ID: '29000594'
+  RELEASE_TAG_CREATION_RULESET_UPDATED_AT: '2026-12-08T00:42:07.800-07:00'
+  RELEASE_TAG_IMMUTABLE_RULESET_UPDATED_AT: '2026-12-08T00:42:07.250-07:00'
+  RELEASE_TAG_CREATION_BYPASS_TYPE: User
+  RELEASE_TAG_CREATION_BYPASS_ID: '43164'
 jobs:
   gate:
     runs-on: ubuntu-latest
@@ -31,8 +34,6 @@ jobs:
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG_CREATION_RULESET_ID: ${{ vars.RELEASE_TAG_CREATION_RULESET_ID }}
-          RELEASE_TAG_IMMUTABLE_RULESET_ID: ${{ vars.RELEASE_TAG_IMMUTABLE_RULESET_ID }}
         run: bash scripts/ci/release-gate.sh
   studio-build:
     needs: gate
@@ -111,8 +112,6 @@ jobs:
           RELEASE_TAG: ${{ needs.gate.outputs.tag }}
           RELEASE_SHA: ${{ needs.gate.outputs.sha }}
           RELEASE_TAG_OBJECT: ${{ needs.gate.outputs.tag_object }}
-          RELEASE_TAG_CREATION_RULESET_ID: ${{ vars.RELEASE_TAG_CREATION_RULESET_ID }}
-          RELEASE_TAG_IMMUTABLE_RULESET_ID: ${{ vars.RELEASE_TAG_IMMUTABLE_RULESET_ID }}
         run: bash .release-gate/scripts/ci/release-gate.sh recheck
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         id: build
@@ -172,8 +171,6 @@ jobs:
           RELEASE_TAG: ${{ needs.gate.outputs.tag }}
           RELEASE_SHA: ${{ needs.gate.outputs.sha }}
           RELEASE_TAG_OBJECT: ${{ needs.gate.outputs.tag_object }}
-          RELEASE_TAG_CREATION_RULESET_ID: ${{ vars.RELEASE_TAG_CREATION_RULESET_ID }}
-          RELEASE_TAG_IMMUTABLE_RULESET_ID: ${{ vars.RELEASE_TAG_IMMUTABLE_RULESET_ID }}
         run: |
           bash scripts/ci/release-gate.sh recheck
           bash scripts/ci/verify-release-images.sh "$RUNNER_TEMP/digests" staged
