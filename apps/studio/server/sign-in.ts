@@ -265,8 +265,6 @@ export async function verifySignInCode(deps: StudioServerDeps, rawEmail: string,
   }
   return deps.db.transaction(async (tx): Promise<VerifyOutcome> => {
     const record = await tx.get<StudioEmailCodeRecord>(codePath(email));
-    const existing = await readIdentity(tx, email);
-    const account = existing === null ? null : await tx.get<StudioAccountRecord>(accountPath(existing));
 
     const usable = record !== null && record.consumedAt === undefined && record.attempts < MAX_ATTEMPTS && now < record.expiresAt;
     if (record === null || !usable) {
@@ -280,6 +278,8 @@ export async function verifySignInCode(deps: StudioServerDeps, rawEmail: string,
       tx.set<StudioEmailCodeRecord>(codePath(email), { ...record, attempts: record.attempts + 1 });
       return { kind: "refused" };
     }
+    const existing = await readIdentity(tx, email);
+    const account = existing === null ? null : await tx.get<StudioAccountRecord>(accountPath(existing));
     // SR1-PROOF-HUMAN-LOGIN and admission: the one predicate a session and a passkey sign-in apply (session.ts personAdmitted): the
     // proof identity and address are reserved, the identity round trip holds, and the address is on the owner list or has a live
     // invitation for this account. A right code that fails it opens no session, however early it was issued.
