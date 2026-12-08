@@ -24,14 +24,7 @@ for name in studio inspection render assembly; do
  mkdir "$scratch/$name"
  docker save "baklot-runtime-smoke-$name" -o "$scratch/$name/image.tar"
  tar -xf "$scratch/$name/image.tar" -C "$scratch/$name"
- layers=0
- while IFS= read -r layer; do
-  layers=$((layers + 1))
-  if tar -tf "$layer" | grep -E '(^|/)(runtime-canary\.txt|runtime-smoke/release\.ts|runtime-smoke/catalog/sources/)' >/dev/null; then
-   echo "undeclared pack content found in $name layer $layer" >&2; exit 1
-  fi
- done < <(find "$scratch/$name" -name layer.tar -type f)
- if [[ "$layers" -eq 0 ]]; then echo "no image layers found for $name" >&2; exit 1; fi
+ bun scripts/pack/scan-image-layers.ts "$scratch/$name" "$name"
  for root in /app /sandbox-root/app; do
   [[ "$name" == studio && "$root" == /sandbox-root/app ]] && continue
   docker run --rm --entrypoint bun -w "$root" "baklot-runtime-smoke-$name" -e '
