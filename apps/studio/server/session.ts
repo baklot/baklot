@@ -2,7 +2,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingHttpHeaders } from "node:http";
 import type { StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { requiresStrictAdmission } from "../../../packages/pipeline/src/hosted/studio/admission-reader.ts";
-import { studioOwnerTermFrom, studioPersonGeneration } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
+import { studioOwnerAdmissionFrom, studioOwnerTermFrom, studioPersonGeneration, type StudioOwnerAdmissionStamp } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
 import { authDatabaseUidMatches } from "./auth-database-uid.ts";
 import type { StudioConfig } from "./config.ts";
 import type { StudioServerDeps } from "./deps.ts";
@@ -59,6 +59,8 @@ export interface LiveSession {
   readonly operatorIssued: boolean;
   /** True when the session is an operator session whose account holds the verified proof marker (SR-1). */
   readonly proofAccount: boolean;
+  /** Admission term captured with the session at request entry. */
+  readonly ownerAdmission?: StudioOwnerAdmissionStamp;
 }
 
 export function sessionPath(token: string): string {
@@ -179,6 +181,7 @@ async function evaluate(deps: StudioServerDeps, reader: Pick<StateTransaction, "
   const operator = record.origin === "operator";
   let proofAccount = false;
   let standing: "owner" | "member";
+  let ownerAdmission: StudioOwnerAdmissionStamp | undefined;
   if (operator) {
     if (account === null) return { kind: "dead" };
     proofAccount = operatorProofVerified(deps.proof, account);
@@ -191,6 +194,11 @@ async function evaluate(deps: StudioServerDeps, reader: Pick<StateTransaction, "
     }
     const email = normalizeEmail(account?.email ?? "");
     const owner = deps.databaseUid !== undefined || requiresStrictAdmission(reader) ? await studioOwnerTermFrom(reader, email) !== null : deps.config.accounts.includes(email);
+    if (owner && (deps.databaseUid !== undefined || requiresStrictAdmission(reader))) {
+      const stamp = await studioOwnerAdmissionFrom(reader, { accountId: record.accountId, email });
+      if (stamp === null) return { kind: "dead" };
+      ownerAdmission = stamp;
+    }
     standing = owner ? "owner" : "member";
   }
   const at = readNow();
@@ -208,8 +216,28 @@ async function evaluate(deps: StudioServerDeps, reader: Pick<StateTransaction, "
       freshUntil: record.freshUntil ?? 0,
       operatorIssued: operator,
       proofAccount,
+      ...(ownerAdmission === undefined ? {} : { ownerAdmission }),
     },
   };
+}
+
+/** Recheck the exact session and owner term in the transaction committing a browser-authorized write. */
+export async function readOwnerSessionFrom(
+  deps: StudioServerDeps,
+  reader: Pick<StateTransaction, "get">,
+  expected: LiveSession,
+  options: { readonly fresh?: boolean } = {},
+): Promise<boolean> {
+  const result = await evaluate(deps, reader, expected.token, () => deps.clock.now());
+  if (result.kind !== "live") return false;
+  const live = result.live;
+  if (live.accountId !== expected.accountId || live.email !== expected.email || live.operatorIssued !== expected.operatorIssued
+    || live.standing !== "owner" || (options.fresh === true && !live.operatorIssued && !live.fresh)) return false;
+  if (deps.databaseUid === undefined && !requiresStrictAdmission(reader)) return true;
+  if (live.operatorIssued) return live.proofAccount;
+  return expected.ownerAdmission !== undefined && live.ownerAdmission !== undefined
+    && expected.ownerAdmission.ownerTerm === live.ownerAdmission.ownerTerm
+    && expected.ownerAdmission.admissionGeneration === live.ownerAdmission.admissionGeneration;
 }
 
 /** Writes the tombstone of a session whose account is definitely not admitted, in the same transaction that decides it. */
