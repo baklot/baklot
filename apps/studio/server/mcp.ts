@@ -109,7 +109,7 @@ function agentServer(port: StudioAgentWorkPort, runtime: StudioRuntime, agent: A
     try {
       // These checks protect dispatch and its response. Individual work writes still need their own transactional fence.
       await runtime.db.transaction(sharedAgent.fence);
-      called = await MCP_WORK_TOOLS.call(port, principal, name, args ?? {});
+      called = await MCP_WORK_TOOLS.call(port, principal, name, args ?? {}, sharedAgent.fence);
       await runtime.db.transaction(sharedAgent.fence);
     } catch (error) {
       if (!(error instanceof AgentAccessLost)) throw error;

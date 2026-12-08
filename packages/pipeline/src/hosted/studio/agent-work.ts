@@ -2244,14 +2244,14 @@ export async function advanceAgentGateWork(rt: StudioRuntime, address: StudioAdd
   };
 }
 
-export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, input: { readonly workId: string; readonly owner: string; readonly runner?: AgentRunnerLease; readonly taskFor: StudioAgentTaskLookup; readonly expectedWorkEpoch?: string | null }): Promise<StudioAgentWorkRecord | null> {
+export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, input: { readonly workId: string; readonly owner: string; readonly runner?: AgentRunnerLease; readonly taskFor: StudioAgentTaskLookup; readonly expectedWorkEpoch?: string | null; readonly authority?: (tx: StateTransaction) => Promise<void> }): Promise<StudioAgentWorkRecord | null> {
   const initialFence = await readStudioWorkFence(rt.db, address);
   if (initialFence.state !== "active" || (input.expectedWorkEpoch !== undefined && input.expectedWorkEpoch !== initialFence.epoch) || (input.runner !== undefined && (input.runner.workEpoch ?? null) !== initialFence.epoch)) return null;
   const before = await readAgentWork(rt.db, address, input.workId);
   if (before === null) return null;
   const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   if (production === null || production.status === "cancelled" || production.status === "completed") {
-    await closeProductionAgentWork(rt, address, { expectedEpoch: initialFence.epoch });
+    await closeProductionAgentWork(rt, address, { expectedEpoch: initialFence.epoch, ...(input.authority === undefined ? {} : { authority: input.authority }) });
     return null;
   }
   // A malformed revision pointer fails the claim before its inputs are read, as it did before inputs were checked.
@@ -2268,6 +2268,7 @@ export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, 
     }
   }
   return rt.db.transaction(async (tx) => {
+    if (input.authority !== undefined) await input.authority(tx);
     const fence = await readStudioWorkFence(tx, address);
     if (fence.state !== "active" || fence.epoch !== initialFence.epoch) return null;
     const now = nowOf(rt);

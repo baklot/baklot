@@ -149,7 +149,7 @@ export function createStudioAgentWorkAdapter(options: {
   async function read(input: Parameters<StudioAgentWorkPort["read"]>[0]): Promise<StudioWorkRead> {
     const { address, epoch } = await resolve(input.principal, input.workId);
     const owner = `assistant:${input.principal.clientId}`;
-    const claimed = await claimAgentWork(rt, address, { workId: input.workId, owner, taskFor, expectedWorkEpoch: epoch }).catch(refusal);
+    const claimed = await claimAgentWork(rt, address, { workId: input.workId, owner, taskFor, expectedWorkEpoch: epoch, authority: input.authority }).catch(refusal);
     if (!claimed?.lease) {
       const currentFence = await readStudioWorkFence(rt.db, address);
       if (currentFence.state !== "active" || currentFence.epoch !== epoch) throw new StudioAgentWorkRefused("not_found");

@@ -1,4 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { AgentAccessLost, assertAgentAccessCurrent, revokeToken, verifyAccessToken } from "../../../../apps/studio/server/oauth.ts";
+import { oauthRoutes } from "../../../../apps/studio/server/routes/oauth.ts";
+import { connectAgent, registeredClient, signIn, verifierOf, withServer } from "../../../../apps/studio/test/agent-support.ts";
+import { testDeps } from "../../../../apps/studio/test/support.ts";
 import taskFixture from "../../../../contracts/studio/agent-task/valid-pages.json";
 import workFixture from "../../../../contracts/studio/agent-work/valid-queued.json";
 import { studioAgentTaskSchema } from "../../../core/src/studio/agent-task.ts";
@@ -106,6 +110,27 @@ function conflictingSnapshots(db: StateDatabase, winner: "claim" | "switch") {
 }
 
 describe("account executor choice", () => {
+  test("a revoked connected agent cannot claim work in its committing transaction", async () => {
+    const db = await startedProduction();
+    const works = await seed(db, 2, 1);
+    const address = { accountId: ADDRESS.accountId, productionId: works[0]!.productionId };
+    const deps = testDeps({ db, clock: { now: () => CLOCK_MS } });
+    const session = await signIn(deps, ADDRESS.accountId);
+    await withServer(deps, [oauthRoutes], async (port) => {
+      const clientId = await registeredClient(port);
+      const issued = await connectAgent(port, deps, session, clientId, verifierOf());
+      const agent = await verifyAccessToken(deps, issued.access);
+      if (agent === null) throw new Error("agent was not admitted");
+      const authority = (tx: StateTransaction) => assertAgentAccessCurrent(tx, agent, CLOCK_MS);
+      const rt = runtimeOver(db, null);
+      expect((await claimAgentWork(rt, address, { workId: works[0]!.workId, owner: `assistant:${clientId}`, taskFor, authority }))?.state).toBe("running");
+      await revokeToken(deps, new URLSearchParams({ token: issued.access, client_id: clientId }));
+      const before = db.exportDocuments();
+      await expect(claimAgentWork(rt, address, { workId: works[1]!.workId, owner: `assistant:${clientId}`, taskFor, authority })).rejects.toBeInstanceOf(AgentAccessLost);
+      expect(db.exportDocuments()).toEqual(before);
+    });
+  });
+
   test("a paused production is omitted from work lists and executor-switch launches", async () => {
     const db = await startedProduction();
     const works = await seed(db, 2, 2);

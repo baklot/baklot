@@ -1,3 +1,6 @@
+import type { StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+
+export type StudioAgentAuthorityFence = (tx: StateTransaction) => Promise<void>;
 export interface StudioAgentPrincipal { readonly kind: "agent"; readonly clientId: string; readonly onBehalfOf: string }
 export const AGENT_WORK_REFUSAL_CODES = ["not_found", "claimed", "not_claimed", "lease_expired", "stale_challenge", "binding_moved", "wrong_tool", "context_too_large", "review_not_ready", "media_unusable", "busy"] as const;
 export type StudioAgentWorkRefusalCode = (typeof AGENT_WORK_REFUSAL_CODES)[number];
@@ -16,7 +19,7 @@ export interface StudioWorkSubmitted { readonly workId: string; readonly result:
 export interface StudioReadSubmitted { readonly workId: string; readonly result: "recorded" | "pass" | "fail" | "held" | "refused"; readonly refusal?: StudioAnswerRefusal }
 export interface StudioAgentWorkPort {
   list(input: { readonly principal: StudioAgentPrincipal; readonly productionId?: string }): Promise<{ readonly items: readonly StudioWorkListItem[] }>;
-  read(input: { readonly principal: StudioAgentPrincipal; readonly workId: string }): Promise<StudioWorkRead>;
+  read(input: { readonly principal: StudioAgentPrincipal; readonly workId: string; readonly authority: StudioAgentAuthorityFence }): Promise<StudioWorkRead>;
   submitWork(input: { readonly principal: StudioAgentPrincipal; readonly workId: string; readonly challengeId: string; readonly answer: StudioWorkAnswer }): Promise<StudioWorkSubmitted>;
   submitRead(input: { readonly principal: StudioAgentPrincipal; readonly workId: string; readonly challengeId: string; readonly answer: StudioReadAnswer }): Promise<StudioReadSubmitted>;
 }

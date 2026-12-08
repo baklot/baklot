@@ -32,10 +32,10 @@ describe("consent callable registries", () => {
       [names[2]!, { workId: "work", challengeId: "challenge", documents: [], expectedEffects: [], answers: [] }],
       [names[3]!, { workId: "work", challengeId: "challenge", outcome: "no_concerns", text: "", evidence: [] }],
     ];
-    for (const [name, args] of requests) expect((await MCP_WORK_TOOLS.call(port, principal, name, args)).isError).toBeUndefined();
+    for (const [name, args] of requests) expect((await MCP_WORK_TOOLS.call(port, principal, name, args, async () => {})).isError).toBeUndefined();
     expect(calls).toEqual(["list", "read", "submitWork", "submitRead"]);
     calls.length = 0;
-    const refused = await MCP_WORK_TOOLS.call(port, principal, "studio_unadvertised", {});
+    const refused = await MCP_WORK_TOOLS.call(port, principal, "studio_unadvertised", {}, async () => {});
     expect(refused).toEqual({ isError: true, content: [{ type: "text", text: '{"error":"unknown_tool"}' }] });
     expect(calls).toEqual([]);
   });
