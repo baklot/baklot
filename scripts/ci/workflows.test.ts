@@ -129,7 +129,7 @@ describe("release admission", () => {
     ["pr-only", false], ["wrong-sha", false], ["moved", false], ["failed", false],
     ["empty", false], ["fetch", false], ["ambiguous", false], ["missing-job", false],
     ["bad-creation", false], ["bad-immutability", false], ["rules-fetch", false], ["publisher-sha", false],
-    ["recheck", true], ["recheck-moved", false], ["recheck-rerun", false], ["annotated", true], ["annotated-moved", false],
+    ["recheck", true], ["recheck-moved", false], ["recheck-rerun", false], ["annotated", false], ["annotated-moved", false],
     ["missing-bypass", true], ["missing-baseline", false], ["stale-policy", false], ["unsafe-creation-bypass", false],
     ["unsafe-immutable-bypass", false], ["missing-rule-fields", false], ["wrong-actor", false],
     ["request-rerun", false], ["publisher-rerun", false], ["attempt-mismatch", false],
@@ -251,6 +251,7 @@ describe("release request authorization", () => {
     ["missing configured identity", {}, { RELEASE_AUTHORIZED_ACTOR_ID: "" }, false],
     ["tag update", { created: false, before: "b".repeat(40) }, {}, false],
     ["tag deletion", { deleted: true, after: "0".repeat(40) }, {}, false],
+    ["wrong creation commit", { after: "b".repeat(40) }, {}, false],
     ["missing created flag", { created: null }, {}, false],
     ["branch ref", { ref: "refs/heads/v1.2.3" }, { GITHUB_REF: "refs/heads/v1.2.3" }, false],
     ["mismatched ref", { ref: "refs/tags/v2.0.0" }, {}, false],
@@ -265,7 +266,7 @@ describe("release request authorization", () => {
         writeFileSync(path, JSON.stringify({ ...event, ...changes }));
         const result = spawnSync("bash", ["-c", script], {
           env: { ...process.env, GITHUB_EVENT_PATH: path, GITHUB_EVENT_NAME: "push",
-            GITHUB_REF: event.ref, GITHUB_REPOSITORY: "baklot/baklot",
+            GITHUB_REF: event.ref, GITHUB_SHA: event.after, GITHUB_REPOSITORY: "baklot/baklot",
             GITHUB_ACTOR: "release-owner", GITHUB_ACTOR_ID: "123", GITHUB_TRIGGERING_ACTOR: "release-owner",
             RELEASE_AUTHORIZED_ACTOR_LOGIN: "release-owner", RELEASE_AUTHORIZED_ACTOR_ID: "123", ...envChanges },
           encoding: "utf8",
@@ -281,13 +282,15 @@ describe("release request authorization", () => {
 describe("release image verification", () => {
   const names = ["studio", "inspection-worker", "render-worker", "assembly-worker", "media-fetch-broker"];
   const sha = "a".repeat(40);
-  const digest = `sha256:${"b".repeat(64)}`;
+  const digests: Record<string, string> = Object.fromEntries(names.map((name, index) => [name, `sha256:${String(index + 1).repeat(64)}`]));
   for (const [scenario, mode, allowed] of [
-    ["staged", "staged", true], ["promoted", "promoted", true],
+    ["staged", "staged", true], ["promoted", "promoted", true], ["multi-attestation", "staged", true],
     ["wrong-revision", "staged", false], ["missing-digest", "staged", false],
     ["invalid-digest", "staged", false], ["missing-attestation", "staged", false],
     ["partial-promotion", "promoted", false], ["conflicting-alias", "promoted", false],
     ["bad-manifest", "promoted", false], ["wrong-repo", "staged", false],
+    ["wrong-subject", "staged", false], ["wrong-subject-digest", "staged", false],
+    ["split-subject", "staged", false], ["empty-verification", "staged", false], ["malformed-verification", "staged", false],
   ] as const) {
     test(scenario, () => {
       const dir = mkdtempSync(join(tmpdir(), "baklot-image-verification-"));
@@ -296,53 +299,113 @@ describe("release image verification", () => {
           const path = join(dir, `release-digest-${name}`);
           mkdirSync(path);
           if (scenario !== "missing-digest" || name !== "studio") {
-            writeFileSync(join(path, "digest"), scenario === "invalid-digest" && name === "studio" ? "not-a-digest" : `${digest}\n`);
+            writeFileSync(join(path, "digest"), scenario === "invalid-digest" && name === "studio" ? "not-a-digest" : `${digests[name]}\n`);
           }
         }
         const trace = join(dir, "trace");
         writeFileSync(join(dir, "gh"), `#!/bin/bash
 set -eu
-test "$#" = 13
-test "$1" = attestation && test "$2" = verify
-test "$4" = --repo && test "$5" = baklot/baklot
-test "$6" = --signer-workflow && test "$7" = baklot/baklot/.github/workflows/release.yml
-test "$8" = --signer-digest && test "$9" = "$EXPECTED_SHA"
-test "\${10}" = --source-ref && test "\${11}" = refs/heads/main
-test "\${12}" = --source-digest && test "\${13}" = "$EXPECTED_SHA"
+test "$#" = 15
+test "$1" = attestation
+test "$2" = verify
+test "$4" = --repo
+test "$5" = baklot/baklot
+test "$6" = --signer-workflow
+test "$7" = baklot/baklot/.github/workflows/release.yml
+test "$8" = --signer-digest
+test "$9" = "$EXPECTED_SHA"
+test "\${10}" = --source-ref
+test "\${11}" = refs/heads/main
+test "\${12}" = --source-digest
+test "\${13}" = "$EXPECTED_SHA"
+test "\${14}" = --format
+test "\${15}" = json
+case "$3" in oci://ghcr.io/baklot/*@sha256:*) ;; *) exit 1 ;; esac
+name="\${3#oci://ghcr.io/baklot/}"
+name="\${name%@*}"
+case "$name" in studio|inspection-worker|render-worker|assembly-worker|media-fetch-broker) ;; *) exit 1 ;; esac
+digest="$(cat "$FIXTURES/release-digest-$name/digest")"
+test "$3" = "oci://ghcr.io/baklot/$name@$digest"
 printf 'attest %s\\n' "$3" >> "$TRACE"
-if [[ "$SCENARIO" = missing-attestation && "$3" = *render-worker@* ]]; then exit 1; fi
+if [[ "$SCENARIO" = missing-attestation && "$name" = render-worker ]]; then exit 1; fi
+subject="ghcr.io/baklot/$name"
+subject_digest="\${digest#sha256:}"
+if [[ "$SCENARIO" = empty-verification ]]; then
+  printf '[]\\n'
+elif [[ "$SCENARIO" = malformed-verification ]]; then
+  printf 'not-json\\n'
+elif [[ "$SCENARIO" = wrong-subject ]]; then
+  jq -nc --arg name ghcr.io/baklot/other --arg digest "$subject_digest" '[{verificationResult:{statement:{subject:[{name:$name,digest:{sha256:$digest}}]}}}]'
+elif [[ "$SCENARIO" = wrong-subject-digest ]]; then
+  jq -nc --arg name "$subject" --arg digest "$(printf %064d 0)" '[{verificationResult:{statement:{subject:[{name:$name,digest:{sha256:$digest}}]}}}]'
+elif [[ "$SCENARIO" = split-subject ]]; then
+  jq -nc --arg name "$subject" --arg digest "$subject_digest" --arg wrong "$(printf %064d 0)" '[{verificationResult:{statement:{subject:[{name:$name,digest:{sha256:$wrong}},{name:"ghcr.io/baklot/other",digest:{sha256:$digest}}]}}}]'
+elif [[ "$SCENARIO" = multi-attestation ]]; then
+  jq -nc --arg name "$subject" --arg digest "$subject_digest" '[{verificationResult:{statement:{subject:[{name:"other",digest:{sha256:$digest}}]}}},{verificationResult:{statement:{subject:[{name:$name,digest:{sha256:$digest}}]}}}]'
+else
+  jq -nc --arg name "$subject" --arg digest "$subject_digest" '[{verificationResult:{statement:{subject:[{name:$name,digest:{sha256:$digest}}]}}}]'
+fi
 `);
         writeFileSync(join(dir, "docker"), `#!/bin/bash
 set -eu
-test "$1" = buildx && test "$2" = imagetools && test "$3" = inspect
-test "$4" = --format && test "$5" = '{{json .Manifest}}'
+test "$#" = 6
+test "$1" = buildx
+test "$2" = imagetools
+test "$3" = inspect
+test "$4" = --format
+test "$5" = '{{json .Manifest}}'
+case "$6" in ghcr.io/baklot/*:*) ;; *) exit 1 ;; esac
+ref="\${6#ghcr.io/baklot/}"
+name="\${ref%%:*}"
+alias="\${ref#*:}"
+case "$name" in studio|inspection-worker|render-worker|assembly-worker|media-fetch-broker) ;; *) exit 1 ;; esac
+[[ "$alias" = v1.2.3 || "$alias" = "sha-$EXPECTED_SHA" ]]
+digest="$(cat "$FIXTURES/release-digest-$name/digest")"
 printf 'inspect %s\\n' "$6" >> "$TRACE"
-if [[ "$SCENARIO" = partial-promotion && "$6" = *media-fetch-broker:sha-* ]]; then exit 1; fi
-if [[ "$SCENARIO" = conflicting-alias && "$6" = *inspection-worker:v* ]]; then
+if [[ "$SCENARIO" = partial-promotion && "$name" = media-fetch-broker && "$alias" = sha-* ]]; then exit 1; fi
+if [[ "$SCENARIO" = conflicting-alias && "$name" = inspection-worker && "$alias" = v1.2.3 ]]; then
   printf '{"digest":"sha256:%064d"}\\n' 0
-elif [[ "$SCENARIO" = bad-manifest && "$6" = *studio:v* ]]; then
+elif [[ "$SCENARIO" = bad-manifest && "$name" = studio && "$alias" = v1.2.3 ]]; then
   printf '{}\\n'
 else
-  printf '{"digest":"%s"}\\n' "$EXPECTED_DIGEST"
+  printf '{"digest":"%s"}\\n' "$digest"
 fi
 `);
         chmodSync(join(dir, "gh"), 0o755);
         chmodSync(join(dir, "docker"), 0o755);
-        const result = spawnSync("bash", [join(import.meta.dir, "verify-release-images.sh"), dir, mode], {
-          env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, SCENARIO: scenario, TRACE: trace,
-            EXPECTED_SHA: sha, EXPECTED_DIGEST: digest, GITHUB_REPOSITORY: scenario === "wrong-repo" ? "other/repo" : "baklot/baklot",
-            GITHUB_SHA: scenario === "wrong-revision" ? "c".repeat(40) : sha, RELEASE_SHA: sha, RELEASE_TAG: "v1.2.3" },
-          encoding: "utf8",
-        });
+        const env = { ...process.env, PATH: `${dir}:${process.env.PATH}`, SCENARIO: scenario, TRACE: trace, FIXTURES: dir,
+          EXPECTED_SHA: sha, GITHUB_REPOSITORY: scenario === "wrong-repo" ? "other/repo" : "baklot/baklot",
+          GITHUB_SHA: scenario === "wrong-revision" ? "c".repeat(40) : sha, RELEASE_SHA: sha, RELEASE_TAG: "v1.2.3" };
+        const result = spawnSync("bash", [join(import.meta.dir, "verify-release-images.sh"), dir, mode], { env, encoding: "utf8" });
         expect(result.status).toBe(allowed ? 0 : 1);
         const calls = existsSync(trace) ? readFileSync(trace, "utf8").trim().split("\n") : [];
         expect(calls.every((line) => line.startsWith("attest ") || line.startsWith("inspect "))).toBe(true);
         if (allowed) {
-          expect(calls.filter((line) => line.startsWith("attest "))).toHaveLength(5);
-          expect(calls.filter((line) => line.startsWith("inspect "))).toHaveLength(mode === "promoted" ? 10 : 0);
+          const expected = names.map((name) => `attest oci://ghcr.io/baklot/${name}@${digests[name]}`);
+          if (mode === "promoted") {
+            for (const name of names) expected.push(`inspect ghcr.io/baklot/${name}:v1.2.3`, `inspect ghcr.io/baklot/${name}:sha-${sha}`);
+          }
+          expect(calls).toEqual(expected);
         }
         if (scenario === "missing-attestation") expect(calls.some((line) => line.startsWith("inspect "))).toBe(false);
         expect(existsSync(join(dir, "completion"))).toBe(false);
+        if (scenario === "staged") {
+          const cliEnv = { ...env, SCENARIO: "argument-check", TRACE: join(dir, "argument-trace") };
+          const commands = [
+            ["gh", ["attestation", "verify", `oci://ghcr.io/baklot/studio@${digests.studio}`, "--repo", "baklot/baklot",
+              "--signer-workflow", "baklot/baklot/.github/workflows/release.yml", "--signer-digest", sha,
+              "--source-ref", "refs/heads/main", "--source-digest", sha, "--format", "json"]],
+            ["docker", ["buildx", "imagetools", "inspect", "--format", "{{json .Manifest}}", "ghcr.io/baklot/studio:v1.2.3"]],
+          ] as const;
+          for (const [command, args] of commands) {
+            expect(spawnSync(join(dir, command), [...args], { env: cliEnv }).status).toBe(0);
+            for (const index of args.keys()) {
+              const invalid: string[] = [...args];
+              invalid[index] = "unexpected";
+              expect(spawnSync(join(dir, command), invalid, { env: cliEnv }).status).toBe(1);
+            }
+          }
+        }
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

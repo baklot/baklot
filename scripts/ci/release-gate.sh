@@ -38,7 +38,7 @@ check_rules() {
 }
 
 resolve_tag() {
-  local tag="$1" ref obj type sha raw n
+  local tag="$1" ref obj sha
   [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Invalid version tag'
   # workflow_run exposes head_branch without a ref type. A same-named branch
   # makes the original push ambiguous, even if a matching tag also exists.
@@ -46,16 +46,9 @@ resolve_tag() {
   printf '%s' "$ref" | jq -e --arg name "refs/heads/$tag" 'type == "array" and all(.[]; .ref != $name)' >/dev/null || fail 'Ambiguous branch and tag'
   ref="$(api "repos/$repo/git/ref/tags/$tag")"
   printf '%s' "$ref" | jq -e --arg name "refs/tags/$tag" '.ref == $name' >/dev/null || fail 'Tag ref missing or ambiguous'
-  obj="$(printf '%s' "$ref" | jq -ce '.object | select(type == "object")')" || fail 'Invalid tag object'
-  raw="$(printf '%s' "$obj" | jq -er '.sha | select(test("^[0-9a-f]{40}$"))')" || fail 'Invalid raw tag object'
-  for n in 1 2 3 4 5; do
-    type="$(printf '%s' "$obj" | jq -er '.type')" || fail 'Invalid object type'
-    sha="$(printf '%s' "$obj" | jq -er '.sha | select(test("^[0-9a-f]{40}$"))')" || fail 'Invalid object SHA'
-    if [ "$type" = commit ]; then printf '%s:%s\n' "$raw" "$sha"; return; fi
-    [ "$type" = tag ] || fail 'Tag does not resolve to a commit'
-    obj="$(api "repos/$repo/git/tags/$sha" | jq -ce '.object | select(type == "object")')" || fail 'Invalid annotated tag'
-  done
-  fail 'Tag nesting exceeds limit'
+  obj="$(printf '%s' "$ref" | jq -ce '.object | select(type == "object" and .type == "commit")')" || fail 'Only lightweight release tags are admissible'
+  sha="$(printf '%s' "$obj" | jq -er '.sha | select(test("^[0-9a-f]{40}$"))')" || fail 'Invalid tag commit'
+  printf '%s:%s\n' "$sha" "$sha"
 }
 
 login="${RELEASE_AUTHORIZED_ACTOR_LOGIN:?}"

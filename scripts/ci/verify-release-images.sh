@@ -26,9 +26,15 @@ done
 for i in "${!names[@]}"; do
   name="${names[$i]}"
   digest="${digests[$i]}"
-  gh attestation verify "oci://ghcr.io/$owner/$name@$digest" \
+  image="ghcr.io/$owner/$name"
+  verification="$(gh attestation verify "oci://$image@$digest" \
     --repo "$repo" --signer-workflow "$repo/.github/workflows/release.yml" \
-    --signer-digest "$sha" --source-ref refs/heads/main --source-digest "$sha" || fail "Attestation verification failed for $name"
+    --signer-digest "$sha" --source-ref refs/heads/main --source-digest "$sha" --format json)" || fail "Attestation verification failed for $name"
+  printf '%s' "$verification" | jq -e --arg name "$image" --arg digest "${digest#sha256:}" '
+    type == "array" and any(.[];
+      .verificationResult.statement.subject |
+      if type == "array" then any(.[]; .name == $name and .digest.sha256 == $digest) else false end)
+  ' >/dev/null || fail "Attestation subject mismatch for $name"
 done
 
 if [ "$mode" = promoted ]; then

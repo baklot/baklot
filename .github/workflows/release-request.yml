@@ -22,11 +22,11 @@ jobs:
           [[ "${GITHUB_ACTOR:-}" == "$RELEASE_AUTHORIZED_ACTOR_LOGIN" ]]
           [[ "${GITHUB_ACTOR_ID:-}" == "$RELEASE_AUTHORIZED_ACTOR_ID" ]]
           [[ "${GITHUB_TRIGGERING_ACTOR:-}" == "$RELEASE_AUTHORIZED_ACTOR_LOGIN" ]]
-          jq -e --arg ref "$GITHUB_REF" --arg repo "$GITHUB_REPOSITORY" \
+          jq -e --arg ref "$GITHUB_REF" --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" \
             --arg login "$RELEASE_AUTHORIZED_ACTOR_LOGIN" --arg id "$RELEASE_AUTHORIZED_ACTOR_ID" '
             .ref == $ref and .repository.full_name == $repo and
             .created == true and .deleted == false and
             .before == ("0" * 40) and
-            (.after | type == "string" and test("^[0-9a-f]{40}$") and . != ("0" * 40)) and
+            (.after | type == "string" and test("^[0-9a-f]{40}$") and . != ("0" * 40) and . == $sha) and
             .sender.login == $login and (.sender.id | type == "number" and tostring == $id)
           ' "$GITHUB_EVENT_PATH" >/dev/null
