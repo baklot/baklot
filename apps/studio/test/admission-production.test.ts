@@ -1,12 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
+import type { StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { StateValueIntegrityError } from "../../../packages/pipeline/src/hosted/state-values.ts";
 import { seedStarterFixture } from "../../../packages/pipeline/test/studio/fixtures/starter-production.ts";
 import { TEST_READINESS } from "../proof/archive-readiness-fixture.ts";
 import { studioChangeSendReadinessPath } from "../../../packages/pipeline/src/hosted/studio/change-send-index.ts";
 import { studioRuntimeOf } from "../server/app.ts";
 import { readIdentity } from "../server/identity.ts";
-import { sessionPath } from "../server/session.ts";
+import { loadSession, sessionPath } from "../server/session.ts";
 import { AgentAccessLost, assertAgentAccessCurrent, consentView, decideConsent, tokenRequest, verifyAccessToken } from "../server/oauth.ts";
 import { strictAdmissionDatabase } from "../../../packages/pipeline/src/hosted/studio/admission-reader.ts";
 import { assertStudioAccessCurrent, studioAccessOf, StudioAccessRefused } from "../../../packages/pipeline/src/hosted/studio/access.ts";
@@ -26,6 +27,40 @@ function request(port: number, session: SignedIn, method: "GET" | "POST", path: 
 }
 
 describe("owner admission on mounted production routes", () => {
+  test("a session sees one owner-roster snapshot when removal races its read", async () => {
+    const db = new MemoryStateDatabase();
+    const deps = testDeps({ db, databaseUid: UID });
+    const session = await signIn(deps, ACCOUNT);
+    await db.transaction(async (tx) => { tx.create(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([OWNER_EMAIL])); });
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let pause = true;
+    const wrapped: StateDatabase = {
+      get: db.get.bind(db), listActions: db.listActions.bind(db),
+      transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction((tx) => body({
+        ...tx, get: async <V>(path: string) => {
+          const value = await tx.get<V>(path);
+          if (pause && path === STUDIO_OWNER_ROSTER_PATH) {
+            pause = false;
+            entered.resolve();
+            await release.promise;
+          }
+          return value;
+        },
+      })),
+    };
+    const loading = loadSession({ ...deps, db: wrapped }, session.token, deps.clock.now());
+    await entered.promise;
+    const removal = db.transaction(async (tx) => {
+      const roster = parseStudioOwnerRoster(await tx.get(STUDIO_OWNER_ROSTER_PATH));
+      tx.set(STUDIO_OWNER_ROSTER_PATH, nextStudioOwnerRoster(roster, []));
+    });
+    release.resolve();
+    expect((await loading)?.standing).toBe("owner");
+    await removal;
+    expect(await loadSession({ ...deps, db: wrapped }, session.token, deps.clock.now())).toBeNull();
+  });
+
   test("an unavailable roster refuses a session without revoking it", async () => {
     const db = new MemoryStateDatabase();
     const deps = testDeps({ db, databaseUid: UID });

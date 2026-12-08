@@ -130,7 +130,7 @@ export function sessionExpiryFor(origin: SessionOrigin, now: number): number {
  * revokeIfInadmissible), so readmission later does not bring an old cookie back.
  */
 export async function loadSession(deps: StudioServerDeps, token: string, now: number): Promise<LiveSession | null> {
-  const decided = await evaluate(deps, deps.db, token, () => now);
+  const decided = await deps.db.transaction((tx) => evaluate(deps, tx, token, () => now));
   if (decided.kind === "live") return decided.live;
   if (decided.kind === "inadmissible") await revokeIfInadmissible(deps, token, now);
   return null;
