@@ -100,15 +100,17 @@ test("scans all legacy Docker layers", () => {
 
 test("rejects a missing or digest-corrupt OCI layer", () => {
  const { root, archive } = fixture();
- const layer = blob(archive, tar(root, { "app/ok.txt": "clean" }), raw);
+ const layer = blob(archive, tar(root, { "app/ok.txt": "payload-to-corrupt" }), raw);
  const path = join(archive, "blobs", "sha256", layer.digest.slice(7));
  index(archive, [image(archive, [layer])]);
  const bytes = readFileSync(path);
  rmSync(path);
  fails(archive, /ENOENT/);
- bytes[bytes.length - 1_025] = bytes[bytes.length - 1_025]! ^ 1;
+ const offset = bytes.indexOf(Buffer.from("payload-to-corrupt"));
+ expect(offset).toBeGreaterThanOrEqual(0);
+ bytes[offset] = bytes[offset]! ^ 1;
  writeFileSync(path, bytes);
- fails(archive, /digest mismatch/);
+ fails(archive, /digest mismatch for layer/);
 });
 
 test.each(["gzip", "zstd"] as const)("rejects corrupt %s data with a valid descriptor digest", (kind) => {

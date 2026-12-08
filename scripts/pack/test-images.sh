@@ -40,7 +40,7 @@ for name in studio inspection render assembly; do
    const {startDeployedStudio}=await import("/app/apps/studio/server/main.ts");
    const {MemoryStateDatabase}=await import("/app/packages/pipeline/src/hosted/memory-state.ts");
    const studio=await startDeployedStudio({PORT:"18080",STUDIO_PUBLIC_ORIGIN:"https://studio.example",STUDIO_GCP_PROJECT:"smoke-test",STUDIO_FIRESTORE_DATABASE:"studio",STUDIO_VAULT_MASTER_SECRET:"projects/smoke-test/secrets/master/versions/1",STUDIO_SOURCE_REVISION:"0123456789abcdef0123456789abcdef01234567"},{openDatabase:()=>new MemoryStateDatabase(),secrets:{access:async()=>Buffer.alloc(32,7)}});
-   try {const r=await fetch(`http://127.0.0.1:${studio.port}/`); if(!r.ok || !(await r.text()).includes("<html")) throw Error(`startup returned ${r.status}`);} finally {await studio.close()}
+   try {const r=await fetch(`http://127.0.0.1:${studio.port}/`,{headers:{accept:"text/html"}}); if(r.status!==200 || !r.headers.get("content-type")?.includes("text/html") || !(await r.text()).includes(`<script type="module" src="/app.js"></script>`)) throw Error(`startup returned ${r.status}`);} finally {await studio.close()}
   '
  fi
  if [[ "$name" != studio ]]; then
