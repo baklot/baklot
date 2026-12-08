@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "id": "footage-edit",
+  "name": "Changed clip",
+  "sentence": "Edit a supplied clip with a model.",
+  "fixed": false,
+  "form": "plan",
+  "modifies": null,
+  "phase": {
+    "stage": "sources",
+    "rank": 8
+  },
+  "data": {
+    "kind": "none"
+  },
+  "binds": [],
+  "makes": null,
+  "ask": null,
+  "work": [],
+  "requires": {
+    "sources": [
+      "generated",
+      "composite",
+      "ui_capture",
+      "source_excerpt"
+    ],
+    "elements": [],
+    "capabilities": [],
+    "asks": []
+  },
+  "checks": [],
+  "approval": {
+    "rides": "shot-plan",
+    "line": "Accepted with the Shot list."
+  },
+  "pick": {
+    "when": [],
+    "never": []
+  },
+  "licence": {
+    "tools": [],
+    "models": "catalog"
+  },
+  "status": "blocked",
+  "blockedBy": [
+    {
+      "kind": "implementation",
+      "ref": "footage-edit",
+      "line": "Clip editing is held until its route and consent checks are available."
+    }
+  ]
+}

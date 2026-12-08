@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/shot-element.schema.json",
+  "title": "Shot design element",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "id", "name", "sentence", "fixed", "form", "modifies", "phase", "data", "binds", "makes", "ask", "work", "requires", "checks", "approval", "pick", "licence", "status", "blockedBy"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "id": { "$ref": "#/$defs/id" },
+    "name": { "type": "string", "minLength": 1, "maxLength": 32 },
+    "sentence": { "$ref": "#/$defs/text" },
+    "fixed": { "type": "boolean" },
+    "form": { "enum": ["plan", "made", "modifier"] },
+    "modifies": { "anyOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }] },
+    "phase": { "type": "object", "additionalProperties": false, "required": ["stage", "rank"], "properties": { "stage": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation" }, "rank": { "type": "integer", "minimum": 0 } } },
+    "data": { "oneOf": [
+      { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "none" } } },
+      { "type": "object", "additionalProperties": false, "required": ["kind", "schema"], "properties": { "kind": { "const": "params" }, "schema": { "type": "string", "pattern": "^contracts/studio/shot-element-params/[a-z][a-z0-9-]*\\.schema\\.json$" } } },
+      { "type": "object", "additionalProperties": false, "required": ["kind", "pointers"], "properties": { "kind": { "const": "contract" }, "pointers": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/pointer" } } } }
+    ] },
+    "binds": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": ["reader", "fields"], "properties": { "reader": { "enum": ["board-study", "shot-still", "key-still", "take", "titles", "sound-edit"] }, "fields": { "type": "array", "minItems": 1, "items": { "anyOf": [{ "$ref": "#/$defs/pointer" }, { "const": "*" }] } } } } },
+    "makes": { "anyOf": [{ "type": "null" }, { "type": "object", "additionalProperties": false, "required": ["artifactType", "idPattern"], "properties": { "artifactType": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/artifactType" }, "idPattern": { "$ref": "#/$defs/text" } } }] },
+    "ask": { "anyOf": [{ "$ref": "#/$defs/ask" }, { "type": "null" }] },
+    "work": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": ["stage", "operationClass", "quantity", "attempts", "tool", "person"], "properties": { "stage": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation" }, "operationClass": { "anyOf": [{ "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/operationClass" }, { "type": "null" }] }, "quantity": { "enum": ["one", "shot-seconds"] }, "attempts": { "anyOf": [{ "enum": ["still-budget", "video-budget"] }, { "type": "integer", "minimum": 1 }] }, "tool": { "anyOf": [{ "$ref": "#/$defs/id" }, { "type": "null" }] }, "person": { "type": "boolean" } } } },
+    "requires": { "type": "object", "additionalProperties": false, "required": ["sources", "elements", "capabilities", "asks"], "properties": { "sources": { "type": "array", "items": { "enum": ["generated", "composite", "ui_capture", "source_excerpt"] }, "uniqueItems": true }, "elements": { "type": "array", "items": { "$ref": "#/$defs/id" }, "uniqueItems": true }, "capabilities": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": ["operationClass", "capability"], "properties": { "operationClass": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/operationClass" }, "capability": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/modelCapability" } } } }, "asks": { "type": "array", "items": { "$ref": "#/$defs/ask" }, "uniqueItems": true } } },
+    "checks": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": ["id", "of", "checkedBy"], "properties": { "id": { "$ref": "#/$defs/id" }, "of": { "enum": ["output", "take", "plan"] }, "checkedBy": { "oneOf": [
+      { "type": "object", "additionalProperties": false, "required": ["kind", "stage"], "properties": { "kind": { "const": "person" }, "stage": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation" } } },
+      { "type": "object", "additionalProperties": false, "required": ["kind", "tool", "command"], "properties": { "kind": { "const": "measurement" }, "tool": { "$ref": "#/$defs/id" }, "command": { "$ref": "#/$defs/id" } } },
+      { "type": "object", "additionalProperties": false, "required": ["kind", "role"], "properties": { "kind": { "const": "agent" }, "role": { "$ref": "#/$defs/text" } } },
+      { "type": "object", "additionalProperties": false, "required": ["kind"], "properties": { "kind": { "const": "admission" } } },
+      { "type": "object", "additionalProperties": false, "required": ["kind", "id"], "properties": { "kind": { "const": "instrument" }, "id": { "$ref": "#/$defs/id" } } }
+    ] } } } },
+    "approval": { "type": "object", "additionalProperties": false, "required": ["rides", "line"], "properties": { "rides": { "anyOf": [{ "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/creativeStation" }, { "const": "intake" }] }, "line": { "$ref": "#/$defs/text" } } },
+    "pick": { "type": "object", "additionalProperties": false, "required": ["when", "never"], "properties": { "when": { "type": "array", "items": { "$ref": "#/$defs/text" } }, "never": { "type": "array", "items": { "$ref": "#/$defs/text" } } } },
+    "licence": { "type": "object", "additionalProperties": false, "required": ["tools", "models"], "properties": { "tools": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": ["tool", "licence", "source"], "properties": { "tool": { "$ref": "#/$defs/id" }, "licence": { "$ref": "#/$defs/text" }, "source": { "$ref": "#/$defs/text" } } } }, "models": { "enum": ["catalog", "none"] } } },
+    "status": { "enum": ["built", "blocked", "described"] },
+    "blockedBy": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": ["kind", "ref", "line"], "properties": { "kind": { "enum": ["route", "capability", "licence", "owner_decision", "implementation", "hold"] }, "ref": { "$ref": "#/$defs/text" }, "line": { "$ref": "#/$defs/text" } } } }
+  },
+  "$defs": {
+    "id": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+    "text": { "type": "string", "minLength": 1 },
+    "pointer": { "type": "string", "pattern": "^/" },
+    "ask": { "enum": ["mechanical-change", "turntable", "mark-place", "shot-from-still", "loop", "speak-line", "intro-compose", "time-cut-to-narration", "grade-with-a-filter", "fit-music-to-picture"] }
+  }
+}

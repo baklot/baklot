@@ -7,12 +7,19 @@
     "targets": [
       "shot-contract/*"
     ],
-    "task": "Complete the shot list stage using its inputs and stated requirements.",
-    "maxOutputTokens": 2048,
+    "task": "Complete the shot list using its inputs and requirements. For each shot, choose optional design elements only from the available offer when they settle something the shot needs, and give a one-line reason. Sketch and Still are always included and are not listed. Never choose an unavailable element. Prefer the simpler shot.",
+    "maxOutputTokens": 8192,
     "enabled": true,
     "gate": false
   },
-  "revise": null,
+  "revise": {
+    "role": "art-director",
+    "returns": "document",
+    "at": null,
+    "task": "Answer each note and change the named shots using available design elements. Keep unrelated shots unchanged.",
+    "maxOutputTokens": 8192,
+    "enabled": true
+  },
   "reads": [
     {
       "role": "continuity",

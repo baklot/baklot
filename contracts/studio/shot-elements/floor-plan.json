@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "id": "floor-plan",
+  "name": "Floor plan",
+  "sentence": "Set positions, paths and screen direction.",
+  "fixed": false,
+  "form": "plan",
+  "modifies": null,
+  "phase": {
+    "stage": "shot-plan",
+    "rank": 2
+  },
+  "data": {
+    "kind": "params",
+    "schema": "contracts/studio/shot-element-params/floor-plan.schema.json"
+  },
+  "binds": [
+    {
+      "reader": "board-study",
+      "fields": [
+        "*"
+      ]
+    },
+    {
+      "reader": "shot-still",
+      "fields": [
+        "*"
+      ]
+    },
+    {
+      "reader": "key-still",
+      "fields": [
+        "*"
+      ]
+    },
+    {
+      "reader": "take",
+      "fields": [
+        "*"
+      ]
+    }
+  ],
+  "makes": null,
+  "ask": null,
+  "work": [],
+  "requires": {
+    "sources": [
+      "generated",
+      "composite",
+      "ui_capture",
+      "source_excerpt"
+    ],
+    "elements": [],
+    "capabilities": [],
+    "asks": []
+  },
+  "checks": [],
+  "approval": {
+    "rides": "shot-plan",
+    "line": "Accepted with the Shot list."
+  },
+  "pick": {
+    "when": [
+      "Positions or screen direction must stay consistent."
+    ],
+    "never": [
+      "The arrangement needs no plan."
+    ]
+  },
+  "licence": {
+    "tools": [],
+    "models": "none"
+  },
+  "status": "built",
+  "blockedBy": []
+}

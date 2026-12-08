@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 1,
+  "id": "still",
+  "name": "Still",
+  "sentence": "Review the first frame before a take.",
+  "fixed": true,
+  "form": "made",
+  "modifies": null,
+  "phase": {
+    "stage": "sources",
+    "rank": 1
+  },
+  "data": {
+    "kind": "none"
+  },
+  "binds": [],
+  "makes": {
+    "artifactType": "shot-still",
+    "idPattern": "shot-still/{shotId}/{version}"
+  },
+  "ask": null,
+  "work": [
+    {
+      "stage": "sources",
+      "operationClass": "shot-still",
+      "quantity": "one",
+      "attempts": "still-budget",
+      "tool": null,
+      "person": false
+    }
+  ],
+  "requires": {
+    "sources": [
+      "generated",
+      "composite",
+      "ui_capture",
+      "source_excerpt"
+    ],
+    "elements": [],
+    "capabilities": [],
+    "asks": []
+  },
+  "checks": [],
+  "approval": {
+    "rides": "sources",
+    "line": "Approve the still in Sources."
+  },
+  "pick": {
+    "when": [],
+    "never": []
+  },
+  "licence": {
+    "tools": [],
+    "models": "catalog"
+  },
+  "status": "built",
+  "blockedBy": []
+}

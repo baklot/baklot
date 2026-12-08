@@ -32,6 +32,7 @@ import { agentReadPath, readAgentWork, readStageAgentReadHead, readStageAgentSta
 import { agentWorkAvailability } from "./agent-availability.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import { candidateNotes, readStudioAgentCandidateView, studioCandidateLineage } from "./agent-candidates.ts";
+import { studioShotCandidateQuote, type StudioShotCandidateQuote } from "./shot-plan-quote.ts";
 import { readStudioArtifact, type StudioArtifactRead } from "./artifact-store.ts";
 import { STUDIO_RECORDINGS_CLOSED_LINE, STUDIO_RECORDINGS_CLOSED_WORDS, studioRecordingsOpen } from "./audio/recording-gate.ts";
 import { captureStudioAudioConsent, captureStudioCopiedConsent, studioAudioReviewConsent, studioConsentHeldLine, studioCopiedConsent, type StudioConsentHeldReason, type StudioCopiedConsent, type StudioRecordingConsent } from "./audio/consent.ts";
@@ -176,6 +177,8 @@ export type StudioCandidatePreview = {
   readonly expectedEffects: readonly string[];
   readonly goesOutOfDate: readonly string[];
   readonly checks: { readonly state: "validated"; readonly line: string };
+  /** Owner-only shot forecasts and the prospective study price, bound to the candidate view. */
+  readonly shotQuote?: StudioShotCandidateQuote;
 } & (
     | { readonly kind: "made"; readonly documents: readonly { readonly artifactId: string; readonly base: { readonly revision: number; readonly digest: string } | null; readonly digest: string; readonly content: Json }[] }
     | { readonly kind: "generation_request"; readonly generation: StudioCandidateGeneration }
@@ -1135,6 +1138,13 @@ function playerReviewMediaFence(made: StudioStageMade | null): StudioStageReview
 async function startsOf(rt: StudioRuntime, address: StudioAddress, stage: StageProjection): Promise<StudioStageStartsDetail | null> {
   if (stage.notApplicable !== null) return null;
   const id = stage.definition.id;
+  if (id === "shot-plan") {
+    const candidate = (await readStageAgentState(rt.db, address, id)).candidate;
+    if (candidate?.state === "current" && candidate.kind === "made") {
+      const work = await readAgentWork(rt.db, address, candidate.workId);
+      if (work?.context?.items.some((item) => item.kind === "elements" && item.id === "shot-design")) return (await studioShotCandidateQuote(rt, address, candidate)).starts;
+    }
+  }
   const heldMake = await studioEditorialHeldMake(rt, address, id);
   if (heldMake !== null) {
     const price = await studioEditorialHeldMakeStartsDetailed(rt, address, heldMake);
@@ -2538,6 +2548,7 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
         role: candidate.role, roleLabel: STUDIO_AGENT_ROLES[candidate.role].label,
         executor: candidate.executor, createdAt: candidate.createdAt, answers: candidate.answers,
         expectedEffects: candidate.expectedEffects, goesOutOfDate: candidate.preview.goesOutOfDate,
+        ...(candidateView.shotQuote === undefined ? {} : { shotQuote: candidateView.shotQuote }),
         checks: {
           state: "validated" as const, line: candidate.kind === "made"
             ? "The candidate passed validation. Previous-version results are separate."

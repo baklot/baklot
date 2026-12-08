@@ -1050,6 +1050,8 @@ export interface StudioRuntime {
   release?: StudioGateRelease;
   delivery?: StudioDeliveryRuntime;
   catalog?: readonly CatalogEntry[];
+  /** Server-supplied result-route hold. Without it, paid shot elements are not offered. */
+  shotRouteHold?: (provider: string, operationClass: OperationClass, model: string) => boolean;
   agentExecutor?: StudioHostedExecutor;
   workDispatcher?: StudioWorkDispatcher | undefined;
   /** The read-only readiness the agent availability lines read. Required: the process supplies the port it uses, and nothing falls back. */

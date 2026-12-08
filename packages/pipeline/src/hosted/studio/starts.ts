@@ -10,6 +10,7 @@ import { readStudioProductionSpend, STAGE_REASON_LINES, studioExactMoney, type S
 import type { StudioAgentTaskLookup } from "./agent-availability.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 import { studioStudyForCall, studioStudyForRejection, type StudioStudyStage } from "./study-request.ts";
+import type { StudioProspectiveStudyPlan } from "./intent-generation.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
 import { readStageAgentState } from "./agent-records.ts";
@@ -400,7 +401,7 @@ export interface StudioCallEnumeration {
  * With a connected assistant as executor no agent work spends. What cannot be resolved before it runs is returned as
  * `withheld`, never priced as nothing.
  */
-export async function enumerateStudioCallStarts(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, call: Call, taskFor?: StudioAgentTaskLookup): Promise<StudioCallEnumeration> {
+export async function enumerateStudioCallStarts(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, call: Call, taskFor?: StudioAgentTaskLookup, prospectiveStudies?: StudioProspectiveStudyPlan): Promise<StudioCallEnumeration> {
  const at = new Date(nowOf(rt)).toISOString();
  const hosted = (await readAgentExecutor(rt.db, address.accountId)).choice === "studio";
  const { AGENT_WORK_ATTEMPT_LIMIT } = await import("./agent-answers.ts");
@@ -423,7 +424,11 @@ export async function enumerateStudioCallStarts(rt: StudioRuntime, address: Stud
   const sends = call === "send_back" ? await studioAssumedSend(rt, address, target.stage, PREVIEW_CALL_ID, at) : [];
   // A send back with no note to send cannot be made, so it starts nothing.
   if (call !== "send_back" || sends.length > 0) {
-   const plan = await planStudioStudies(rt, address, target.stage, { assume: { callId: PREVIEW_CALL_ID, accepts: target.accepts, sends } });
+   const plan = prospectiveStudies !== undefined && stageId === "shot-plan" && call === "accept"
+    ? prospectiveStudies : await planStudioStudies(rt, address, target.stage, { assume: { callId: PREVIEW_CALL_ID, accepts: target.accepts, sends } });
+   if (prospectiveStudies !== undefined && stageId === "shot-plan" && call === "accept" && plan.kind === "waiting") {
+    stages.push("storyboard"); withheld.push("storyboard studies whose inputs are not ready");
+   }
    if (plan.kind === "jobs") {
     for (const job of plan.jobs) {
      if (job.input.stationId === null) throw new Error("a study job names no station");
@@ -499,14 +504,14 @@ export async function enumerateStudioCallStarts(rt: StudioRuntime, address: Stud
  return { stages, items, uncapped, withheld };
 }
 
-async function workOf(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, call: Call, taskFor: StudioAgentTaskLookup | undefined): Promise<StudioCallStartWork> {
- const found = await enumerateStudioCallStarts(rt, address, stageId, call, taskFor);
+async function workOf(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, call: Call, taskFor: StudioAgentTaskLookup | undefined, prospectiveStudies?: StudioProspectiveStudyPlan): Promise<StudioCallStartWork> {
+ const found = await enumerateStudioCallStarts(rt, address, stageId, call, taskFor, prospectiveStudies);
  return found.items.length === 0 && found.uncapped.length === 0 && found.withheld.length === 0 ? NO_WORK : { stages: found.stages, operations: found.items, agentCeilings: [], uncapped: found.uncapped, withheld: found.withheld };
 }
 
 /** What accepting and sending back a stage would start, for the stage's decision call. The agent tasks default to the shipped ones the engine runs. */
-export async function studioCallStartPlans(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, taskFor?: StudioAgentTaskLookup): Promise<StudioCallStartPlans> {
- const [accept, sendBack] = await Promise.all([workOf(rt, address, stageId, "accept", taskFor), workOf(rt, address, stageId, "send_back", taskFor)]);
+export async function studioCallStartPlans(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, taskFor?: StudioAgentTaskLookup, prospectiveStudies?: StudioProspectiveStudyPlan): Promise<StudioCallStartPlans> {
+ const [accept, sendBack] = await Promise.all([workOf(rt, address, stageId, "accept", taskFor, prospectiveStudies), workOf(rt, address, stageId, "send_back", taskFor)]);
  return { accept, sendBack };
 }
 
@@ -516,8 +521,8 @@ export async function studioCallStarts(rt: StudioRuntime, address: StudioAddress
 }
 
 /** The starts lines and the amounts they print, read once so that what a call records is what its page showed. */
-export async function studioCallStartsDetailed(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, taskFor?: StudioAgentTaskLookup): Promise<StudioStageStartsDetail | null> {
- const plans = await studioCallStartPlans(rt, address, stageId, taskFor);
+export async function studioCallStartsDetailed(rt: StudioRuntime, address: StudioAddress, stageId: CreativeStation, taskFor?: StudioAgentTaskLookup, prospectiveStudies?: StudioProspectiveStudyPlan): Promise<StudioStageStartsDetail | null> {
+ const plans = await studioCallStartPlans(rt, address, stageId, taskFor, prospectiveStudies);
  const none = (work: StudioCallStartWork): boolean => !startsPaid(work);
  const editorialNoSend = isStudioEditorialStage(stageId) && none(plans.sendBack);
  if (none(plans.accept) && none(plans.sendBack) && !editorialNoSend) return null;

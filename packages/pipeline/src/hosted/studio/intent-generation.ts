@@ -10,7 +10,7 @@ import { StateValueIntegrityError } from "../state-values.ts";
 import { animaticGreenlightBudgetId } from "./animatic-greenlight.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { deriveStudioBoard } from "./board.ts";
-import { studioDigest, type StudioMediaActionPayload, type StudioRuntime, type StudioStudyAuthorization } from "./contract.ts";
+import { studioDigest, type StudioBindingState, type StudioMediaActionPayload, type StudioRuntime, type StudioStudyAuthorization } from "./contract.ts";
 import { loadStudioBindingState } from "./controller.ts";
 import { outstandingStudioActions, type StudioAddress } from "./controller-core.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest } from "./graph.ts";
@@ -34,11 +34,21 @@ export interface StudioStudyJobPlan {
   readonly input: StudioMediaJobInput;
   readonly logicalStepId: string;
   readonly inputDigest: string;
+  /** Stable quote identity for a storyboard job; unrelated to its eventual action or call-head identity. */
+  readonly workDigest?: string;
 }
 export type StudioStudyPlan =
   | { readonly kind: "waiting"; readonly reason: string }
   | { readonly kind: "complete" }
   | { readonly kind: "jobs"; readonly jobs: readonly StudioStudyJobPlan[] };
+/** Read-only pricing plan. Its work digest omits action IDs and call authorization. */
+export type StudioProspectiveStudyPlan =
+  | { readonly kind: "waiting"; readonly reason: string }
+  | { readonly kind: "complete" }
+  | { readonly kind: "jobs"; readonly jobs: readonly { readonly input: StudioMediaJobInput; readonly workDigest: string }[] };
+
+type StudyInputs = { readonly kind: "waiting"; readonly reason: string } | { readonly kind: "complete" }
+  | { readonly kind: "jobs"; readonly jobs: readonly { readonly input: StudioMediaJobInput; readonly workDigest?: string }[] };
 
 const SKETCH = "Rough pencil or marker storyboard sketch, a visual study rather than a finished plate. Do not render text, lettering, captions, labels, numbers or watermarks.";
 
@@ -85,7 +95,7 @@ export interface StudioStudyAssumption {
  * Name every study the stage still needs, in plan order, without enqueuing or writing. A storyboard names one job per
  * shot that needs a study; a proof of concept names at most one. The caller decides what to enqueue and when.
  */
-export async function planStudioStudies(rt: StudioRuntime, address: StudioAddress, stageId: StudioStudyStage, options: { readonly preview?: true; readonly assume?: StudioStudyAssumption } = {}): Promise<StudioStudyPlan> {
+async function planStudioStudyInputs(rt: StudioRuntime, address: StudioAddress, stageId: StudioStudyStage, options: { readonly preview?: true; readonly assume?: StudioStudyAssumption; readonly prospectiveState?: StudioBindingState } = {}): Promise<StudyInputs> {
   if (rt.media === undefined) return { kind: "waiting", reason: "The media store is unavailable." };
   const assumedAcceptance = (id: "shot-plan" | "directions"): string | null => options.assume?.accepts === id ? options.assume.callId : null;
   const acceptanceStage = stageId === "storyboard" ? "shot-plan" : "directions";
@@ -97,7 +107,8 @@ export async function planStudioStudies(rt: StudioRuntime, address: StudioAddres
     const outstanding = await outstandingStudioActions(rt.db, address);
     if ((await blockingStudioActions(rt.db, address, outstanding, undefined, options.preview === true)).length > 0) return { kind: "waiting", reason: "Another action is running." };
   }
-  const state = await loadStudioBindingState(rt.db, address, rt.release ?? null);
+  if (options.prospectiveState !== undefined && (stageId !== "storyboard" || options.assume?.accepts !== "shot-plan" || options.prospectiveState.productionId !== address.productionId)) throw new StateConflict("invalid prospective shot study state");
+  const state = options.prospectiveState ?? await loadStudioBindingState(rt.db, address, rt.release ?? null);
   const rawConstraints = state.artifacts.get("constraints");
   const checkedConstraints = rawConstraints?.content == null ? null : validateConstraints(rawConstraints.content);
   if (checkedConstraints !== null && !checkedConstraints.valid) throw new StateValueIntegrityError("the constraints do not match their document schema");
@@ -108,7 +119,7 @@ export async function planStudioStudies(rt: StudioRuntime, address: StudioAddres
   const prohibited = constraints.prohibitions.filter((item) => item.kind !== "generated_imagery").map((item) => item.detail);
   if (stageId === "storyboard") {
     if (!state.plan.ok) return { kind: "waiting", reason: "The shot plan is unavailable." };
-    const jobs: StudioStudyJobPlan[] = [];
+    const jobs: { input: StudioMediaJobInput; workDigest: string }[] = [];
     for (const shot of state.plan.plan.shots) {
       if (state.plan.plan.prohibitions.some((item) => item.kind === "generated_imagery" && (item.scope === "production" || item.shotId === shot.id))) continue;
       const artifactId = `board-study/${shot.id}`;
@@ -143,7 +154,11 @@ export async function planStudioStudies(rt: StudioRuntime, address: StudioAddres
         studyAuthorization,
         result: { artifactId, type: "board-study", summary: `Storyboard study for ${shot.id}`, inputs: [] },
       };
-      jobs.push({ input, ...(await studioMediaJobIdentity(rt.db, address, input)) });
+      const workDigest = studioDigest({
+        format: "shot-list-board-study-v1", artifactId, graphInputDigest: binding.digest, draft: input.draft,
+        feedbackId: feedback?.id ?? null, replaces: current === undefined ? null : { revision: current.revision, digest: current.digest },
+      });
+      jobs.push({ input, workDigest });
     }
     return jobs.length === 0 ? { kind: "complete" } : { kind: "jobs", jobs };
   }
@@ -178,7 +193,24 @@ export async function planStudioStudies(rt: StudioRuntime, address: StudioAddres
     studyAuthorization,
     result: { artifactId: `poc-study/${next}`, type: "poc-study", summary: `Proof of concept study ${next}`, inputs },
   };
-  return { kind: "jobs", jobs: [{ input, ...(await studioMediaJobIdentity(rt.db, address, input)) }] };
+  return { kind: "jobs", jobs: [{ input }] };
+}
+
+/** The dispatch planner retains its existing job identities and reads the persisted binding state. */
+export async function planStudioStudies(rt: StudioRuntime, address: StudioAddress, stageId: StudioStudyStage, options: { readonly preview?: true; readonly assume?: StudioStudyAssumption } = {}): Promise<StudioStudyPlan> {
+  const plan = await planStudioStudyInputs(rt, address, stageId, options);
+  if (plan.kind !== "jobs") return plan;
+  return { kind: "jobs", jobs: await Promise.all(plan.jobs.map(async (job) => ({ ...job, ...await studioMediaJobIdentity(rt.db, address, job.input) }))) };
+}
+
+/** Quote a validated candidate overlay using the same study enumeration as dispatch, without publishing or starting work. */
+export async function planProspectiveShotStudies(rt: StudioRuntime, address: StudioAddress, state: StudioBindingState, callId: string): Promise<StudioProspectiveStudyPlan> {
+  const plan = await planStudioStudyInputs(rt, address, "storyboard", { prospectiveState: state, assume: { callId, accepts: "shot-plan", sends: [] } });
+  if (plan.kind !== "jobs") return plan;
+  return { kind: "jobs", jobs: plan.jobs.map(({ input, workDigest }) => {
+    if (!workDigest) throw new StateConflict("storyboard study has no quote identity");
+    return { input, workDigest };
+  }) };
 }
 
 /**

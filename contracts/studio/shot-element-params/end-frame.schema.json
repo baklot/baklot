@@ -1,0 +1,6 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/shot-element-params/end-frame.schema.json",
+  "type": "object", "additionalProperties": false, "required": ["shows", "from"],
+  "properties": { "shows": { "type": "string", "maxLength": 300 }, "from": { "enum": ["edit-of-start", "layout-last"] } }
+}

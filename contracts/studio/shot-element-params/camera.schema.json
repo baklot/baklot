@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/shot-element-params/camera.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["size", "angle", "lensMm", "move"],
+  "properties": {
+    "size": { "enum": ["extreme-wide", "wide", "full", "medium", "medium-close", "close", "extreme-close", "insert"] },
+    "angle": { "enum": ["eye", "high", "low", "overhead", "dutch"] },
+    "lensMm": { "type": "number", "minimum": 8, "maximum": 300 },
+    "move": { "type": "object", "additionalProperties": false, "required": ["kind", "speed"], "properties": { "kind": { "enum": ["dolly", "pan", "tilt", "pedestal", "truck", "compound", "static"] }, "direction": { "enum": ["in", "out", "left", "right", "up", "down"] }, "speed": { "enum": ["slow", "steady", "fast"] } } },
+    "endFraming": { "type": "string", "maxLength": 200 },
+    "protect": { "enum": ["9:16", "1:1", "4:5"] }
+  }
+}

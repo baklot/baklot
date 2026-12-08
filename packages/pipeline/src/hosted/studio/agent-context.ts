@@ -39,6 +39,7 @@ import { loadStageBindingSource, readStageCalls, stageBindingFrom, stageCallStat
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, studioStageNotApplicable, type StudioStageRegistry, type StudioStageScope } from "./stage-registry.ts";
 import { studioStageModuleFor } from "./stages/modules.ts";
 import { studioStageInputsFor, studioTransitionsRole } from "./joins/applicability.ts";
+import { loadStudioShotElementRegistry, studioShotElementOffer } from "./shot-elements.ts";
 
 export type StudioAgentContextPart = StudioModelPart;
 export type StudioAgentContextResult =
@@ -376,6 +377,21 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     }
   };
   add("stage", stage.id, { label: stage.label, purpose: stage.purpose, question: stage.question, targets: [...targets] }, emptyLineage);
+  // An already-served legacy candidate keeps its original manifest; new shot work carries the current offer.
+  if (work.stageId === "shot-plan" && scope.medium === "picture" && work.kind !== "read"
+    && (work.context === null || work.context.items.some((item) => item.kind === "elements" && item.id === "shot-design"))) {
+    const offer = await studioShotElementOffer(rt, address);
+    const elements = loadStudioShotElementRegistry();
+    const value = {
+      digest: offer.digest,
+      elements: elements.elements.map((element) => ({
+        id: element.id, name: element.name, sentence: element.sentence, fixed: element.fixed, pick: element.pick,
+        parameters: elements.params[element.id]?.schema ?? null,
+        offer: offer.elements.find((item) => item.id === element.id),
+      })),
+    };
+    add("elements", "shot-design", value as Json, digestLineage(offer.digest));
+  }
 
   if (constraints?.content !== null && constraints?.content !== undefined) {
     const binding = await stageBindingFrom(rt.db, address, source, definition("constraints"), scope);

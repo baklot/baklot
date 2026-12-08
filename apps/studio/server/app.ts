@@ -11,6 +11,7 @@ import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memor
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { studioLiveInner, withStudioLiveFeed } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import type { StudioServerDeps } from "./deps.ts";
+import { studioRouteHoldOf } from "./route-holds.ts";
 import { STUDIO_MAX_CLOCK_SKEW_MS } from "./clock.ts";
 import { attachLocalReleaseScope, localReleaseScopeOf } from "./local-release.ts";
 import type { StudioAppComposition } from "./composition.ts";
@@ -92,6 +93,7 @@ export function studioWorkerRuntimeOf(deps: Pick<StudioServerDeps, "db" | "clock
     ...(deps.media === undefined ? {} : { media: deps.media }),
     agentReviewSource: studioAgentReviewSource,
     agentReadiness: providersAgentReadiness,
+    shotRouteHold: (provider, operationClass) => studioRouteHoldOf(provider, operationClass) !== null,
     ...(deps.workDispatcher === undefined ? {} : { workDispatcher: deps.workDispatcher }),
     production: createStudioProductionPort(),
     ...(deps.editorial === undefined ? {} : { editorial: deps.editorial }),

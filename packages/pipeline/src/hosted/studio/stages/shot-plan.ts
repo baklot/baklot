@@ -4,10 +4,26 @@ import { validateShotContract } from "../../../../../core/src/studio/documents/s
 import { StateValueIntegrityError } from "../../state-values.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
 import { readStudioCommission } from "../commission-store.ts";
+import { checkShotDesign, loadStudioShotElementRegistry, studioShotElementOffer } from "../shot-elements.ts";
 import { studioNothingMade } from "../stage-view.ts";
 import type { StudioStageModule } from "./generic.ts";
 
 export const stage: StudioStageModule = {
+ async checkCandidate(rt, address, { work, documents }) {
+  const shots = documents.filter((document) => document.artifactId.startsWith("shot-contract/"));
+  if (shots.length === 0) return [];
+  const parsed = shots.map((document) => validateShotContract(document.content));
+  if (parsed.some((item) => !item.valid)) return ["A shot contract does not match its schema."];
+  const material = work.context?.items.find((item) => item.kind === "elements" && item.id === "shot-design");
+  if (!material) return parsed.some((item) => item.valid && item.value.design !== undefined) ? ["The shot design offer was not in the candidate's material."] : [];
+  const offer = await studioShotElementOffer(rt, address);
+  if (material.digest !== offer.digest) return ["The shot design offer changed; read the current offer again."];
+  const constraintsArtifact = await readStudioArtifact(rt.db, { ...address, artifactId: "constraints" });
+  const constraints = constraintsArtifact?.content == null ? null : validateConstraints(constraintsArtifact.content);
+  if (constraints !== null && !constraints.valid) throw new StateValueIntegrityError("the constraints do not match their document schema");
+  const registry = loadStudioShotElementRegistry();
+  return parsed.flatMap((item) => item.valid ? checkShotDesign(item.value, registry, offer, constraints?.valid ? constraints.value.prohibitions : []).map((failure) => `${failure.field}: ${failure.line}`) : []);
+ },
  async makerAvailability({ rt, address }) {
   const commission = await readStudioCommission(rt.db, address);
   if (commission !== null) return commission.medium === "audio" ? "not_built" : null;

@@ -11,6 +11,7 @@ import { canonicalStateJson } from "../state-values.ts";
 import { studioDigest, type StudioAssertionVerifier, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { acceptStudioAgentCandidate, candidateNotes, prepareStudioAgentCandidateAccept, prepareStudioAgentCandidateSendBack, prepareStudioCandidateNoteTarget, readStudioAgentCandidate, readStudioAgentCandidateView, sendBackStudioAgentCandidate } from "./agent-candidates.ts";
 import { readStageAgentState } from "./agent-records.ts";
+import { readStudioShotAcceptance } from "./shot-acceptance.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { prepareStudioListeningAcceptance } from "./audio/acceptance-order.ts";
 import { productionMedium } from "./commission-store.ts";
@@ -112,6 +113,9 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
  if (typeof displayedCeiling === "number" && !confirmed && (input.call === "accept" ? view.startsMediaWork?.accept : view.startsMediaWork?.sendBack) !== false)
   throw new StudioStageCallRefused("price_unconfirmed", "Confirm the price shown before making this call.");
  const agent = await readStageAgentState(rt.db, address, input.stageId);
+ if (input.stageId === "shot-plan" && input.call === "accept" && input.candidate === undefined && agent.candidate?.state === "accepted"
+  && (await readStudioShotAcceptance(rt.db, address, agent.candidate.candidateId))?.state === "pending")
+  throw new StudioStageCallRefused("not_ready", "The accepted shot list is waiting for its checks.");
  if (input.call === "send_back" && isStudioEditorialStage(input.stageId)
   && (await readAgentExecutor(rt.db, address.accountId)).choice === "studio") {
   const ceiling = view.startsCeilings?.sendBack;
@@ -134,6 +138,7 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
   if (preview !== null && preview.ceilings[which] !== ceiling) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
   const candidate = {
    person: input.person, ...input.candidate, expectedEpoch,
+   ...(input.startsDigest === undefined ? {} : { confirmedStartsDigest: input.startsDigest }),
    ...(editorial ? { ceilingMicros: typeof ceiling === "number" ? ceiling : null, pricedItems: preview?.pricedWork?.[which].items ?? [] } : {}),
    guard: async (reader: StudioReader) => {
     if (input.call === "accept" || input.stageId !== "bridges") await assertStageCallReviewMediaCurrent(reader, address, view);

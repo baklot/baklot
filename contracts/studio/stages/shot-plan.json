@@ -37,15 +37,18 @@
       "/sound",
       "/performance",
       "/targetFrames",
-      "/prohibitions/-"
+      "/prohibitions/-",
+      "/design/elements/-",
+      "/design/elements/*"
     ],
     "maxOperations": 8,
-    "maxChangedBytes": 2000,
+    "maxChangedBytes": 4000,
     "context": [
       "script",
       "direction-book",
       "canon",
-      "constraints"
+      "constraints",
+      "shot-elements"
     ]
   },
   "flow": {
