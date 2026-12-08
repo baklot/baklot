@@ -41,7 +41,7 @@ import {
 } from "../../../providers/src/kie.ts";
 import { OXEN_POLL_ENDPOINT, OXEN_VIDEO_ENDPOINT } from "../../../providers/src/oxen-client.ts";
 import { OxenVideoGenerator, type PreparedOxenRequest } from "../../../providers/src/oxen-video.ts";
-import { SandClient, SAND_TASKS_URL } from "../../../providers/src/sand-client.ts";
+import { SandClient, SandError, SAND_TASKS_URL } from "../../../providers/src/sand-client.ts";
 import { SAND_MAGI_2, SandVideoGenerator } from "../../../providers/src/sand-video.ts";
 import { responseContainsCredential } from "../../../core/src/secret-scan.ts";
 
@@ -469,6 +469,7 @@ async function submitted(run: () => Promise<{ readonly providerJobId: string }>,
     if (responseContainsCredential(submission.providerJobId, secret)) throw new StudioVideoRefused("The provider returned an unsafe job id.");
     return { providerJobId: submission.providerJobId, pending: true };
   } catch (error) {
+    if (error instanceof SandError && error.code === "InsufficientBalance") return { providerJobId: null, failed: "Sand reported insufficient balance." };
     if (providerRefused(error)) return { providerJobId: null, failed: "The provider rejected the submission." };
     throw new StudioVideoRefused("The provider submission outcome is unknown.");
   }

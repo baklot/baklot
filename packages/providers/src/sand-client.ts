@@ -42,6 +42,10 @@ export class SandClient {
     if (!data || typeof data !== "object" || Array.isArray(data)) throw new SandError(response.status, "INVALID_RESPONSE", "Sand returned an invalid response");
     const record = data as Record<string, unknown>;
     if (!response.ok) {
+      const error = record.error;
+      if (response.status === 400 && error && typeof error === "object" && !Array.isArray(error) && (error as Record<string, unknown>).code === "InsufficientBalance") {
+        throw new SandError(response.status, "InsufficientBalance", "Sand reported insufficient balance");
+      }
       throw new SandError(response.status, "HTTP_ERROR", `Sand request failed with HTTP ${response.status}`);
     }
     return record;

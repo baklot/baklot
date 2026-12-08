@@ -73,4 +73,9 @@ describe("Sand Ark wire adapter", () => {
     const failed = new SandClient("secret", async () => Response.json({ status: "failed", error: { code: "secret", message: "secret https://assets.example/frame?sig=private" } }), direct);
     expect(await failed.get("id")).toEqual({ status: "failed", code: "failed", message: "Sand task failed" });
   });
+
+  it("rejects a response that identifies a different task", async () => {
+    const client = new SandClient("key", async () => Response.json({ id: "other", status: "succeeded", content: { video_url: "https://files.example/video" } }), direct);
+    await expect(client.get("expected")).rejects.toThrow("different task ID");
+  });
 });

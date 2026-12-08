@@ -13,6 +13,7 @@ import { ProductionRepository } from "../../pipeline/src/hosted/production-state
 import type { StudioGenerationRequest, StudioSendContext } from "../../pipeline/src/hosted/studio/contract.ts";
 import { SAND_TASKS_URL } from "../../providers/src/sand-client.ts";
 import { createStudioVideoTransport } from "../src/studio/video-transport.ts";
+import { quoteFromRate } from "../src/studio/quote-source.ts";
 
 const ACCOUNT = "account";
 const KEY = "synthetic-sand-key";
@@ -22,6 +23,7 @@ const JOB = "task /+";
 const source: FactSource = { kind: "measurement", observedAt: "2026-01-01T00:00:00Z", title: "Synthetic facts" };
 const entry = {
   provider: "sand", model: "magi-2", operationClasses: ["shot-video"],
+  quoteRate: { value: { amountMicroUsd: 100, unit: "per_second_output", tier: "synthetic" }, source },
   limits: {
     durationSeconds: { value: { min: 4, max: 30 }, source },
     aspectRatios: { value: ["16:9"], source },
@@ -51,7 +53,7 @@ class MemoryArtifacts implements ArtifactStore {
   }
 }
 
-async function fixture(lost = false) {
+async function fixture(lost: boolean | "balance" = false) {
   const db = new MemoryStateDatabase();
   const calls: { method: string; url: string; headers: Headers; body: string }[] = [];
   const downloads: string[] = [];
@@ -59,6 +61,7 @@ async function fixture(lost = false) {
     const method = init?.method ?? "GET";
     calls.push({ method, url: String(input), headers: new Headers(init?.headers), body: typeof init?.body === "string" ? init.body : "" });
     if (method === "POST") {
+      if (lost === "balance") return Response.json({ error: { code: "InsufficientBalance", message: "private vendor text" } }, { status: 400 });
       if (lost) throw new Error("synthetic lost acknowledgement");
       return Response.json({ id: JOB });
     }
@@ -95,6 +98,10 @@ async function fixture(lost = false) {
 
 test("Sand reserves and sends one exact first-frame request, then resumes polling the bound job", async () => {
   const f = await fixture();
+  expect(f.calls).toEqual([]);
+  const wrong = f.repository("other-account");
+  await expect(withHostedExecution(() => withHostedSpendAuthority((observed) => wrong.consumeDispatch({ ...f.binding, permit: f.permit, transport: observed }), () => f.transport.send(f.prepared, { ...f.context, accountId: "other-account" })))).rejects.toThrow();
+  expect(f.calls).toEqual([]);
   expect((await f.db.get<{ status: string; maximumMicros: number }>(reservationPath(ACCOUNT, f.operation.id)))).toMatchObject({ status: "reserved", maximumMicros: 1000 });
   await expect(f.ops.consumeDispatch({ ...f.binding, permit: f.permit, transport: { ...f.prepared.transport, bodyDigest: "wrong" } })).rejects.toThrow("binding conflict");
   await f.ops.consumeDispatch({ ...f.binding, permit: f.permit, transport: f.prepared.transport });
@@ -109,8 +116,9 @@ test("Sand reserves and sends one exact first-frame request, then resumes pollin
   const resumed = f.repository(ACCOUNT);
   const resumedTransport = f.makeTransport();
   const pollContext = { ...f.context, operation: { ...f.context.operation, providerJobId: JOB }, providerJobId: JOB };
-  const wrong = f.repository("other-account");
   await expect(withHostedExecution(() => withHostedSpendAuthority((observed) => wrong.authorizePoll({ ...f.binding, operationId: f.operation.id, transport: observed }), () => resumedTransport.poll!(pollContext)))).rejects.toThrow();
+  expect(f.calls).toHaveLength(1);
+  await expect(withHostedExecution(() => withHostedSpendAuthority((observed) => resumed.authorizePoll({ ...f.binding, operationId: f.operation.id, transport: observed }), () => resumedTransport.poll!({ ...pollContext, providerJobId: "different" })))).rejects.toThrow();
   expect(f.calls).toHaveLength(1);
   const poll = () => withHostedExecution(() => withHostedSpendAuthority((observed) => resumed.authorizePoll({ ...f.binding, operationId: f.operation.id, transport: observed }), () => resumedTransport.poll!(pollContext)));
   expect(await poll()).toEqual({ state: "pending" });
@@ -147,4 +155,24 @@ test("a lost Sand acknowledgement remains unknown with one POST and a reserved a
   expect(await f.db.get(reservationPath(ACCOUNT, f.operation.id))).toMatchObject({ status: "reserved", maximumMicros: 1000 });
   expect(f.calls.map(({ method }) => method)).toEqual(["POST"]);
   await expect(f.ops.authorizeDispatch({ ...f.binding, operationId: f.operation.id })).rejects.toThrow();
+});
+
+test("Sand quotes only a sourced per-second rate for the exact serialized duration", () => {
+  expect(quoteFromRate(entry, request)).toBe(500);
+  expect(quoteFromRate(entry, { ...request, durationSeconds: 4 })).toBeNull();
+  expect(quoteFromRate(entry, { ...request, frames: 126 })).toBeNull();
+  expect(quoteFromRate({ ...entry, quoteRate: { value: { amountMicroUsd: 100, unit: "per_request", tier: "synthetic" }, source } }, request)).toBeNull();
+});
+
+test("Sand insufficient balance is surfaced without treating it as proof of zero spend", async () => {
+  const f = await fixture("balance");
+  await f.ops.consumeDispatch({ ...f.binding, permit: f.permit, transport: f.prepared.transport });
+  const result = await withHostedExecution(() => withHostedSpendAuthority(async (observed) => {
+    expect(operationTransportDigest(observed)).toBe(operationTransportDigest(f.prepared.transport));
+  }, () => f.transport.send(f.prepared, f.context)));
+  expect(result).toEqual({ providerJobId: null, failed: "Sand reported insufficient balance." });
+  await f.ops.markUnknown(f.permit);
+  expect(await f.ops.getOperation(f.operation.id)).toMatchObject({ state: "unknown" });
+  expect(await f.db.get(reservationPath(ACCOUNT, f.operation.id))).toMatchObject({ status: "reserved", actualMicros: null });
+  expect(f.calls.map(({ method }) => method)).toEqual(["POST"]);
 });

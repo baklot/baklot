@@ -13,6 +13,7 @@
 import { createHash } from "node:crypto";
 import type { OperationClass, ServiceCapability } from "../../../core/src/operation-classes.ts";
 import { knownValue, type CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
+import { sandRequestShape } from "../../../core/src/sand-request-shape.ts";
 import type { ArtifactStore } from "../../../core/src/ports.ts";
 import { STUDIO_QUOTE_READS, studioRouteFor, type StudioRoute } from "../../../core/src/provider-endpoints.ts";
 import type { SelectionQuote } from "../../../core/src/provider-selection.ts";
@@ -93,6 +94,7 @@ export function quoteFromRate(entry: CatalogEntry, request: StudioGenerationRequ
   const rate = knownValue(entry.quoteRate);
   if (rate === undefined || !Number.isSafeInteger(rate.amountMicroUsd) || rate.amountMicroUsd <= 0) return null;
   if (!("source" in entry.quoteRate) || !["provider_document", "provider_api", "measurement"].includes(entry.quoteRate.source.kind)) return null;
+  if (entry.provider === "sand" && (rate.unit !== "per_second_output" || !sandRequestShape(entry, request).usable)) return null;
   // Other request shapes use the ordinary sourced rate.
   if (media?.kind === "video_edit" && (media.base.durationSeconds === null || !Number.isFinite(media.base.durationSeconds) || media.base.durationSeconds <= 0)) return null;
   if (media?.kind === "lip_sync" && (media.video.durationSeconds === null || media.audio.durationSeconds === null || !Number.isFinite(media.video.durationSeconds) || !Number.isFinite(media.audio.durationSeconds) || media.video.durationSeconds <= 0 || media.audio.durationSeconds <= 0)) return null;
