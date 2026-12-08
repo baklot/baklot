@@ -145,9 +145,10 @@ export function providerRoutes(deps: StudioServerDeps): StudioRouteModule {
     if (Object.keys(body).some((key) => key !== "operationIds") || !Array.isArray(operationIds) || operationIds.length < 1 || operationIds.length > 50 ||
      operationIds.some((id) => typeof id !== "string" || id.length === 0 || Buffer.byteLength(id, "utf8") > 500) ||
      new Set(operationIds).size !== operationIds.length) throw new HttpError(400, "invalid_payload");
+    const options = await studioOwnerActOptions(deps, sessionTokenOf(ctx.headers, sessionCookieName(deps.config)));
     const prepared = await ownerRefusals(() => prepareOwnerAct(deps.db, person.accountId, {
      actor: person, act: { kind: "write_off_many", productionId: address.productionId, operationIds },
-    }, { ...studioOwnerActOptions(deps, sessionTokenOf(ctx.headers, sessionCookieName(deps.config))), ...(providerFailure === undefined ? {} : { providerFailure }) }));
+    }, { ...options, ...(providerFailure === undefined ? {} : { providerFailure }) }));
     ctx.json(200, { challengeId: prepared.challengeId, webAuthnChallenge: limitsWebAuthnChallenge(prepared), expiresAt: prepared.challenge.expiresAt });
    },
   },
@@ -160,8 +161,9 @@ export function providerRoutes(deps: StudioServerDeps): StudioRouteModule {
     if (Object.keys(body).some((key) => key !== "challengeId" && key !== "response") || typeof body.challengeId !== "string" || body.challengeId.length === 0 || body.response === undefined) throw new HttpError(400, "invalid_payload");
     const challenge = await deps.db.get<OwnerActChallengeRecord>(ownerActChallengePath(person.accountId, body.challengeId));
     if (challenge === null || challenge.act.kind !== "write_off_many" || challenge.act.productionId !== address.productionId) throw new HttpError(404, "not_found");
+    const options = await studioOwnerActOptions(deps, sessionTokenOf(ctx.headers, sessionCookieName(deps.config)));
     const result = await ownerRefusals(() => recordOwnerAct(deps.db, person.accountId, { challengeId: body.challengeId as string, actor: person, response: body.response as Json }, {
-     ...studioOwnerActOptions(deps, sessionTokenOf(ctx.headers, sessionCookieName(deps.config))), ...(providerFailure === undefined ? {} : { providerFailure }), verifier: createStudioAssertionVerifier({ db: deps.db, rp: relyingPartyOf(deps.config), person }),
+     ...options, ...(providerFailure === undefined ? {} : { providerFailure }), verifier: createStudioAssertionVerifier({ db: deps.db, rp: relyingPartyOf(deps.config), person }),
     }));
     ctx.json(200, { kind: result.kind, at: result.at, after: result.after, line: settledLineOf(result.after) });
    },

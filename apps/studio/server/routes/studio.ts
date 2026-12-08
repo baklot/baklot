@@ -6,7 +6,7 @@ import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/stud
 import { ownerActChallengePath } from "../../../../packages/pipeline/src/hosted/studio/owner-act-paths.ts";
 import { prepareOwnerAct, recordOwnerAct, type OwnerActChallengeRecord, type OwnerActOptions } from "../../../../packages/pipeline/src/hosted/studio/owner-acts.ts";
 import type { StudioAddress } from "../../../../packages/pipeline/src/hosted/studio/controller-core.ts";
-import { hostedProductionPath, type Json, type Production } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedProductionPath, type Json, type Production, type StateTransaction } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { readAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
 import { readAgentWork, readAgentWorkOpen } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
 import { hasStudioEditorialMakeConfirmation } from "../../../../packages/pipeline/src/hosted/studio/call-budget.ts";
@@ -30,7 +30,7 @@ import { HttpError, type StudioContext, type StudioRoute, type StudioRouteModule
 import { keyStatuses } from "../keys.ts";
 import { limitsWebAuthnChallenge, studioOwnerActOptions } from "../limits.ts";
 import { createStudioAssertionVerifier, relyingPartyOf } from "../passkeys.ts";
-import { requireBrowserSession, requireSignedInWrite, sessionCookieName, sessionTokenOf } from "../session.ts";
+import { readOwnerSessionFrom, requireBrowserSession, requireSignedInWrite, sessionCookieName, sessionTokenOf } from "../session.ts";
 import { listAgentGrants, type AgentGrantView } from "../oauth.ts";
 import { ownerRefusals } from "./browser-act.ts";
 /** A production id is `studio-` and base32 (front-door.ts). Anything else is not an id and never reaches a store path. */
@@ -170,7 +170,10 @@ export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
     const body = ctx.body.length === 0 ? {} : objectBodyOf(ctx);
     if (Object.keys(body).length !== 0) throw new HttpError(400, "invalid_body");
     const person: StudioPerson = { kind: "person", accountId: session.accountId };
-    await changeCall(ctx, () => requestCall(() => sendStudioChange(rt, address, { person, requestId })));
+    const authorize = async (tx: StateTransaction) => {
+     if (!await readOwnerSessionFrom(ctx.deps, tx, session)) throw new HttpError(403, "not_an_owner");
+    };
+    await changeCall(ctx, () => requestCall(() => sendStudioChange(rt, address, { person, requestId, authorize })));
    },
   },
   {
@@ -183,9 +186,10 @@ export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
     const body = objectBodyOf(ctx);
     if (Object.keys(body).length !== 1 || Reflect.get(body, "acknowledgeLostAnswer") !== true) throw new HttpError(400, "invalid_body");
     const person: StudioPerson = { kind: "person", accountId: session.accountId };
+    const options = await stopWaitingOptions(rt, ctx, address);
     const prepared = await ownerRefusals(() => prepareOwnerAct(rt.db, session.accountId, {
      actor: person, act: { kind: "stop_waiting_change", productionId: address.productionId, requestId, acknowledgeLostAnswer: true },
-    }, stopWaitingOptions(rt, ctx, address)));
+    }, options));
     ctx.json(200, { challengeId: prepared.challengeId, webAuthnChallenge: limitsWebAuthnChallenge(prepared), expiresAt: prepared.challenge.expiresAt });
    },
   },
@@ -206,8 +210,9 @@ export function studioRoutes(rt: StudioRuntime): StudioRouteModule {
     if (challenge === null || challenge.act.kind !== "stop_waiting_change" || challenge.act.productionId !== address.productionId
      || challenge.act.requestId !== requestId) throw new HttpError(404, "not_found");
     const person: StudioPerson = { kind: "person", accountId: session.accountId };
+    const options = await stopWaitingOptions(rt, ctx, address);
     await ownerRefusals(() => recordOwnerAct(rt.db, session.accountId, { challengeId, actor: person, response: response as Json }, {
-     ...stopWaitingOptions(rt, ctx, address), verifier: createStudioAssertionVerifier({ db: rt.db, rp: relyingPartyOf(ctx.deps.config), person }),
+     ...options, verifier: createStudioAssertionVerifier({ db: rt.db, rp: relyingPartyOf(ctx.deps.config), person }),
     }));
     ctx.json(200, { kind: "closed" });
    },
@@ -299,9 +304,9 @@ function requestIdOf(ctx: StudioContext): string {
  * The owner-act options Stop waiting is prepared and recorded under: the owner's live session and standing, the production
  * it names (an archived one refuses), and the skew the send claims use, so a live original send is never closed.
  */
-function stopWaitingOptions(rt: StudioRuntime, ctx: StudioContext, address: StudioAddress): OwnerActOptions {
+async function stopWaitingOptions(rt: StudioRuntime, ctx: StudioContext, address: StudioAddress): Promise<OwnerActOptions> {
  return {
-  ...studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config)), { productionId: address.productionId }),
+  ...await studioOwnerActOptions(ctx.deps, sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config)), { productionId: address.productionId }),
   maxClockSkewMs: rt.maxClockSkewMs,
  };
 }

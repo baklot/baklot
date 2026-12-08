@@ -23,7 +23,7 @@ export function parseChecksBudgetForm(input: unknown): number {
 /** Prepares the passkey challenge that sets the Checks budget. The caller has already confirmed the person may check. */
 export async function prepareChecksBudget(deps: StudioServerDeps, person: StudioPerson, input: unknown, sessionToken?: string): Promise<PreparedOwnerAct> {
  const limitMicros = parseChecksBudgetForm(input);
- return prepareOwnerAct(deps.db, person.accountId, { actor: person, act: { kind: "set_checks_budget", limitMicros } }, studioOwnerActOptions(deps, sessionToken));
+ return prepareOwnerAct(deps.db, person.accountId, { actor: person, act: { kind: "set_checks_budget", limitMicros } }, await studioOwnerActOptions(deps, sessionToken));
 }
 
 /** Records the signed challenge: the budget row and the owner act commit together, or not at all. */
@@ -34,7 +34,7 @@ export async function recordChecksBudget(deps: StudioServerDeps, rp: PasskeyRely
  const challenge = await deps.db.get<OwnerActChallengeRecord>(ownerActChallengePath(person.accountId, challengeId));
  if (challenge === null || challenge.act.kind !== "set_checks_budget") throw new StudioOwnerActRefused("not_found", "no Checks budget challenge");
  const response: Json = body.response as Json;
- return recordOwnerAct(deps.db, person.accountId, { challengeId, actor: person, response }, { ...studioOwnerActOptions(deps, sessionToken), verifier: createStudioAssertionVerifier({ db: deps.db, rp, person }) });
+ return recordOwnerAct(deps.db, person.accountId, { challengeId, actor: person, response }, { ...await studioOwnerActOptions(deps, sessionToken), verifier: createStudioAssertionVerifier({ db: deps.db, rp, person }) });
 }
 
 export function checksBudgetWebAuthnChallenge(prepared: PreparedOwnerAct): string {

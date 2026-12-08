@@ -376,7 +376,7 @@ export async function commitStudioChangeLoss(tx: StateTransaction, address: Stud
 }
 
 /** One caller owns a request while interpreting or recovering its already submitted answer. */
-async function claimSend(rt: StudioRuntime, address: StudioAddress, requestId: string, intent: "send" | "recover", workEpoch: string | null): Promise<StudioChangeSendResult | ClaimedSend> {
+async function claimSend(rt: StudioRuntime, address: StudioAddress, requestId: string, intent: "send" | "recover", workEpoch: string | null, authorize?: (tx: StateTransaction) => Promise<void>): Promise<StudioChangeSendResult | ClaimedSend> {
  const claimId = randomBytes(16).toString("hex");
  const now = (rt.clock ?? Date.now)();
  const expiresAtMs = now + rt.leaseMs;
@@ -432,6 +432,7 @@ async function claimSend(rt: StudioRuntime, address: StudioAddress, requestId: s
    });
   }
   if (history.kind !== "unsent" && history.kind !== "answered") return IN_PROGRESS;
+  if (authorize !== undefined) await authorize(tx);
   const next: StudioChangeSendMarker = { format: STUDIO_CHANGE_REQUEST_SENT_FORMAT, state: "sending", claimId, expiresAtMs };
   const nextSends = indexed ? activeSends : [...activeSends, requestId];
   assertStateMutationBudget([...retired, next, { format: STUDIO_CHANGE_SEND_INDEX_FORMAT, requestIds: nextSends }]);
@@ -604,11 +605,11 @@ export async function studioChangeRequestView(rt: StudioRuntime, address: Studio
 }
 
 /** Submits a quoted request once and records its proposal together with its replay marker. */
-export async function sendStudioChange(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly requestId: string }): Promise<StudioChangeSendResult> {
+export async function sendStudioChange(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly requestId: string; readonly authorize?: (tx: StateTransaction) => Promise<void> }): Promise<StudioChangeSendResult> {
  assertPerson(address, input.person);
  const workFence = await assertStudioWorkActive(rt.db, address);
  const record = await requireRequest(rt.db, address, input.requestId);
- const claim = await claimSend(rt, address, input.requestId, "send", workFence.epoch);
+ const claim = await claimSend(rt, address, input.requestId, "send", workFence.epoch, input.authorize);
  if (claim.kind !== "claimed") return claim;
  try {
   if (claim.history.kind === "answered") return await recoverClaimedChange(rt, address, record, claim);
@@ -665,7 +666,7 @@ async function recoverClaimedChange(rt: StudioRuntime, address: StudioAddress, r
  return recordSentProposal(rt, address, record, claim.claimId, claim.workEpoch, target, { proposal, context, validation, operationIds });
 }
 
-async function sendClaimedChange(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly requestId: string }, record: StudioChangeRequestRecord, claimId: string, workEpoch: string | null): Promise<StudioChangeSendResult> {
+async function sendClaimedChange(rt: StudioRuntime, address: StudioAddress, input: { readonly person: StudioPerson; readonly requestId: string; readonly authorize?: (tx: StateTransaction) => Promise<void> }, record: StudioChangeRequestRecord, claimId: string, workEpoch: string | null): Promise<StudioChangeSendResult> {
  const markerPath = sentPath(address, input.requestId);
  if (rt.interpreter === null) throw new StudioChangeRefused("no_interpreter", "No interpreter is available for this account yet.");
  const target = await targetAt(rt.db, address, record.request.target.artifactId, record.request.target.baseRevision);
@@ -684,7 +685,8 @@ async function sendClaimedChange(rt: StudioRuntime, address: StudioAddress, inpu
   await assertStudioWorkActive(rt.db, address, workEpoch);
   const interpreted = await interpretOnce(rt.interpreter, {
    address, stationId: record.stageId, person: input.person,
-   request: record.request, context: assembled, ceilingMicros: record.quote.maximumMicros, sendClaimId: claimId, workEpoch
+   request: record.request, context: assembled, ceilingMicros: record.quote.maximumMicros, sendClaimId: claimId, workEpoch,
+   ...(input.authorize === undefined ? {} : { authorize: input.authorize }),
   }).catch((error: unknown) => {
    if (error instanceof StudioQuotedTargetMoved) return error;
    throw error;

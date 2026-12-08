@@ -321,6 +321,8 @@ export interface AmendMembershipsInput {
   readonly memberships: StudioPolicySnapshot["memberships"];
   /** Paths read in the transaction before any write; their values are passed to writes. */
   readonly reads?: readonly string[];
+  /** Recheck the request's owner authority inside the membership commit. */
+  readonly authorize?: (tx: StateTransaction) => Promise<void>;
   readonly writes?: (tx: StateTransaction, read: ReadonlyMap<string, Json | null>) => void;
   /** Compare admission before and after the staged mutation, before any store write is committed. */
   readonly prepareAdmission?: (reader: StateTransaction) => Promise<(staged: StateTransaction) => Promise<void>>;
@@ -451,6 +453,7 @@ export async function amendStudioMemberships(
       }
     }
     const read = new Map<string, Json | null>();
+    if (input.authorize !== undefined) await input.authorize(tx);
     for (const path of input.reads ?? []) read.set(path, await tx.get<Json>(path));
     const finishAdmission = input.prepareAdmission === undefined ? undefined : await input.prepareAdmission(tx);
     const state = production.state as { [key: string]: Json };

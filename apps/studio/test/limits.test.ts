@@ -4,6 +4,8 @@ import { operationClassSettingsPath } from "../../../packages/pipeline/src/hoste
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { INTERPRETATION_CLASS, PAGES_STATION } from "../../../packages/pipeline/src/hosted/studio/interpretation-availability.ts";
+import { changeStudioOwnerRoster } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
+import { initialStudioOwnerRoster, STUDIO_OWNER_ROSTER_PATH } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
 import { STUDIO_ADMISSION, STUDIO_STATE_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
 import { createStudioLibraryInTransaction, STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID } from "../../../packages/pipeline/src/hosted/studio/library.ts";
 import { ownerActChallengePath, ownerActConsumedPath } from "../../../packages/pipeline/src/hosted/studio/owner-act-paths.ts";
@@ -18,7 +20,7 @@ import type { StudioLimitsView } from "../../../packages/pipeline/src/hosted/stu
 import { loadProviderCatalog } from "../../../packages/pipeline/src/hosted/provider-catalog.ts";
 import { createStudioServer } from "../server/app.ts";
 import { relyingPartyOf } from "../server/passkeys.ts";
-import { sessionPath } from "../server/session.ts";
+import { loadSession, sessionPath } from "../server/session.ts";
 import { limitsRoutes, studioLimitsViewRoute } from "../server/routes/limits.ts";
 import type { PasskeyBrowserSession } from "../server/routes/passkeys.ts";
 import type { StudioServerDeps } from "../server/deps.ts";
@@ -340,8 +342,9 @@ test("a session revoked during passkey verification cannot commit or consume the
  const db = new MemoryStateDatabase();
  const deps = testDeps({ db, clock: manualClock(START) });
  const session = await signIn(deps, ACCOUNT);
+ expect(await loadSession(deps, session.token, START)).not.toBeNull();
  const actor = { kind: "person" as const, accountId: ACCOUNT };
- const options = studioOwnerActOptions(deps, session.token);
+ const options = await studioOwnerActOptions(deps, session.token);
  const prepared = await prepareOwnerAct(db, ACCOUNT, {
   actor, act: {
    kind: "set_limit", targets: [{ operationClass: INTERPRETATION_CLASS, maxOperationMicroUsd: 1000 }],
@@ -359,6 +362,26 @@ test("a session revoked during passkey verification cannot commit or consume the
  expect(await db.get(ownerActConsumedPath(ACCOUNT, prepared.challengeId))).toBeNull();
 });
 
+
+test("owner removal during passkey verification cannot commit a limits act", async () => {
+ const db = new MemoryStateDatabase();
+ const deps = testDeps({ db, databaseUid: "11111111-1111-4111-8111-111111111111", clock: manualClock(START) });
+ const session = await signIn(deps, ACCOUNT);
+ await db.transaction(async (tx) => { tx.create(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([`${ACCOUNT.toLowerCase()}@example.test`])); });
+ const actor = { kind: "person" as const, accountId: ACCOUNT };
+ const options = await studioOwnerActOptions(deps, session.token);
+ const prepared = await prepareOwnerAct(db, ACCOUNT, {
+  actor, act: { kind: "set_limit", targets: [{ operationClass: INTERPRETATION_CLASS, maxOperationMicroUsd: 1000 }] },
+ }, options);
+ const verifier = { verify: async () => {
+  await changeStudioOwnerRoster(db, { expectedRevision: 1, owners: [] });
+  return { credentialId: "owner-passkey" };
+ } };
+ await expect(recordOwnerAct(db, ACCOUNT, { actor, challengeId: prepared.challengeId, response: null }, { ...options, verifier }))
+  .rejects.toMatchObject({ code: "not_owner" });
+ expect(await db.get(operationClassSettingsPath(ACCOUNT))).toBeNull();
+ expect(await db.get(ownerActConsumedPath(ACCOUNT, prepared.challengeId))).toBeNull();
+});
 test("production, stages and multiple caps are one fenced passkey act", async () => {
  const db = new MemoryStateDatabase();
  const clock = manualClock(START);

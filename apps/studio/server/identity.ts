@@ -119,9 +119,10 @@ export function writeIdentity(tx: StateTransaction, email: string, accountId: st
  * The account for an address, minted on its first use. Both records are written in one transaction, so concurrent
  * first uses converge on the record the first transaction wrote.
  */
-export async function resolveAccount(db: StateDatabase, email: string, now: number): Promise<string> {
+export async function resolveAccount(db: StateDatabase, email: string, now: number, authorize?: (tx: StateTransaction) => Promise<void>): Promise<string> {
   return db.transaction(async (tx) => {
     const existing = await readIdentity(tx, email);
+    if (authorize !== undefined) await authorize(tx);
     if (existing !== null) return existing;
     const accountId = mintAccountId();
     writeIdentity(tx, email, accountId, now);

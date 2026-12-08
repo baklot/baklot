@@ -28,6 +28,7 @@ import { testBundleDirectory } from "./bundle.ts";
 import { createProduction, enrollPasskey, jsonOf, LISTED, LITERAL_TEXT, OTHER_LISTED, pagesOf, readyProduction, send, signIn, textOf, type Session } from "./integration-change-support.ts";
 import type { SoftwareAuthenticator } from "./software-authenticator.ts";
 
+import { sessionPath } from "../server/session.ts";
 const started: StudioLocalStack[] = [];
 afterEach(async () => { for (const stack of started.splice(0)) await stack.close(); });
 function tracking(memory: MemoryStateDatabase) {
@@ -321,6 +322,25 @@ describe("change quote routes", () => {
   expect(requestCounts(w.fakes).paid).toBe(1);
  });
 
+
+ test("sign-out after reservation refuses the provider permit and spends nothing", async () => {
+  const w = await world();
+  const quoted = await quote(w.stack, w.session, w.productionId);
+  const token = w.session.cookie.slice(w.session.cookie.indexOf("=") + 1);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  w.counted.hooks.afterReservation = async () => { entered.resolve(); await release.promise; };
+  const pending = sendQuote(w.stack, w.session, w.productionId, quoted.requestId);
+  try {
+   await Promise.race([entered.promise, pending.then((response) => { throw new Error(`send missed reservation barrier: ${response.status}`); })]);
+   await w.counted.db.transaction(async (tx) => { tx.set(sessionPath(token), { format: "studio-session-v1", revokedAt: w.stack.deps.clock.now() }); });
+   release.resolve();
+   await pending;
+   expect(requestCounts(w.fakes).paid).toBe(0);
+  } finally {
+   release.resolve();
+  }
+ });
 
  test("takeover leaves a reserved operation and its running action intact", async () => {
   const w = await world();

@@ -974,8 +974,9 @@ export interface StudioInterpretationInput {
   readonly sendClaimId?: string;
   /** Epoch captured when the request started; explicit null is a never-held production. */
   readonly workEpoch?: string | null;
+  /** Request-only browser authority, checked before admitting a new external send. */
+  readonly authorize?: (tx: StateTransaction) => Promise<void>;
 }
-
 
 /** An interpretation returns a typed proposal or a hold. A hold may follow a paid attempt of the same request and carries its operation ids. The front door validates `proposal`. */
 export type StudioInterpretation =

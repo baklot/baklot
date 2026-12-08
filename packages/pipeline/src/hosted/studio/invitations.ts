@@ -386,7 +386,8 @@ function invitationClock(rt: Pick<StudioRuntime, "clock">): { readonly now: numb
 export async function inviteToStudioProduction(rt: Pick<StudioRuntime, "db" | "clock">, address: StudioAddress,
   input: {
     readonly owner: StudioPerson; readonly email: string; readonly role: StudioInvitedRole;
-    readonly mintAccount: (email: string) => Promise<string>
+    readonly mintAccount: (email: string) => Promise<string>;
+    readonly authorize?: (tx: StateTransaction) => Promise<void>;
   }): Promise<StudioInvitation> {
   const email = typeof input.email === "string" ? input.email.trim().toLowerCase() : "";
   if (!normalizedEmailSchema.safeParse(email).success) throw new StudioInvitationRefused("invalid_email");
@@ -410,6 +411,7 @@ export async function inviteToStudioProduction(rt: Pick<StudioRuntime, "db" | "c
   const reads = [...snapshot.values.keys(), invitationPath, studioInvitationWithdrawalPath(address, plan.invitation.id)];
   try {
     const result = await amendStudioMemberships(rt.db, {
+      ...(input.authorize === undefined ? {} : { authorize: input.authorize }),
       address, expectedVersion: snapshot.policy.version, actor: input.owner, memberships: plan.memberships, reads,
       ...(requiresStrictAdmission(rt.db) ? { prepareAdmission: prepareInvitationAdmission(email, accountId) } : {}),
       writes: (tx, current) => {
@@ -447,7 +449,7 @@ export async function inviteToStudioProduction(rt: Pick<StudioRuntime, "db" | "c
 
 /** The withdrawal and the exact grant it issued are revoked in the same membership transaction. */
 export async function withdrawStudioInvitation(rt: Pick<StudioRuntime, "db" | "clock">, address: StudioAddress,
-  input: { readonly by: StudioPerson; readonly invitationId: string }): Promise<void> {
+  input: { readonly by: StudioPerson; readonly invitationId: string; readonly authorize?: (tx: StateTransaction) => Promise<void> }): Promise<void> {
   let path: string;
   try { path = studioInvitationPath(address, input.invitationId); } catch { throw new StudioInvitationRefused("not_found"); }
   const raw = await rt.db.get<unknown>(path);
@@ -465,6 +467,7 @@ export async function withdrawStudioInvitation(rt: Pick<StudioRuntime, "db" | "c
   try {
     const result = await amendStudioMemberships(rt.db, {
       address, expectedVersion: snapshot.policy.version, actor: input.by, memberships: plan.memberships,
+      ...(input.authorize === undefined ? {} : { authorize: input.authorize }),
       reads: [...snapshot.values.keys()],
       ...(requiresStrictAdmission(rt.db) ? { prepareAdmission: prepareInvitationAdmission(parsed.data.email, parsed.data.accountId) } : {}),
       writes: (tx, current) => {

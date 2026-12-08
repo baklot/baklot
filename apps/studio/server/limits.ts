@@ -13,7 +13,7 @@ import type { StudioServerDeps } from "./deps.ts";
 import { accountPath, type StudioAccountRecord } from "./identity.ts";
 import { FormRefused, microsOf, objectOf, stringOf } from "./forms.ts";
 import { createStudioAssertionVerifier, type PasskeyRelyingParty } from "./passkeys.ts";
-import { sessionPath, type StudioSessionRecord } from "./session.ts";
+import { loadSession, readOwnerSessionFrom } from "./session.ts";
 import { studioStandingOf } from "./standing.ts";
 
 const EMPTY_LIMITS_FORM = "set at least one limit";
@@ -81,19 +81,20 @@ export function limitsAct(form: LimitsForm): Extract<OwnerAct, { kind: "set_limi
 }
 
 /** Rechecks the owner's live account and standing inside preparation and commit transactions. */
-export function studioOwnerActOptions(deps: StudioServerDeps, sessionToken?: string, target?: { readonly productionId?: string; readonly challengeId?: string }): OwnerActOptions {
+export async function studioOwnerActOptions(deps: StudioServerDeps, sessionToken?: string, target?: { readonly productionId?: string; readonly challengeId?: string }): Promise<OwnerActOptions> {
+ const expected = sessionToken === undefined ? null : await loadSession(deps, sessionToken, deps.clock.now());
  return {
   authority: personAccountAuthority,
   clock: () => deps.clock.now(),
   ownerFence: async (tx, accountId, actor) => {
    if (actor.kind !== "person" || actor.accountId !== accountId) return false;
-   if (sessionToken !== undefined) {
-    const session = await tx.get<StudioSessionRecord>(sessionPath(sessionToken));
-    if (session?.accountId !== accountId || typeof session.expiresAt !== "number" || session.expiresAt <= deps.clock.now()) return false;
+   if (sessionToken !== undefined && (expected === null || expected.accountId !== accountId || !await readOwnerSessionFrom(deps, tx, expected))) return false;
+   if (sessionToken === undefined) {
+    if (deps.databaseUid !== undefined) return false;
+    const account = await tx.get<StudioAccountRecord>(accountPath(accountId));
+    if (account?.format !== "studio-account-v1" || typeof account.email !== "string"
+     || await studioStandingOf(deps.config, tx, account.email) !== "owner") return false;
    }
-   const account = await tx.get<StudioAccountRecord>(accountPath(accountId));
-   if (account?.format !== "studio-account-v1" || typeof account.email !== "string"
-    || await studioStandingOf(deps.config, tx, account.email) !== "owner") return false;
    const ids = new Set<string>();
    if (target?.productionId !== undefined) ids.add(target.productionId);
    if (target?.challengeId !== undefined) {
@@ -110,7 +111,7 @@ export function studioOwnerActOptions(deps: StudioServerDeps, sessionToken?: str
 export async function prepareLimits(deps: StudioServerDeps, person: StudioPerson, input: unknown, sessionToken?: string): Promise<PreparedOwnerAct> {
  const form = parseLimitsForm(input);
  if (form.productionId !== null) await studioProductionOf(deps.db, { accountId: person.accountId, productionId: form.productionId });
- return prepareOwnerAct(deps.db, person.accountId, { actor: person, act: limitsAct(form) }, studioOwnerActOptions(deps, sessionToken, form.productionId === null ? undefined : { productionId: form.productionId }));
+ return prepareOwnerAct(deps.db, person.accountId, { actor: person, act: limitsAct(form) }, await studioOwnerActOptions(deps, sessionToken, form.productionId === null ? undefined : { productionId: form.productionId }));
 }
 
 export async function recordLimits(deps: StudioServerDeps, rp: PasskeyRelyingParty, person: StudioPerson, input: unknown, sessionToken?: string): Promise<OwnerActRecord> {
@@ -120,7 +121,7 @@ export async function recordLimits(deps: StudioServerDeps, rp: PasskeyRelyingPar
  const challenge = await deps.db.get<OwnerActChallengeRecord>(ownerActChallengePath(person.accountId, challengeId));
  if (challenge === null || challenge.act.kind !== "set_limit") throw new StudioOwnerActRefused("not_found", "no limits challenge");
  const response: Json = body.response as Json;
- return recordOwnerAct(deps.db, person.accountId, { challengeId, actor: person, response }, { ...studioOwnerActOptions(deps, sessionToken, { challengeId }), verifier: createStudioAssertionVerifier({ db: deps.db, rp, person }) });
+ return recordOwnerAct(deps.db, person.accountId, { challengeId, actor: person, response }, { ...await studioOwnerActOptions(deps, sessionToken, { challengeId }), verifier: createStudioAssertionVerifier({ db: deps.db, rp, person }) });
 }
 
 export function limitsWebAuthnChallenge(prepared: PreparedOwnerAct): string {

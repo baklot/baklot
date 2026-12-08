@@ -88,7 +88,7 @@ export async function signIn(deps: StudioServerDeps, accountId: string, options:
   const { token, email } = await deps.db.transaction(async (tx) => {
     const account = await tx.get<StudioAccountRecord>(accountPath(accountId));
     // A test may have written the account by hand with its own address; the session is for that address.
-    const address = account === null ? `${accountId}@example.test` : normalizeEmail(account.email);
+    const address = account === null ? `${accountId.toLowerCase()}@example.test` : normalizeEmail(account.email);
     const admissionGeneration = deps.databaseUid === undefined ? undefined : account === null ? 1 : studioPersonGeneration(account);
     if (account === null) writeIdentity(tx, address, accountId, deps.clock.now(), 0, undefined, deps.databaseUid !== undefined);
     // An account a test wrote by hand has no identity record; the address must still map back to it (the one admission rule).
