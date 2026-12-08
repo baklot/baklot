@@ -545,18 +545,19 @@ while [ "$#" -gt 0 ]; do
     *) exit 1 ;;
   esac
 done
+resource=manifests
 case "$url" in
   https://ghcr.io/token?*)
     [[ "$config" = 'header = \"Authorization: Basic '* ]]
     test "$SCENARIO" != token-denied
     printf '{"token":"test-token"}\\n' ;;
-  https://ghcr.io/v2/baklot/*/manifests/*)
+  https://ghcr.io/v2/baklot/*/"$resource"/*)
     test "$config" = 'header = \"Authorization: Bearer test-token\"'
     test -n "$headers"
     test -n "$body"
     tail="\${url#https://ghcr.io/v2/baklot/}"
     name="\${tail%%/*}"
-    reference="\${tail#*/manifests/}"
+    reference="\${tail#*/"$resource"/}"
     digest="$(cat "$FIXTURES/release-digest-$name/digest")"
     state="$FIXTURES/registry/$name/$reference"
     countfile="$FIXTURES/count-$name-$reference"

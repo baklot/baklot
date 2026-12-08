@@ -34,11 +34,11 @@ registry_token() {
 }
 
 registry_manifest() {
-  local name="$1" reference="$2" token="$3" status digest
+  local name="$1" reference="$2" token="$3" status digest resource=manifests
   status="$(printf 'header = "Authorization: Bearer %s"\n' "$token" | curl --config - --silent --show-error --max-time 30 \
     --header 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
     --dump-header "$tmp/headers" --output "$tmp/body" --write-out '%{http_code}' \
-    "https://ghcr.io/v2/$owner/$name/manifests/$reference")" || fail "Registry read failed for $name:$reference"
+    "https://ghcr.io/v2/$owner/$name/$resource/$reference")" || fail "Registry read failed for $name:$reference"
   case "$status" in
     200)
       digest="$(awk 'tolower($1) == "docker-content-digest:" { gsub("\r", "", $2); print $2 }' "$tmp/headers")"
