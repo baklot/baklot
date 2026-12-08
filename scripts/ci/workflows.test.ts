@@ -48,6 +48,11 @@ function violations(name: string, source: string): string[] {
     if (!Array.isArray(gateSteps) || !gateSteps.some((step) => object(step).run === "bash scripts/ci/check-release-immutability.sh" && !object(step).if && !object(step)["continue-on-error"])) errors.push("immutable release policy check missing");
     const promotion = object(jobs.promote).steps;
     const promotionSteps = Array.isArray(promotion) ? promotion.map((step) => object(step)) : [];
+    const selectDigests = promotionSteps.findIndex((step) => step.id === "staged" && step.run === "bash scripts/ci/select-release-digests.sh" && !step.if && !step["continue-on-error"]);
+    const downloadDigests = promotionSteps.findIndex((step) => typeof step.uses === "string" &&
+      step.uses.startsWith("actions/download-artifact@") && object(step.with)["artifact-ids"] === "${{ steps.staged.outputs.ids }}" &&
+      !step.if && !step["continue-on-error"]);
+    if (selectDigests < 0 || downloadDigests <= selectDigests) errors.push("staged artifact identity check missing");
     const manifestAttest = promotionSteps.findIndex((step) => typeof step.uses === "string" &&
       step.uses.startsWith("actions/attest-build-provenance@") && !step.if && !step["continue-on-error"] &&
       object(step.with)["subject-path"] === "${{ runner.temp }}/release-manifest.json");
@@ -132,6 +137,7 @@ describe("workflow policy", () => {
   test("requires the immutable release policy check", () => expect(violations("release-publish.yml", realRelease.replace("bash scripts/ci/check-release-immutability.sh", "echo skipped"))).toContain("immutable release policy check missing"));
   test("requires the manifest attestation", () => expect(violations("release-publish.yml", realRelease.replace("subject-path: ${{ runner.temp }}/release-manifest.json", "subject-path: other"))).toContain("manifest attestation or publication missing"));
   test("requires retryable digest retention", () => expect(violations("release-publish.yml", realRelease.replace("retention-days: 90", "retention-days: 1"))).toContain("staged digests must remain available for retries"));
+  test("requires exact staged artifact identities", () => expect(violations("release-publish.yml", realRelease.replace("artifact-ids: ${{ steps.staged.outputs.ids }}", "pattern: release-digest-*"))).toContain("staged artifact identity check missing"));
   const pages = `on:\n  push:\n    branches: [main]\npermissions:\n  contents: read\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    permissions:\n      pages: write\n      id-token: write\n    steps:\n      - uses: actions/deploy-pages@0123456789012345678901234567890123456789\n`;
   test("allows the Pages deploy job to write Pages", () => expect(violations("pages.yml", pages)).toEqual([]));
   test("rejects Pages write outside the deploy job", () => expect(violations("pages.yml", pages.replace("  deploy:", "  build:"))).toContain("write permission"));
@@ -790,6 +796,57 @@ fi
           expect(retried.filter((line) => line === "upload")).toHaveLength(1);
           if (scenario === "native-refuse") expect(retried.filter((line) => line === "publish")).toHaveLength(1);
         }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+describe("staged digest selection", () => {
+  const names = ["studio", "inspection-worker", "render-worker", "assembly-worker", "media-fetch-broker"];
+  const sha = "a".repeat(40);
+  for (const [scenario, allowed] of [
+    ["success", true], ["duplicate", false], ["duplicate-id", false], ["expired", false], ["missing", false],
+    ["wrong-run", false], ["wrong-repository", false], ["wrong-source", false], ["incomplete", false],
+    ["malformed", false], ["fetch-failure", false], ["wrong-publisher-sha", false],
+  ] as const) {
+    test(scenario, () => {
+      const dir = mkdtempSync(join(tmpdir(), "baklot-digest-selection-"));
+      try {
+        const artifacts = names.map((name, index) => ({
+          id: scenario === "duplicate-id" && index === 4 ? 1 : index + 1,
+          name: `release-digest-${name}`, expired: scenario === "expired" && index === 0,
+          workflow_run: { id: scenario === "wrong-run" && index === 0 ? 998 : 999,
+            repository_id: scenario === "wrong-repository" && index === 0 ? 149 : 148,
+            head_repository_id: 148, head_sha: scenario === "wrong-source" && index === 0 ? "b".repeat(40) : sha },
+        }));
+        if (scenario === "duplicate") artifacts.push({ ...artifacts[0], id: 6 });
+        if (scenario === "missing") artifacts.pop();
+        const pages = scenario === "malformed" ? [{ artifacts: null, total_count: 5 }] :
+          [{ artifacts, total_count: scenario === "incomplete" ? artifacts.length + 1 : artifacts.length }];
+        writeFileSync(join(dir, "pages.json"), JSON.stringify(pages));
+        writeFileSync(join(dir, "gh"), `#!/bin/bash
+set -eu
+test "$#" = 4
+test "$1" = api
+test "$2" = --paginate
+test "$3" = --slurp
+test "$4" = 'repos/baklot/baklot/actions/runs/999/artifacts?per_page=100'
+test "$SCENARIO" != fetch-failure
+cat "$FIXTURES/pages.json"
+`);
+        chmodSync(join(dir, "gh"), 0o755);
+        const output = join(dir, "output");
+        const result = spawnSync("bash", [join(import.meta.dir, "select-release-digests.sh")], {
+          env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, SCENARIO: scenario, FIXTURES: dir, GITHUB_OUTPUT: output,
+            GITHUB_REPOSITORY: "baklot/baklot", GITHUB_REPOSITORY_ID: "148", GITHUB_RUN_ID: "999",
+            GITHUB_SHA: scenario === "wrong-publisher-sha" ? "b".repeat(40) : sha, RELEASE_SHA: sha },
+          encoding: "utf8",
+        });
+        expect(result.status).toBe(allowed ? 0 : 1);
+        if (allowed) expect(readFileSync(output, "utf8")).toBe("ids=1,2,3,4,5\n");
+        else expect(existsSync(output)).toBe(false);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
