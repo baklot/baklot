@@ -152,7 +152,7 @@ printf '%s\\n' "$digest" > "$RUNNER_TEMP/verified"
         });
         const calls = existsSync(join(dir, "calls")) ? readFileSync(join(dir, "calls"), "utf8").trim().split("\n") : [];
         expect(result.status).toBe(status);
-        expect(calls).toEqual(expectedCalls);
+        expect(calls).toEqual([...expectedCalls]);
         expect(existsSync(join(dir, "verified"))).toBe(verified);
         expect(existsSync(join(dir, "installed"))).toBe(installed);
       } finally {
