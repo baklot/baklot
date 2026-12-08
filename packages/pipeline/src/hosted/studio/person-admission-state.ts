@@ -37,7 +37,8 @@ function normalizedEmail(email: unknown): email is string {
 export function parseStudioOwnerRoster(value: unknown): StudioOwnerRoster {
   if (value === null || typeof value !== "object" || Array.isArray(value)) throw new StateValueIntegrityError("missing or invalid studio owner roster");
   const roster = value as Record<string, unknown>;
-  if (roster.format !== "studio-owner-roster-v1" || !positiveInteger(roster.revision) || !Array.isArray(roster.owners)) {
+  if (Object.keys(roster).length !== 3 || roster.format !== "studio-owner-roster-v1"
+    || !positiveInteger(roster.revision) || !Array.isArray(roster.owners)) {
     throw new StateValueIntegrityError("missing or invalid studio owner roster");
   }
   const owners: StudioOwnerTerm[] = [];
@@ -45,9 +46,8 @@ export function parseStudioOwnerRoster(value: unknown): StudioOwnerRoster {
   for (const raw of roster.owners) {
     if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new StateValueIntegrityError("invalid studio owner term");
     const entry = raw as Record<string, unknown>;
-    if (!normalizedEmail(entry.email) || typeof entry.active !== "boolean" || !positiveInteger(entry.term) || seen.has(entry.email)) {
-      throw new StateValueIntegrityError("invalid studio owner term");
-    }
+    if (Object.keys(entry).length !== 3 || !normalizedEmail(entry.email) || typeof entry.active !== "boolean"
+      || !positiveInteger(entry.term) || seen.has(entry.email)) throw new StateValueIntegrityError("invalid studio owner term");
     seen.add(entry.email);
     owners.push({ email: entry.email, active: entry.active, term: entry.term });
   }

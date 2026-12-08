@@ -56,7 +56,9 @@ describe("studio admission generations", () => {
     await expect(studioOwnerTermFrom(db, OWNER)).rejects.toBeInstanceOf(StateValueIntegrityError);
     for (const value of [null, {}, { format: "studio-owner-roster-v1", revision: 1, owners: [
       { email: OWNER, active: true, term: 1 }, { email: OWNER, active: false, term: 1 },
-    ] }, { format: "studio-owner-roster-v1", revision: 1, owners: [{ email: "Owner@example.com", active: true, term: 1 }] }]) {
+    ] }, { format: "studio-owner-roster-v1", revision: 1, owners: [{ email: "Owner@example.com", active: true, term: 1 }] },
+    { format: "studio-owner-roster-v1", revision: 1, owners: [], unknown: true },
+    { format: "studio-owner-roster-v1", revision: 1, owners: [{ email: OWNER, active: true, term: 1, unknown: true }] }]) {
       expect(() => parseStudioOwnerRoster(value)).toThrow(StateValueIntegrityError);
     }
     for (const value of [null, {}, { format: "studio-account-v1" }, { format: "studio-account-v1", admissionGeneration: 0 }]) {
