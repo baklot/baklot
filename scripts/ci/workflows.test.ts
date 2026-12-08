@@ -14,21 +14,25 @@ function violations(name: string, source: string): string[] {
   const workflow = object(Bun.YAML.parse(source));
   const events = workflow.on;
   const triggers = typeof events === "string" ? [events] : Array.isArray(events) ? events : Object.keys(object(events));
-  if (triggers.some((event: unknown) => event === "pull_request_target" || event === "workflow_run")) errors.push("forbidden trigger");
+  if (triggers.some((event: unknown) => event === "pull_request_target" || (event === "workflow_run" && name !== "release.yml"))) errors.push("forbidden trigger");
   if (name === "ci.yml") {
-    if (triggers.some((event: unknown) => typeof event !== "string" || !["pull_request", "workflow_call", "schedule"].includes(event))) errors.push("unexpected CI trigger");
+    if (triggers.some((event: unknown) => typeof event !== "string" || !["pull_request", "push", "workflow_call", "schedule"].includes(event))) errors.push("unexpected CI trigger");
     const permissions = object(workflow.permissions);
     if (permissions.contents !== "read" || Object.keys(permissions).length !== 1) errors.push("CI top-level permissions");
   }
-  if (name === "release.yml") {
-    if (triggers.length !== 1 || triggers[0] !== "push") errors.push("unexpected release trigger");
+  if (name === "release-request.yml") {
+    if (triggers.length !== 1 || triggers[0] !== "push") errors.push("unexpected request trigger");
     const tags = object(object(events).push).tags;
     if (!Array.isArray(tags) || tags.length !== 1 || tags[0] !== "v*.*.*") errors.push("unexpected release tags");
+    if (Object.keys(object(workflow.permissions)).length !== 0) errors.push("request permissions");
+  }
+  if (name === "release.yml") {
+    if (triggers.length !== 1 || triggers[0] !== "workflow_run") errors.push("unexpected release trigger");
     if (Object.keys(object(workflow.permissions)).length !== 0) errors.push("release top-level permissions");
     const jobs = object(workflow.jobs);
     for (const [job, expected] of Object.entries({
-      gate: { contents: "read", actions: "read", checks: "read" },
-      images: { contents: "read", packages: "write", "id-token": "write", attestations: "write" },
+      gate: { contents: "read", actions: "read" },
+      images: { contents: "read", actions: "read", packages: "write", "id-token": "write", attestations: "write" },
     })) {
       const actual = object(object(jobs[job]).permissions);
       if (JSON.stringify(Object.entries(actual).sort()) !== JSON.stringify(Object.entries(expected).sort())) errors.push(`release ${job} permissions`);
@@ -68,9 +72,9 @@ describe("workflow policy", () => {
   test("rejects an unpinned action", () => expect(violations("ci.yml", valid.replace(/0123456789012345678901234567890123456789/, "v4"))).toContain("unpinned uses"));
   test("rejects pull_request_target", () => expect(violations("ci.yml", valid.replace("pull_request,", "pull_request_target,"))).toContain("forbidden trigger"));
   test("rejects a write permission", () => expect(violations("ci.yml", valid.replace("contents: read", "contents: write"))).toContain("write permission"));
-  const release = `on:\n  push:\n    tags: [v*.*.*]\npermissions: {}\njobs:\n  gate:\n    permissions: {contents: read, actions: read, checks: read}\n  images:\n    permissions: {contents: read, packages: write, id-token: write, attestations: write}\n`;
-  test("rejects release dispatch", () => expect(violations("release.yml", release.replace("  push:", "  workflow_dispatch:\n  push:"))).toContain("unexpected release trigger"));
-  test("rejects release write access outside image job", () => expect(violations("release.yml", release.replace("checks: read", "checks: write"))).toContain("write permission"));
+  const release = `on:\n  workflow_run:\n    workflows: [Release request]\n    types: [completed]\npermissions: {}\njobs:\n  gate:\n    permissions: {contents: read, actions: read}\n  images:\n    permissions: {contents: read, actions: read, packages: write, id-token: write, attestations: write}\n`;
+  test("rejects release dispatch", () => expect(violations("release.yml", release.replace("  workflow_run:", "  workflow_dispatch:\n  workflow_run:"))).toContain("unexpected release trigger"));
+  test("rejects release write access outside image job", () => expect(violations("release.yml", release.replace("actions: read", "actions: write"))).toContain("write permission"));
   const pages = `on:\n  push:\n    branches: [main]\npermissions:\n  contents: read\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    permissions:\n      pages: write\n      id-token: write\n    steps:\n      - uses: actions/deploy-pages@0123456789012345678901234567890123456789\n`;
   test("allows the Pages deploy job to write Pages", () => expect(violations("pages.yml", pages)).toEqual([]));
   test("rejects Pages write outside the deploy job", () => expect(violations("pages.yml", pages.replace("  deploy:", "  build:"))).toContain("write permission"));
@@ -91,34 +95,66 @@ describe("pack-dependent images", () => {
   }
 });
 
-describe("release gate", () => {
-  for (const [scenario, succeeds] of [["success", true], ["empty", false], ["fetch", false], ["failed", false], ["off-main", false]] as const) {
+describe("release admission", () => {
+  const sha = "a".repeat(40);
+  const other = "b".repeat(40);
+  const names = ["boundary", "workflow-lint", "typecheck", "test (ubuntu-latest, 1)", "test (ubuntu-latest, 2)", "test (ubuntu-latest, 3)", "test (ubuntu-latest, 4)", "test (macos-latest, mac)", "pack-verify", "path", "images", "verify"];
+  for (const [scenario, succeeds] of [
+    ["success", true], ["foreign", false], ["workflow", false], ["off-main", false],
+    ["pr-only", false], ["wrong-sha", false], ["moved", false], ["failed", false],
+    ["empty", false], ["fetch", false], ["ambiguous", false], ["missing-job", false],
+    ["recheck", true], ["recheck-moved", false],
+  ] as const) {
     test(scenario, () => {
       const dir = mkdtempSync(join(tmpdir(), "baklot-release-gate-"));
       try {
-        const git = join(dir, "git");
-        const gh = join(dir, "gh");
-        writeFileSync(git, '#!/bin/bash\nif [ "$1" = rev-parse ]; then echo abc; elif [ "$SCENARIO" = off-main ]; then exit 1; fi\n');
-        writeFileSync(gh, `#!/bin/bash
-if [ "$SCENARIO" = fetch ]; then exit 1; fi
-if [[ "$*" = *workflow* ]]; then
-  printf '%s\\n' '{"workflow_runs":[{"head_sha":"abc","created_at":"2026-01-01","id":1,"check_suite_id":12,"status":"completed","conclusion":"success"}]}'
-elif [ "$SCENARIO" = empty ]; then
-  printf '%s\\n' '[{"check_runs":[]}]'
-elif [ "$SCENARIO" = failed ]; then
-  printf '%s\\n' '[{"check_runs":[{"check_suite":{"id":12},"name":"verify","status":"completed","conclusion":"failure"}]}]'
-else
-  printf '%s\\n' '[{"check_runs":[{"check_suite":{"id":12},"name":"verify","status":"completed","conclusion":"success"}]}]'
-fi
+        const write = (name: string, value: unknown) => writeFileSync(join(dir, name), JSON.stringify(value));
+        const repo = { full_name: "baklot/baklot" };
+        write("event.json", { workflow_run: {
+          workflow_id: scenario === "workflow" ? 8 : 7, path: ".github/workflows/release-request.yml",
+          event: "push", status: "completed", conclusion: "success", head_branch: "v1.2.3", head_sha: sha,
+          repository: repo, head_repository: scenario === "foreign" ? { full_name: "other/fork" } : repo,
+        } });
+        write("workflow.json", { id: 7, path: ".github/workflows/release-request.yml", state: "active" });
+        write("branches.json", scenario === "ambiguous" ? [{ ref: "refs/heads/v1.2.3" }] : []);
+        write("tag.json", { ref: "refs/tags/v1.2.3", object: { type: "commit", sha } });
+        write("moved.json", { ref: "refs/tags/v1.2.3", object: { type: "commit", sha: other } });
+        write("runs.json", [{ workflow_runs: [{
+          id: 9, head_sha: scenario === "wrong-sha" ? other : sha, event: scenario === "pr-only" ? "pull_request" : "push",
+          head_branch: "main", repository: repo, head_repository: repo, created_at: "2026-01-01T00:00:00Z",
+          status: "completed", conclusion: "success",
+        }] }]);
+        write("jobs.json", [{ jobs: scenario === "empty" ? [] : names.filter((name) => scenario !== "missing-job" || name !== "images").map((name) => ({
+          name, status: "completed", conclusion: scenario === "failed" && name === "verify" ? "failure" : "success",
+        })) }]);
+        writeFileSync(join(dir, "git"), '#!/bin/bash\n[ "$SCENARIO" != off-main ]\n');
+        writeFileSync(join(dir, "gh"), `#!/bin/bash
+case "$*" in
+  *matching-refs*) cat "$FIXTURES/branches.json" ;;
+  *git/ref/tags/*)
+    if [ "$SCENARIO" = recheck-moved ]; then cat "$FIXTURES/moved.json"
+    elif [ "$SCENARIO" = moved ] && [ -e "$FIXTURES/seen" ]; then cat "$FIXTURES/moved.json"
+    else touch "$FIXTURES/seen"; cat "$FIXTURES/tag.json"; fi ;;
+  *actions/workflows/release-request.yml) cat "$FIXTURES/workflow.json" ;;
+  *actions/workflows/ci.yml/runs*)
+    if [ "$SCENARIO" = fetch ]; then exit 1; fi
+    cat "$FIXTURES/runs.json" ;;
+  *actions/runs/*/jobs*) cat "$FIXTURES/jobs.json" ;;
+  *) exit 1 ;;
+esac
 `);
-        chmodSync(git, 0o755);
-        chmodSync(gh, 0o755);
-        const result = spawnSync("bash", [join(import.meta.dir, "release-gate.sh")], {
-          env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, SCENARIO: scenario, GITHUB_REPOSITORY: "baklot/baklot" },
+        chmodSync(join(dir, "git"), 0o755);
+        chmodSync(join(dir, "gh"), 0o755);
+        const output = join(dir, "output");
+        const recheck = scenario.startsWith("recheck");
+        const result = spawnSync("bash", [join(import.meta.dir, "release-gate.sh"), ...(recheck ? ["recheck"] : [])], {
+          env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, FIXTURES: dir, SCENARIO: scenario,
+            GITHUB_REPOSITORY: "baklot/baklot", GITHUB_EVENT_PATH: join(dir, "event.json"), GITHUB_OUTPUT: output,
+            RELEASE_TAG: "v1.2.3", RELEASE_SHA: sha },
           encoding: "utf8",
         });
-        expect(result.status === 0).toBe(succeeds);
-        if (succeeds) expect(result.stdout).toContain("CI gate passed");
+        expect({ scenario, status: result.status, stderr: result.stderr }).toEqual({ scenario, status: succeeds ? 0 : 1, stderr: succeeds ? "" : result.stderr });
+        if (succeeds && !recheck) expect(readFileSync(output, "utf8")).toBe(`sha=${sha}\ntag=v1.2.3\n`);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
