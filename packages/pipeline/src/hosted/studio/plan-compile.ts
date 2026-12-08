@@ -112,7 +112,9 @@ export function compiledShotContract(
     for (const pointer of pointers ?? []) values[pointer] = pointerValue(sources[type], pointer);
     inherited[type] = values;
   }
-  const content: Json = { shotId: validated.value.id, authored: clone(shotContract), inherited };
+  const authored = clone(shotContract);
+  if (authored !== null && typeof authored === "object" && !Array.isArray(authored)) delete authored.design;
+  const content: Json = { shotId: validated.value.id, authored, inherited };
   return { shotId: validated.value.id, digest: studioDigest(content), content };
 }
 
