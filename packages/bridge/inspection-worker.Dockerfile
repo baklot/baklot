@@ -29,8 +29,10 @@ COPY packages ./packages
 COPY ${PACK_DIR} ./${PACK_DIR}
 COPY contracts ./contracts
 COPY scripts/pack ./scripts/pack
+COPY scripts/studio/gate-release.ts ./scripts/studio/gate-release.ts
 RUN bun install --frozen-lockfile --ignore-scripts \
-    && bun scripts/pack/link.ts "$PACK_DIR" && bun "$PACK_DIR/release.ts" --check
+    && bun scripts/pack/link.ts "$PACK_DIR" && bun "$PACK_DIR/release.ts" --check \
+    && bun scripts/pack/stage-runtime.ts "$PACK_DIR" "/runtime/$PACK_DIR"
 
 FROM oven/bun:1.4.4-slim AS decoder-root
 ARG PACK_DIR=packs/starter
@@ -51,7 +53,8 @@ COPY --from=decoder-dependencies /app/packages ./packages
 COPY contracts ./contracts
 RUN test -r contracts/studio/tools/ffmpeg.json && test -r contracts/studio/tools/ffprobe.json \
     && test -r contracts/studio/tool-commands/l-f.json
-COPY ${PACK_DIR} ./${PACK_DIR}
+COPY --from=decoder-dependencies /runtime/${PACK_DIR} ./${PACK_DIR}
+RUN bun -e 'import {loadStudioPack} from "./packages/pipeline/src/hosted/studio/pack/load.ts"; loadStudioPack()'
 COPY packages/bridge/inspection-worker ./packages/bridge/inspection-worker
 
 FROM decoder-root AS service
