@@ -53,18 +53,26 @@ runs:
       set -euo pipefail
       archive="$(mktemp "$RUNNER_TEMP/blender.XXXXXXXX.tar.xz")"
       trap 'rm -f "$archive"' EXIT
-      url='https://download.blender.org/release/Blender5.2/blender-5.2.4-linux-x64.tar.xz'
-      for attempt in {1..6}; do
-        if curl -fL --continue-at - -o "$archive" "$url"; then
-          break
-        else
-          status=$?
-        fi
-        if (( attempt == 6 )) || [[ $status != 18 && $status != 28 && $status != 56 ]]; then
-          exit "$status"
-        fi
-        echo "Blender download interrupted (curl $status); resuming from $(wc -c < "$archive") bytes."
-        sleep 5
+      primary='https://download.blender.org/release/Blender5.2/blender-5.2.4-linux-x64.tar.xz'
+      mirror='https://mirror.blender.org/release/Blender5.2/blender-5.2.4-linux-x64.tar.xz'
+      for url in "$primary" "$mirror"; do
+        for attempt in {1..6}; do
+          if response="$(curl -fL --continue-at - -o "$archive" --write-out '%{http_code}' "$url")"; then
+            break 2
+          else
+            status=$?
+          fi
+          if [[ "$url" == "$primary" && "$status" == 22 && "$response" == 403 ]]; then
+            echo 'Primary Blender download returned HTTP 403; switching to the official mirror.'
+            : > "$archive"
+            break
+          fi
+          if (( attempt == 6 )) || [[ $status != 18 && $status != 28 && $status != 56 ]]; then
+            exit "$status"
+          fi
+          echo "Blender download interrupted (curl $status); resuming from $(wc -c < "$archive") bytes."
+          sleep 5
+        done
       done
       printf '%s  %s\n' '2fd14c50987426897ba60237ee996edf2b4151f4b1a72a460ca20be58c1d2d86' "$archive" | sha256sum -c -
       sudo mkdir -p /opt/blender

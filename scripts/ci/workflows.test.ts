@@ -427,3 +427,90 @@ fi
     });
   }
 });
+
+describe("Blender acquisition", () => {
+  const action = object(Bun.YAML.parse(readFileSync(join(import.meta.dir, "../../.github/actions/linux-native-setup/action.yml"), "utf8")));
+  const steps = object(action.runs).steps as unknown[];
+  const install = object(steps.find((step) => object(step).name === "Install Blender")).run;
+  if (typeof install !== "string") throw new Error("missing Blender installation step");
+
+  for (const [scenario, status, expectedCalls, verified, installed] of [
+    ["primary", 0, ["primary 0"], true, true],
+    ["resume", 0, ["primary 0", "primary 4"], true, true],
+    ["fallback", 0, ["primary 0", "primary 4", "mirror 0"], true, true],
+    ["fallback-last", 0, ["primary 0", "primary 4", "primary 8", "primary 12", "primary 16", "primary 20", "mirror 0"], true, true],
+    ["http500", 22, ["primary 0"], false, false],
+    ["network", 6, ["primary 0"], false, false],
+    ["timeout", 28, ["primary 0", "primary 0", "primary 0", "primary 0", "primary 0", "primary 0"], false, false],
+    ["mirror403", 22, ["primary 0", "mirror 0"], false, false],
+    ["checksum", 1, ["primary 0"], true, false],
+  ] as const) {
+    test(scenario, () => {
+      const dir = mkdtempSync(join(tmpdir(), "blender-acquisition-"));
+      try {
+        const bin = join(dir, "bin");
+        mkdirSync(bin);
+        writeFileSync(join(bin, "curl"), `#!/bin/bash
+set -eu
+output= url= resume= writeout= fail=
+while (( $# )); do
+  case "$1" in
+    -fL) fail=1; shift ;;
+    --continue-at) resume="$2"; shift 2 ;;
+    -o) output="$2"; shift 2 ;;
+    --write-out) writeout="$2"; shift 2 ;;
+    https://*) url="$1"; shift ;;
+    *) exit 90 ;;
+  esac
+done
+[[ "$fail" == 1 && "$resume" == - && "$writeout" == '%{http_code}' && -n "$output" ]] || exit 91
+case "$url" in
+  https://download.blender.org/release/Blender5.2/blender-5.2.4-linux-x64.tar.xz) host=primary ;;
+  https://mirror.blender.org/release/Blender5.2/blender-5.2.4-linux-x64.tar.xz) host=mirror ;;
+  *) exit 92 ;;
+esac
+count=0
+[[ ! -f "$RUNNER_TEMP/$host.count" ]] || read -r count < "$RUNNER_TEMP/$host.count"
+count=$((count + 1))
+printf '%s\\n' "$count" > "$RUNNER_TEMP/$host.count"
+offset="$(wc -c < "$output" | tr -d '[:space:]')"
+printf '%s %s\\n' "$host" "$offset" >> "$RUNNER_TEMP/calls"
+case "$SCENARIO:$host:$count" in
+  resume:primary:1|fallback:primary:1) printf part >> "$output"; printf 200; exit 18 ;;
+  fallback:primary:2|mirror403:primary:1|mirror403:mirror:1) printf 403; exit 22 ;;
+  fallback-last:primary:[1-5]) printf part >> "$output"; printf 200; exit 18 ;;
+  fallback-last:primary:6) printf 403; exit 22 ;;
+  http500:primary:1) printf 500; exit 22 ;;
+  network:primary:1) printf 000; exit 6 ;;
+  timeout:primary:*) printf 000; exit 28 ;;
+esac
+printf archive > "$output"
+printf 200
+`);
+        writeFileSync(join(bin, "sha256sum"), `#!/bin/bash
+set -eu
+[[ "$*" == "-c -" ]] || exit 1
+read -r digest archive
+printf '%s\\n' "$digest" > "$RUNNER_TEMP/verified"
+[[ "$digest" == 2fd14c50987426897ba60237ee996edf2b4151f4b1a72a460ca20be58c1d2d86 && "$(cat "$archive")" == archive ]] || exit 1
+[[ "$SCENARIO" != checksum ]]
+`);
+        writeFileSync(join(bin, "sudo"), '#!/bin/bash\nprintf "%s\\n" "$*" >> "$RUNNER_TEMP/installed"\n');
+        writeFileSync(join(bin, "sleep"), "#!/bin/bash\nexit 0\n");
+        for (const name of ["curl", "sha256sum", "sudo", "sleep"]) chmodSync(join(bin, name), 0o755);
+        const result = spawnSync("bash", ["-c", install], {
+          encoding: "utf8",
+          timeout: 10_000,
+          env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, RUNNER_TEMP: dir, SCENARIO: scenario },
+        });
+        const calls = existsSync(join(dir, "calls")) ? readFileSync(join(dir, "calls"), "utf8").trim().split("\n") : [];
+        expect(result.status).toBe(status);
+        expect(calls).toEqual(expectedCalls);
+        expect(existsSync(join(dir, "verified"))).toBe(verified);
+        expect(existsSync(join(dir, "installed"))).toBe(installed);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+});
