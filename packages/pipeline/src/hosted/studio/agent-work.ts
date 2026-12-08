@@ -2382,6 +2382,7 @@ export interface AgentWorkTransition {
   readonly workId: string;
   readonly lease: AgentWorkLease;
   readonly runner?: AgentRunnerLease;
+  readonly authority?: (tx: StateTransaction) => Promise<void>;
 }
 
 /** Recheck the current persisted claim and its authorization before completion. */
@@ -2440,6 +2441,7 @@ export async function finishAgentWork(rt: StudioRuntime, address: StudioAddress,
 }
 export async function holdAgentWork(rt: StudioRuntime, address: StudioAddress, input: AgentWorkTransition & { readonly reason: StatusReasonCode; readonly detail: string; readonly media?: StudioAgentHoldMedia; readonly unusable?: boolean }): Promise<StudioAgentWorkRecord> {
   return rt.db.transaction(async (tx) => {
+    if (input.authority !== undefined) await input.authority(tx);
     await assertStudioWorkActive(tx, address, input.lease.workEpoch ?? null);
     if (input.runner !== undefined && (input.runner.workEpoch ?? null) !== (input.lease.workEpoch ?? null)) throw new StateConflict("stale or expired runner lease");
     const now = nowOf(rt); const [work, index, open] = await Promise.all([readAgentWork(tx, address, input.workId), readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), activeProduction(tx, address)]);
@@ -2486,6 +2488,7 @@ export async function recordConnectedAgentFailure(
 }
 export async function supersedeAgentWork(rt: StudioRuntime, address: StudioAddress, input: AgentWorkTransition): Promise<StudioAgentWorkRecord> {
   return rt.db.transaction(async (tx) => {
+    if (input.authority !== undefined) await input.authority(tx);
     await assertStudioWorkActive(tx, address, input.lease.workEpoch ?? null);
     if (input.runner !== undefined && (input.runner.workEpoch ?? null) !== (input.lease.workEpoch ?? null)) throw new StateConflict("stale or expired runner lease");
     const now = nowOf(rt); const [work, index, open] = await Promise.all([readAgentWork(tx, address, input.workId), readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId)]);
@@ -2679,6 +2682,7 @@ export async function confirmStudioEditorialHeldMake(rt: StudioRuntime, address:
 /** Persist the served manifest under the current work claim. */
 export async function recordAgentWorkSend(rt: StudioRuntime, address: StudioAddress, input: AgentWorkTransition & { readonly instructionsDigest: string; readonly context: StudioAgentContext; readonly fence?: StudioAgentInputFence }): Promise<StudioAgentWorkRecord> {
   return rt.db.transaction(async (tx) => {
+    if (input.authority !== undefined) await input.authority(tx);
     await assertStudioWorkActive(tx, address, input.lease.workEpoch ?? null);
     if (input.runner !== undefined && (input.runner.workEpoch ?? null) !== (input.lease.workEpoch ?? null)) throw new StateConflict("stale or expired runner lease");
     if (input.context.items.some((item) => item.kind === "media" || item.kind === "media-audio" || item.kind === "words" || item.kind === "no-speech" || item.kind === "no-sound" || /^strip-(?:[1-9]|1[0-9]|2[0-4])$/.test(item.kind)) && input.fence?.reviewMedia === undefined) throw new StateConflict("binding_moved");
@@ -2722,6 +2726,7 @@ export async function recordAgentWorkOperation(rt: StudioRuntime, address: Studi
 /** Release without retiring work: the account's open entry remains available to the next claimant. */
 export async function releaseAgentWorkClaim(rt: StudioRuntime, address: StudioAddress, input: AgentWorkTransition): Promise<StudioAgentWorkRecord> {
   return rt.db.transaction(async (tx) => {
+    if (input.authority !== undefined) await input.authority(tx);
     await assertStudioWorkActive(tx, address, input.lease.workEpoch ?? null);
     if (input.runner !== undefined && (input.runner.workEpoch ?? null) !== (input.lease.workEpoch ?? null)) throw new StateConflict("stale or expired runner lease");
     const now = nowOf(rt);
