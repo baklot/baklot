@@ -7,6 +7,7 @@ import { STUDIO_LIPSYNC_UNAVAILABLE, studioLipSyncHeldLines } from "../productio
 import { readStudioProductionRead } from "../production-read.ts";
 import { checkLineOf, failedWordsOf, heldLineOf, imageRefOf, notedShotsOf, dayMonthOf, stoppedOnOf, takesReelReviewSource, UNKNOWN_MAKER } from "../production-stage-support.ts";
 import { studioEscalationStartItems, studioTakesSendBackStartItems } from "../production-starts.ts";
+import { studioBoundShotStarts } from "../shot-starts.ts";
 import { studioShotContractRows, studioShotReviewWords, studioTriesLine } from "../production-words.ts";
 import { studioPlayerMade, type StudioReviewRuntime } from "../review-media.ts";
 import { studioNothingMade, type StudioBlock, type StudioShotDetail, type StudioStageMade } from "../stage-view.ts";
@@ -54,11 +55,13 @@ async function starts(ctx: StudioStartsContext, call: "accept" | "send_back" | "
   if (call === "accept") return [];
   if (call === "send_back") {
     const noted = await notedShotsOf(ctx, "shot-review");
-    return studioTakesSendBackStartItems({ shots: read.shots.map((item) => ({ shot: item.shot, noted: noted.has(item.shot.id) })) });
+    return studioTakesSendBackStartItems({ shots: read.shots.map((item) => ({ shot: item.shot, noted: noted.has(item.shot.id), planned: noted.has(item.shot.id) ? studioBoundShotStarts(read, item.shot.id, { takeAttempts: 1 }) : undefined })) });
   }
   const owed = read.shots.find((item) => item.attempts?.escalation.required === true);
   if (owed === undefined || choice === null) return [];
-  return studioEscalationStartItems({ shot: owed.shot, context: owed.attempts!.escalation.stage ?? "take", model: !Object.hasOwn(FIXED_CHOICES, choice) });
+  const model = !Object.hasOwn(FIXED_CHOICES, choice);
+  return studioEscalationStartItems({ shot: owed.shot, context: owed.attempts!.escalation.stage ?? "take", model,
+    planned: model && owed.shot.stillSource === "generated" ? studioBoundShotStarts(read, owed.shot.id, { stillAttemptsRemaining: 2, takeAttempts: 2 }) : undefined });
 }
 
 export const stage: StudioStageModule = {

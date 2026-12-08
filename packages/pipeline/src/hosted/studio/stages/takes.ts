@@ -7,6 +7,7 @@ import { readStudioProductionRead, type StudioProductionShotRead } from "../prod
 import { studioLipSyncHeldLines } from "../production-audio-read.ts";
 import { failedWordsOf, heldLineOf, notedShotsOf, routeHoldLineOf, saysOf, takeNumberOf, takesReelReviewSource, UNKNOWN_MAKER } from "../production-stage-support.ts";
 import { studioTakesAcceptStartItems, studioTakesSendBackStartItems } from "../production-starts.ts";
+import { studioBoundShotStarts } from "../shot-starts.ts";
 import { studioStartsOnStillWords, studioTakeMadeWithWords, studioTakeStateWords } from "../production-words.ts";
 import { studioPlayerMade, type StudioReviewRuntime } from "../review-media.ts";
 import { generationNames, studioNothingMade, type StudioBlock, type StudioStageMade } from "../stage-view.ts";
@@ -96,7 +97,7 @@ async function starts(ctx: StudioStartsContext, call: "accept" | "send_back" | "
     return studioTakesAcceptStartItems({ agentReviews, shots: read.shots.map((item) => ({ shot: item.shot, hasTake: item.take.ok })) });
   }
   const noted = await notedShotsOf(ctx, "takes");
-  return studioTakesSendBackStartItems({ shots: read.shots.map((item) => ({ shot: item.shot, noted: noted.has(item.shot.id) })) });
+  return studioTakesSendBackStartItems({ shots: read.shots.map((item) => ({ shot: item.shot, noted: noted.has(item.shot.id), planned: noted.has(item.shot.id) ? studioBoundShotStarts(read, item.shot.id, { takeAttempts: 1 }) : undefined })) });
 }
 
 export const stage: StudioStageModule = {

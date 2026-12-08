@@ -8,7 +8,7 @@ import { ledgerAmounts } from "../operation-ledger.ts";
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { hostedActionOperationIndexPath, hostedOperationAdmissionPath, hostedOperationId, hostedOperationPath, readActionOperationIndexInTransaction, type ActionOperationIndex, type OperationAdmission, type ProviderOperation } from "../operation-state.ts";
 import { assertStateMutationBudget, canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
-import { assertPerson, assembleContext, currentOf, fillProposal, interpretOnce, loadStudioChangeReads, manifestOf, StudioChangeRefused, targetAt, unanswered, validateProposal, withInheritedRefusal } from "./change.ts";
+import { assertPerson, assembleContext, currentOf, fillProposal, interpretOnce, loadStudioChangeReads, manifestOf, StudioChangeRefused, targetAt, unanswered, validateProposal, validateShotDesignProposal, withInheritedRefusal } from "./change.ts";
 import { readStudioChangeAnswer, studioChangeAnswerProposal, type StudioChangeAnswer } from "./change-answer.ts";
 import { readStudioChangeSendIndex, STUDIO_CHANGE_SEND_INDEX_FORMAT, writeStudioChangeSendIndex } from "./change-send-index.ts";
 import { studioArtifactPointerPath, studioChangeSendPath, studioDigest, studioProposalPath, type StudioChangeSendMarker, type StudioChangeSentResult, type StudioInterpretation, type StudioInterpretationQuote, type StudioPerson, type StudioProposalRecord } from "./contract.ts";
@@ -500,7 +500,7 @@ async function quoteChange(rt: StudioRuntime, address: StudioAddress, input: Quo
   text: input.text, author: input.person, createdAt
  });
  if (!checked.valid) throw new StudioChangeRefused("unsupported", "the change request does not validate");
- const context = await assembleContext(rt.db, address, target, rt.interpreter.contextLimitBytes);
+ const context = await assembleContext(rt.db, address, target, rt.interpreter.contextLimitBytes, rt);
  await rt.db.transaction(async (tx) => {
   await assertStudioWorkActive(tx, address, workFence.epoch);
   if (fence !== undefined) {
@@ -659,8 +659,9 @@ async function recoverClaimedChange(rt: StudioRuntime, address: StudioAddress, r
   if (filled === null) throw new StateValueIntegrityError("saved change answer is not a typed proposal");
   proposal = filled;
   const reads = await loadStudioChangeReads(rt.db, address);
-  validation = await withInheritedRefusal(rt.db, address, target, proposal, current.content,
+  const scoped = await withInheritedRefusal(rt.db, address, target, proposal, current.content,
    validateProposal(proposal, target.scope, current.content, reads));
+  validation = await validateShotDesignProposal(rt, address, target.scope, current.content, proposal, context.items, scoped);
  }
  return recordSentProposal(rt, address, record, claim.claimId, claim.workEpoch, target, { proposal, context, validation, operationIds });
 }
@@ -680,7 +681,7 @@ async function sendClaimedChange(rt: StudioRuntime, address: StudioAddress, inpu
   context = { items: [], digest };
   validation = { ok: false, refusal: cause };
  } else {
-  const assembled = await assembleContext(rt.db, address, target, rt.interpreter.contextLimitBytes);
+  const assembled = await assembleContext(rt.db, address, target, rt.interpreter.contextLimitBytes, rt);
   await assertStudioWorkActive(rt.db, address, workEpoch);
   const interpreted = await interpretOnce(rt.interpreter, {
    address, stationId: record.stageId, person: input.person,
@@ -752,8 +753,9 @@ async function sendClaimedChange(rt: StudioRuntime, address: StudioAddress, inpu
     validation = { ok: false, refusal: cause };
    } else {
     proposal = filled;
-    validation = await withInheritedRefusal(rt.db, address, target, proposal, currentAfter.content,
+    const scoped = await withInheritedRefusal(rt.db, address, target, proposal, currentAfter.content,
      validateProposal(proposal, target.scope, currentAfter.content, reads));
+    validation = await validateShotDesignProposal(rt, address, target.scope, currentAfter.content, proposal, context.items, scoped);
    }
   }
  }

@@ -13,6 +13,8 @@ import { agentCandidateHeadPath, agentCandidatePath, agentWorkPath } from "../..
 import { readStudioShotAcceptance } from "../../src/hosted/studio/shot-acceptance.ts";
 import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
+import type { StateDatabase, StateTransaction } from "../../src/hosted/production-state.ts";
+import { studioRecordingsThrough } from "../../src/hosted/studio/audio/recording-gate.ts";
 import { studioDigest } from "../../src/hosted/studio/contract.ts";
 import { studioAfterChange } from "../../src/hosted/studio/change.ts";
 import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
@@ -103,6 +105,7 @@ describe("shot design offers", () => {
   });
   const view = await readStudioAgentCandidateView(rt, ADDRESS, { person: owner, candidateId: candidate.candidateId });
   const actions = await world.db.listActions(ACCOUNT, ADDRESS.productionId);
+  const authorityBefore = [...world.db.exportDocuments()].filter(([path]) => path.includes("/callBudgets/") || path.includes("/studyRequests/"));
   const settingsPath = operationClassSettingsPath(ACCOUNT);
   const oldSettings = await world.db.get(settingsPath);
   await setOperationCaps(world.db, { "shot-still": 777777 }, 91);
@@ -110,6 +113,26 @@ describe("shot design offers", () => {
   expect((await readStudioArtifact(world.db, { ...ADDRESS, artifactId: baseRef.artifactId }))?.revision.revision).toBe(baseRef.revision);
   expect(await readStudioShotAcceptance(world.db, ADDRESS, candidate.candidateId)).toBeNull();
   expect(await world.db.listActions(ACCOUNT, ADDRESS.productionId)).toEqual(actions);
+  await world.db.transaction(async (tx) => { if (oldSettings === null) tx.delete(settingsPath); else tx.set(settingsPath, oldSettings); });
+  let raced = false;
+  const racingDb: StateDatabase = {
+   get: world.db.get.bind(world.db), listActions: world.db.listActions.bind(world.db),
+   async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
+    const caller = new Error().stack?.split("\n")[2] ?? "";
+    if (!raced && caller.includes("acceptStudioAgentCandidate")) {
+     raced = true;
+     await setOperationCaps(world.db, { "shot-still": 888888 }, 92);
+    }
+    return world.db.transaction(body);
+   },
+  };
+  studioRecordingsThrough(racingDb, world.db);
+  await expect(acceptStudioAgentCandidate({ ...rt, db: racingDb }, ADDRESS, { person: owner, candidateId: candidate.candidateId, viewDigest: view.viewDigest, ...(view.shotQuote?.startsDigest ? { confirmedStartsDigest: view.shotQuote.startsDigest } : {}) })).rejects.toMatchObject({ code: "price_changed" });
+  expect(raced).toBe(true);
+  expect((await readStudioArtifact(world.db, { ...ADDRESS, artifactId: baseRef.artifactId }))?.revision.revision).toBe(baseRef.revision);
+  expect(await readStudioShotAcceptance(world.db, ADDRESS, candidate.candidateId)).toBeNull();
+  expect(await world.db.listActions(ACCOUNT, ADDRESS.productionId)).toEqual(actions);
+  expect([...world.db.exportDocuments()].filter(([path]) => path.includes("/callBudgets/") || path.includes("/studyRequests/"))).toEqual(authorityBefore);
   await world.db.transaction(async (tx) => { if (oldSettings === null) tx.delete(settingsPath); else tx.set(settingsPath, oldSettings); });
   await acceptStudioAgentCandidate(rt, ADDRESS, { person: owner, candidateId: candidate.candidateId, viewDigest: view.viewDigest, ...(view.shotQuote?.startsDigest ? { confirmedStartsDigest: view.shotQuote.startsDigest } : {}) });
   const pending = await readStudioShotAcceptance(world.db, ADDRESS, candidate.candidateId);

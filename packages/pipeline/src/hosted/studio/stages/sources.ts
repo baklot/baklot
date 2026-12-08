@@ -12,6 +12,7 @@ import { dayMonthOf, failedWordsOf, heldLineOf, imageRefOf, notedShotsOf, openSt
 import { studioRetryOffer } from "../production-authority.ts";
 // production-price reaches the stage view and the starts, which load the stage modules: it is loaded where it is used.
 import { studioSourcesStartItems } from "../production-starts.ts";
+import { studioBoundShotStarts } from "../shot-starts.ts";
 import { studioShotContractRows, studioStillCardWords, studioStillSourceWords, studioStillsLine, studioTriesLine } from "../production-words.ts";
 import { studioNothingMade, type StudioBlock, type StudioStageMade, type StudioStillCard } from "../stage-view.ts";
 import { genericStage, type StudioStageContext, type StudioStageModule, type StudioStartsContext, type StudioStartsItem } from "./generic.ts";
@@ -105,9 +106,11 @@ async function starts(ctx: StudioStartsContext, call: "accept" | "send_back" | "
   const shots = read.shots.filter((item) => round.shotIds.includes(item.shot.id)).map((item) => {
     const note = noted.get(item.shot.id);
     const left = (item.attempts?.still.budget ?? read.view.state.policy.stillAttemptBudget) - (item.attempts?.still.used ?? 0) - (note === undefined ? 0 : 1);
+    const hasPassedTake = item.take.ok && item.take.current && item.gates.technical === "passed";
     return {
-      shot: item.shot, hasPassedTake: item.take.ok && item.take.current && item.gates.technical === "passed",
+      shot: item.shot, hasPassedTake,
       stillAttemptsRemaining: Math.max(0, left), note: note === undefined ? null : note === "region" ? "region" as const : "still" as const,
+      planned: (note === undefined ? !hasPassedTake : left > 0) ? studioBoundShotStarts(read, item.shot.id, { stillAttemptsRemaining: Math.max(0, left) }) : undefined,
     };
   });
   return studioSourcesStartItems({ call, shots });

@@ -8,7 +8,7 @@ import type { ShotContract } from "../../../../core/src/studio/documents/shot-co
 import { studioShotElementSchema, type StudioShotElement } from "../../../../core/src/studio/shot-element.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import { loadProviderCatalog } from "../provider-catalog.ts";
-import { StateConflict, type StateDatabase } from "../production-state.ts";
+import { StateConflict, type Json, type StateDatabase } from "../production-state.ts";
 import { studioClassReadiness } from "./class-readiness.ts";
 import { studioDigest, STUDIO_VIDEO_ATTEMPT_BUDGET, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress, StudioReader } from "./controller-core.ts";
@@ -159,17 +159,37 @@ export async function studioShotElementOffer(rt: StudioRuntime, address: StudioA
  return { digest: studioDigest({ registry: registry.digest, policy, priceFence, catalog: catalog.entries, elements }), elements };
 }
 
+/** The exact offer and parameter schemas an authoring or Change interpreter receives. */
+export async function studioShotElementContext(rt: StudioRuntime, address: StudioAddress, reader: StudioReader = rt.db): Promise<{ readonly digest: string; readonly value: Json }> {
+ const offer = await studioShotElementOffer(rt, address, reader);
+ const registry = loadStudioShotElementRegistry();
+ const value = {
+  digest: offer.digest,
+  elements: registry.elements.map((element) => ({
+   id: element.id, name: element.name, sentence: element.sentence, fixed: element.fixed, pick: element.pick,
+   parameters: registry.params[element.id]?.schema ?? null,
+   offer: offer.elements.find((item) => item.id === element.id),
+  })),
+ };
+ return { digest: offer.digest, value: value as Json };
+}
+
+export type StudioShotStartItem = StudioCeilingItem & { readonly element: string };
+
 /** The one enumerator for per-shot forecast items and the acts that start those items. */
-export function studioShotElementStartItems(shot: ShotContract, registry: StudioShotElementRegistry, policy: Pick<StudioPolicySnapshot, "stillAttemptBudget">, fps: number): readonly (StudioCeilingItem & { readonly element: string })[] {
- if (!Number.isSafeInteger(fps) || fps < 1 || !Number.isSafeInteger(policy.stillAttemptBudget) || policy.stillAttemptBudget < 1) throw new StateConflict("invalid shot forecast policy");
+export function studioShotElementStartItems(shot: ShotContract, registry: StudioShotElementRegistry, policy: Pick<StudioPolicySnapshot, "stillAttemptBudget">, fps: number, options: { readonly stillAttemptsRemaining?: number; readonly takeAttempts?: number } = {}): readonly StudioShotStartItem[] {
+ const stillAttempts = options.stillAttemptsRemaining ?? policy.stillAttemptBudget;
+ const takeAttempts = options.takeAttempts ?? STUDIO_VIDEO_ATTEMPT_BUDGET;
+ if (!Number.isSafeInteger(fps) || fps < 1 || !Number.isSafeInteger(policy.stillAttemptBudget) || policy.stillAttemptBudget < 1
+  || !Number.isSafeInteger(stillAttempts) || stillAttempts < 0 || !Number.isSafeInteger(takeAttempts) || takeAttempts < 1) throw new StateConflict("invalid shot forecast policy");
  const selected = new Set(["sketch", "still", ...(shot.design?.elements.map((item) => item.element) ?? [])]);
  const items = registry.elements.filter((element) => selected.has(element.id)).flatMap((element) => element.work.flatMap((work) => {
-  if (work.operationClass === null || (element.id === "still" && shot.performance.source.kind !== "generated") || (element.id === "sketch" && shot.prohibitions.some((item) => item.kind === "generated_imagery"))) return [];
+  if (work.operationClass === null || (work.attempts === "still-budget" && stillAttempts === 0) || (element.id === "still" && shot.performance.source.kind !== "generated") || (element.id === "sketch" && shot.prohibitions.some((item) => item.kind === "generated_imagery"))) return [];
   return [{ element: element.id, stageId: work.stage, operationClass: work.operationClass, subject: shot.id,
    quantity: work.quantity === "one" ? 1 : Math.ceil((shot.targetFrames + 2 * shot.handleFrames) / fps),
-   attempts: work.attempts === "still-budget" ? policy.stillAttemptBudget : work.attempts === "video-budget" ? STUDIO_VIDEO_ATTEMPT_BUDGET : work.attempts }];
+   attempts: work.attempts === "still-budget" ? stillAttempts : work.attempts === "video-budget" ? takeAttempts : work.attempts }];
  }));
- if (shot.performance.source.kind === "generated") items.push({ element: "take", stageId: "takes", operationClass: "shot-video", subject: shot.id, quantity: Math.ceil((shot.targetFrames + 2 * shot.handleFrames) / fps), attempts: STUDIO_VIDEO_ATTEMPT_BUDGET });
+ if (shot.performance.source.kind === "generated") items.push({ element: "take", stageId: "takes", operationClass: "shot-video", subject: shot.id, quantity: Math.ceil((shot.targetFrames + 2 * shot.handleFrames) / fps), attempts: takeAttempts });
  return items;
 }
 

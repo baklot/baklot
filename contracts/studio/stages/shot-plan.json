@@ -38,6 +38,8 @@
       "/performance",
       "/targetFrames",
       "/prohibitions/-",
+      "/design",
+      "/design/elements",
       "/design/elements/-",
       "/design/elements/*"
     ],

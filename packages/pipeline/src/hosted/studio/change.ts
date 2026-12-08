@@ -31,6 +31,9 @@ import { effectiveStudioArtifacts, loadStudioLayers, readStudioEffectiveDocument
 import { compileStudioPlan } from "./plan-compile.ts";
 import { readStudioPlacement } from "./projects.ts";
 import { studioInstrumentCost } from "./control-standing.ts";
+import { checkShotDesign, loadStudioShotElementRegistry, studioShotElementContext, studioShotElementOffer } from "./shot-elements.ts";
+import { validateShotContract, type ShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
+import { validateConstraints } from "../../../../core/src/studio/documents/constraints.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_PROPOSAL_DECISION_FORMAT, STUDIO_PROPOSAL_FORMAT } from "./kind.ts";
@@ -530,6 +533,29 @@ export function validateProposal(proposal: ChangeProposal, scope: StudioChangeSc
  return found === null ? { ok: true } : { ok: false, refusal: found };
 }
 
+/** Validate Change's offered elements before presenting a proposal, and again at acceptance. */
+export async function validateShotDesignProposal(rt: StudioRuntime, address: StudioAddress, scope: StudioChangeScope, current: Json, proposal: ChangeProposal, context: readonly { readonly kind: string; readonly id: string; readonly digest: string }[], validation: Validation): Promise<Validation> {
+ if (!validation.ok || scope.artifactType !== "shot-contract" || proposal.status === "refused" || proposal.status === "expired") return validation;
+ const variants = proposal.status === "needs_clarification" ? proposal.clarification?.readings.map((reading) => reading.operations) ?? [] : [proposal.operations];
+ const material = context.find((item) => item.kind === "elements" && item.id === "shot-design");
+ if (material === undefined) {
+  const touched = variants.some((operations) => operations.some((op) => op.path === "/design" || op.path.startsWith("/design/") || op.from === "/design" || op.from?.startsWith("/design/")));
+  return touched ? { ok: false, refusal: refusal("expired", "the shot design offer was not shown") } : validation;
+ }
+ const [offer, constraintsArtifact] = await Promise.all([studioShotElementOffer(rt, address), readStudioArtifact(rt.db, { ...address, artifactId: "constraints" })]);
+ if (offer.digest !== material.digest) return { ok: false, refusal: refusal("expired", "the shot design offer changed") };
+ const constraints = validateConstraints(constraintsArtifact?.content);
+ if (!constraints.valid) return { ok: false, refusal: refusal("missing_requirements", "the shot constraints are unavailable") };
+ const registry = loadStudioShotElementRegistry();
+ for (const operations of variants) {
+  const shot = validateShotContract(applyOperations(current, operations));
+  if (!shot.valid) return { ok: false, refusal: refusal("unsupported", "the shot contract is invalid") };
+  const failure = checkShotDesign(shot.value, registry, offer, constraints.value.prohibitions)[0];
+  if (failure) return { ok: false, refusal: refusal("missing_requirements", failure.line) };
+ }
+ return validation;
+}
+
 /** The operations a proposal would apply, given the reading the person picked. Null when none applies. */
 function chosenOperations(proposal: ChangeProposal, readingId: string | undefined): readonly ChangeOperation[] | null {
  if (proposal.status === "needs_clarification") {
@@ -674,7 +700,7 @@ export async function withInheritedRefusal(db: StateDatabase, address: StudioAdd
 }
 
 
-export async function assembleContext(db: StateDatabase, address: StudioAddress, target: Target, limit: number): Promise<StudioChangeContext> {
+export async function assembleContext(db: StateDatabase, address: StudioAddress, target: Target, limit: number, rt?: StudioRuntime): Promise<StudioChangeContext> {
  const artifacts = await loadStudioArtifacts(db, address);
  const series = target.scope.context.some((id) => id.startsWith("series:"))
   ? (await loadStudioBindingState(db, address)).series : null;
@@ -715,8 +741,13 @@ export async function assembleContext(db: StateDatabase, address: StudioAddress,
   const beatIds: Json = [...beatIdsOf(beats?.content ?? null)].sort();
   items.push({ kind: "beats", id: beats?.artifactId ?? "beats", digest: studioDigest(beatIds), value: beatIds });
  }
+ if (target.scope.context.includes("shot-elements")) {
+  if (rt === undefined || rt.db !== db) throw new StateValueIntegrityError("shot design context requires its runtime");
+  const offer = await studioShotElementContext(rt, address);
+  items.push({ kind: "elements", id: "shot-design", digest: offer.digest, value: offer.value });
+ }
  for (const id of target.scope.context) {
-  if (id === "constraints" || id === "beats") continue;
+  if (id === "constraints" || id === "beats" || id === "shot-elements") continue;
   if (id.startsWith("series:")) {
    const artifactId = id.slice("series:".length);
    const artifact = series?.artifacts.get(artifactId);
@@ -845,7 +876,7 @@ export async function requestStudioChange(rt: StudioRuntime, address: StudioAddr
   return { kind: "proposal", proposalId };
  }
 
- const context = await assembleContext(rt.db, address, target, interpreter.contextLimitBytes);
+ const context = await assembleContext(rt.db, address, target, interpreter.contextLimitBytes, rt);
  const ask = (): Promise<StudioInterpretation> => interpretOnce(interpreter, { address, stationId: target.scope.stageId, person: input.person, request, context, workEpoch: workFence.epoch });
  const operationIds: string[] = [];
 
@@ -876,8 +907,9 @@ export async function requestStudioChange(rt: StudioRuntime, address: StudioAddr
   }, workFence.epoch);
   return { kind: "proposal", proposalId };
  }
- const validation = await withInheritedRefusal(rt.db, address, target, proposal, current?.content ?? target.content,
+ const scoped = await withInheritedRefusal(rt.db, address, target, proposal, current?.content ?? target.content,
   validateProposal(proposal, target.scope, current?.content ?? target.content, reads));
+ const validation = await validateShotDesignProposal(rt, address, target.scope, current?.content ?? target.content, proposal, context.items, scoped);
  const proposalId = await writeProposal(rt.db, address, {
   request,
   proposal,
@@ -1176,6 +1208,14 @@ function proposalAcceptedAct(record: StudioProposalRecord, type: ArtifactType, r
   : { kind: "version", stageId, artifactId: record.request.target.artifactId, revision };
 }
 
+type ShotChangeFence = { readonly offerDigest: string; readonly shot: ShotContract; readonly prohibitions: readonly { readonly kind: string }[] };
+async function assertShotChangeFence(rt: StudioRuntime, address: StudioAddress, reader: Pick<StateTransaction, "get">, fence: ShotChangeFence): Promise<void> {
+ const offer = await studioShotElementOffer(rt, address, reader);
+ if (offer.digest !== fence.offerDigest) throw new StudioChangeRefused("expired", "the shot design offer changed");
+ const failure = checkShotDesign(fence.shot, loadStudioShotElementRegistry(), offer, fence.prohibitions)[0];
+ if (failure) throw new StudioChangeRefused("missing_requirements", failure.line);
+}
+
 /** Accept the revision, decision marker and original continuation in one transaction. */
 export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAddress, input: DecideStudioProposalInput): Promise<{ readonly revision: number }> {
  assertPerson(address, input.person);
@@ -1250,6 +1290,20 @@ export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAdd
  const refused = refuseOperations(scope, operations, current.content, await loadStudioChangeReads(rt.db, address));
  if (refused !== null) throw new StudioChangeRefused(refused.code, refused.detail);
  const content = applyOperations(current.content, operations);
+ let shotFence: ShotChangeFence | null = null;
+ if (current.type === "shot-contract") {
+  const material = record.context.items.find((item) => item.kind === "elements" && item.id === "shot-design");
+  const touchesDesign = operations.some((op) => op.path === "/design" || op.path.startsWith("/design/") || op.from === "/design" || op.from?.startsWith("/design/"));
+  if (material === undefined && touchesDesign) throw new StudioChangeRefused("expired", "the shot design offer was not shown");
+  if (material !== undefined) {
+   const shot = validateShotContract(content);
+   const constraintsArtifact = await readStudioArtifact(rt.db, { ...address, artifactId: "constraints" });
+   const constraints = validateConstraints(constraintsArtifact?.content);
+   if (!shot.valid || !constraints.valid) throw new StudioChangeRefused("missing_requirements", "the shot or its constraints are unavailable");
+   shotFence = { offerDigest: material.digest, shot: shot.value, prohibitions: constraints.value.prohibitions };
+   await assertShotChangeFence(rt, address, rt.db, shotFence);
+  }
+ }
  const fencedDb: StateDatabase = {
   get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
   transaction: (body) => rt.db.transaction(async (tx) => {
@@ -1286,6 +1340,7 @@ export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAdd
     || canonicalStateJson(currentCommission) !== canonicalStateJson(commission)) {
     throw new StudioChangeRefused("expired", "the documents used to check this change have changed");
    }
+   if (shotFence !== null) await assertShotChangeFence(rt, address, tx, shotFence);
    const now = nowOf(clock);
    const revision = await prepareStudioArtifactRevision(tx, prepared, iso(now), workFence.epoch);
    await assertStudioLayerRefusalsCurrent(tx, layerFences);

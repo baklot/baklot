@@ -8,6 +8,7 @@ import { OPERATION_CLASSES } from "../../../../core/src/operation-classes.ts";
 import type { CreativeStation } from "../../../../core/src/studio/common.ts";
 import { productionMedium } from "./commission-store.ts";
 import { studioFirstStillStartItems } from "./production-starts.ts";
+import { studioBoundShotStarts } from "./shot-starts.ts";
 import { readStudioProductionRead, type StudioProductionRead } from "./production-read.ts";
 import { studioStageModuleFor } from "./stages/modules.ts";
 import type { StudioStartsContext, StudioStartsItem } from "./stages/generic.ts";
@@ -39,7 +40,9 @@ export async function studioFirstStillCallItems(ctx: StudioStartsContext, stageI
     shots: read.shots.map((item) => {
       const attempts = item.attempts?.still;
       const left = (attempts?.budget ?? budget) - (attempts?.used ?? 0);
-      return { shot: item.shot, approvedStill: item.approvedStill !== null && "artifactId" in item.approvedStill, stillAttemptsRemaining: Math.max(0, left) };
+      const approvedStill = item.approvedStill !== null && "artifactId" in item.approvedStill;
+      return { shot: item.shot, approvedStill, stillAttemptsRemaining: Math.max(0, left),
+        planned: approvedStill || left <= 0 ? undefined : studioBoundShotStarts(read, item.shot.id, { stillAttemptsRemaining: left }) };
     }),
   });
 }
