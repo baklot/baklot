@@ -328,6 +328,22 @@ function prepareInvitationAdmission(email: string, accountId: string) {
   };
 }
 
+/** Archive and Restore may change admission for every live invitee, including by introducing an ambiguous match. */
+export async function prepareStudioProductionAdmissions(reader: StateTransaction, address: StudioAddress): Promise<(staged: StateTransaction) => Promise<void>> {
+  const subjects = new Map<string, string>();
+  for (const invitation of await readStudioInvitationRecords(reader, address)) {
+    if (invitation.withdrawn) continue;
+    const previous = subjects.get(invitation.accountId);
+    if (previous !== undefined && previous !== invitation.email) throw new StudioInvitationRefused("not_found");
+    subjects.set(invitation.accountId, invitation.email);
+  }
+  const finishers = [];
+  for (const [accountId, email] of subjects) finishers.push(await prepareInvitationAdmission(email, accountId)(reader));
+  return async (staged) => {
+    for (const finish of finishers) await finish(staged);
+  };
+}
+
 function invitationClock(rt: Pick<StudioRuntime, "clock">): { readonly now: number; readonly at: string } {
   const now = (rt.clock ?? Date.now)();
   if (!Number.isSafeInteger(now) || now < 0 || !Number.isFinite(new Date(now).getTime())) throw new Error("invalid server clock");

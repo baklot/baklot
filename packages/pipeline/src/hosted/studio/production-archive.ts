@@ -4,7 +4,9 @@ import { validateBrief } from "../../../../core/src/studio/documents/brief.ts";
 import { productionBudgetPath, type Budget } from "../budget-state.ts";
 import { hostedActionOperationIndexPath, operationInputDigest, readActionOperationIndexInTransaction, type ActionOperationIndex } from "../operation-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
-import { assertStateMutationBudget, STATE_MUTATION_MAX_DOCUMENTS, StateValueIntegrityError } from "../state-values.ts";
+import { assertStateMutationBudget, bufferedTransaction, STATE_MUTATION_MAX_DOCUMENTS, StateValueIntegrityError } from "../state-values.ts";
+import { requiresStrictAdmission } from "./admission-reader.ts";
+import { prepareStudioProductionAdmissions } from "./invitations.ts";
 import { agentDispatchBlocksArchive } from "./agent-dispatch.ts";
 import { readAgentWork, readAgentWorkIndex } from "./agent-records.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
@@ -262,7 +264,10 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
     if (before !== null && before.id === address.productionId && act === "archive" && isImportedState(before.state)) return setImportedArchived(rt, address, person, ownerFence);
     if (before === null || before.id !== address.productionId) throw new StudioArchiveRefused("not_found");
     const actions = await rt.db.listActions(hostedAccountKey(address.accountId), address.productionId);
-    const result = await rt.db.transaction(async (tx): Promise<"changed" | "unchanged" | "moved" | "cleanup" | { reviewBusy: true; epoch: string | null; launchUnresolved: boolean; launches: readonly string[] } | { recover: readonly string[]; epoch: string | null }> => {
+    const result = await rt.db.transaction(async (raw) => {
+      const buffered = act === "archive" && requiresStrictAdmission(raw) ? bufferedTransaction(raw) : undefined;
+      const tx = buffered?.tx ?? raw;
+      const outcome = await (async (): Promise<"changed" | "unchanged" | "moved" | "cleanup" | { reviewBusy: true; epoch: string | null; launchUnresolved: boolean; launches: readonly string[] } | { recover: readonly string[]; epoch: string | null }> => {
       if (ownerFence !== undefined && !await ownerFence(tx)) throw new StudioArchiveRefused("not_found");
       const [index, archived, production, verifiedArchiveCoverage, fence] = await Promise.all([
         tx.get<unknown>(studioIndexPath(address.accountId)), readStudioArchived(tx, address.accountId), tx.get<Production>(productionPath),
@@ -423,6 +428,7 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
         throw error;
       });
       const discoveryRelease = noticesCancelled.any && !keptByWork ? await prepareStudioOpenWorkRelease(tx, address, { epoch: fence.epoch, requireActive: false, ignoreNotices: true }) : null;
+      const finishAdmission = requiresStrictAdmission(tx) ? await prepareStudioProductionAdmissions(tx, address) : undefined;
       const at = new Date(now).toISOString();
       const holdId = randomUUID();
       const hold: StudioResumeHold = {
@@ -443,7 +449,11 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
       tx.set(studioResumeHoldPath(address), hold);
       tx.set(studioArchivedPath(address.accountId), document);
       tx.create(eventPath, event);
+      if (finishAdmission !== undefined) await finishAdmission(tx);
       return "changed";
+      })();
+      buffered?.flush(raw);
+      return outcome;
     });
     if (typeof result === "object" && "reviewBusy" in result) {
       if (rt.media !== undefined) {
@@ -486,7 +496,10 @@ async function holdStudioProduction(rt: StudioRuntime, address: StudioAddress, p
 export async function restoreStudioProduction(rt: StudioRuntime, address: StudioAddress, person: StudioPerson, ownerFence?: StudioOwnerFence): Promise<{ readonly changed: boolean }> {
   owner(address.accountId, person);
   if (ownerFence !== undefined && typeof ownerFence !== "function") throw new StateConflict("invalid restore owner fence");
-  const changed = await rt.db.transaction(async (tx) => {
+  const changed = await rt.db.transaction(async (raw) => {
+    const buffered = requiresStrictAdmission(raw) ? bufferedTransaction(raw) : undefined;
+    const tx = buffered?.tx ?? raw;
+    const outcome = await (async () => {
     if (ownerFence !== undefined && !await ownerFence(tx)) throw new StudioArchiveRefused("not_found");
     const [index, archived, production] = await Promise.all([
       tx.get<unknown>(studioIndexPath(address.accountId)), readStudioArchived(tx, address.accountId),
@@ -523,11 +536,16 @@ export async function restoreStudioProduction(rt: StudioRuntime, address: Studio
     next.delete(address.productionId);
     const document = archiveDocument(next);
     const event = { format: "studio-archive-act-v1", act: "restore", at: new Date(now).toISOString(), by: person, holdId } as const;
+    const finishAdmission = requiresStrictAdmission(tx) ? await prepareStudioProductionAdmissions(tx, address) : undefined;
     assertStateMutationBudget([document, event, ...(compatibilityHold === null ? [] : [compatibilityHold])]);
     if (compatibilityHold !== null) tx.set(studioResumeHoldPath(address), compatibilityHold);
     tx.set(studioArchivedPath(address.accountId), document);
     tx.create(eventPath, event);
+    if (finishAdmission !== undefined) await finishAdmission(tx);
     return true;
+    })();
+    buffered?.flush(raw);
+    return outcome;
   });
   return { changed };
 }

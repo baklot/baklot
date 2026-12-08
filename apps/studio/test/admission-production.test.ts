@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { StateValueIntegrityError } from "../../../packages/pipeline/src/hosted/state-values.ts";
 import { seedStarterFixture } from "../../../packages/pipeline/test/studio/fixtures/starter-production.ts";
+import { TEST_READINESS } from "../proof/archive-readiness-fixture.ts";
+import { studioChangeSendReadinessPath } from "../../../packages/pipeline/src/hosted/studio/change-send-index.ts";
 import { studioRuntimeOf } from "../server/app.ts";
 import { readIdentity } from "../server/identity.ts";
 import { sessionPath } from "../server/session.ts";
@@ -70,6 +72,47 @@ describe("owner admission on mounted production routes", () => {
       expect((await withdraw(secondOwner, second, secondInvite)).status).toBe(200);
       expect((await db.get<{ admissionGeneration: number }>(`studioAccounts/${accountId}`))?.admissionGeneration).toBe(2);
       await invite(firstOwner, first);
+      expect((await request(port, member, "GET", "/auth/session")).status).toBe(401);
+      const fresh = await signIn(deps, accountId, { listed: false });
+      expect((await request(port, fresh, "GET", "/auth/session")).status).toBe(200);
+    });
+  });
+
+  test("archiving the last invited production ends a dormant session after restore", async () => {
+    const db = new MemoryStateDatabase();
+    const deps = testDeps({ db, databaseUid: UID, testOnlySimulatedHoldWriterCutover: async () => true });
+    const firstOwner = await signIn(deps, ACCOUNT);
+    const secondOwner = await signIn(deps, OTHER_ACCOUNT);
+    await db.transaction(async (tx) => { tx.create(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([OWNER_EMAIL, OTHER_EMAIL])); });
+    await withServer(deps, [], async (port) => {
+      const make = async (session: SignedIn, token: string) => {
+        const response = await request(port, session, "POST", "/api/studio/productions", commissionBody(token, token));
+        expect(response.status).toBe(200);
+        return fieldOf(parse(response), "productionId");
+      };
+      const first = await make(firstOwner, "archive-first");
+      const second = await make(secondOwner, "archive-second");
+      const email = "archive-member@example.test";
+      for (const [session, id] of [[firstOwner, first], [secondOwner, second]] as const) {
+        const invited = await request(port, session, "POST", `/api/studio/productions/${id}/invitations`, { email, role: "approver" });
+        expect(invited.status).toBe(200);
+      }
+      const accountId = await readIdentity(db, email);
+      if (accountId === null) throw new Error("invited account missing");
+      const member = await signIn(deps, accountId, { listed: false });
+      expect((await request(port, member, "GET", "/auth/session")).status).toBe(200);
+      await db.transaction(async (tx) => {
+        tx.set(studioChangeSendReadinessPath({ accountId: ACCOUNT, productionId: first }), TEST_READINESS);
+        tx.set(studioChangeSendReadinessPath({ accountId: OTHER_ACCOUNT, productionId: second }), TEST_READINESS);
+      });
+      const firstArchive = await request(port, firstOwner, "POST", `/api/studio/productions/${first}/archive`, {});
+      if (firstArchive.status !== 200) throw new Error(`first archive refused: ${firstArchive.status} ${firstArchive.body}`);
+      expect((await request(port, member, "GET", "/auth/session")).status).toBe(200);
+      expect((await db.get<{ admissionGeneration: number }>(`studioAccounts/${accountId}`))?.admissionGeneration).toBe(1);
+      const secondArchive = await request(port, secondOwner, "POST", `/api/studio/productions/${second}/archive`, {});
+      if (secondArchive.status !== 200) throw new Error(`second archive refused: ${secondArchive.status} ${secondArchive.body}`);
+      expect((await db.get<{ admissionGeneration: number }>(`studioAccounts/${accountId}`))?.admissionGeneration).toBe(2);
+      expect((await request(port, firstOwner, "POST", `/api/studio/productions/${first}/restore`, {})).status).toBe(200);
       expect((await request(port, member, "GET", "/auth/session")).status).toBe(401);
       const fresh = await signIn(deps, accountId, { listed: false });
       expect((await request(port, fresh, "GET", "/auth/session")).status).toBe(200);
