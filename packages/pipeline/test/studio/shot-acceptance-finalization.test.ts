@@ -36,7 +36,7 @@ import { runStudioGate } from "../../src/hosted/studio/loop.ts";
 import { enqueueStudioMediaJob } from "../../src/hosted/studio/media-jobs.ts";
 import { STUDIO_MEDIA_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { readStudioShotAcceptance, studioShotAcceptancePath } from "../../src/hosted/studio/shot-acceptance.ts";
-import { finalizeStudioShotAcceptance, readStageBinding, readStageCalls, readStudioShotAcceptanceForCall } from "../../src/hosted/studio/stage-calls.ts";
+import { finalizeStudioShotAcceptance, noteStates, pinStageNote, readStageBinding, readStageCalls, readStageCallsHead, readStageNotes, readStageNotesHead, readStageNoteSends, readStudioShotAcceptanceForCall, stageCallFence, stageCallState, stageViewDigest } from "../../src/hosted/studio/stage-calls.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { assertStudioStudyRequestCurrent, readStudioStudyRequest, studioStudyRequestPath } from "../../src/hosted/studio/study-request.ts";
 import { ADDRESS, ACCOUNT, claimAction, clock, FLOW_TAKE_FRAMES } from "./fixtures/produce-flow.ts";
@@ -46,8 +46,8 @@ import { acceptStage, setOperationCaps, studioRuntime } from "./fixtures/l-prod-
 const owner = { kind: "person", accountId: ACCOUNT } as const;
 const camera = { size: "close", angle: "eye", lensMm: 50, move: { kind: "dolly", direction: "in", speed: "slow" } };
 
-/** A real candidate and one owner acceptance. The resulting version is still unfunded. */
-async function acceptedCandidate(priced: boolean) {
+/** A candidate built from the real shot list and owner-visible offer. */
+async function draftCandidate(priced: boolean) {
  const db = new MemoryStateDatabase();
  const seeded = await seedF3(db, { clock, generatedTakeFrames: FLOW_TAKE_FRAMES, ownerAccountId: ACCOUNT, unarmedInstruments: ["basic-plan-schema"] });
  const world = { db, seeded, release: seeded.release };
@@ -72,6 +72,12 @@ async function acceptedCandidate(priced: boolean) {
   tx.set(agentCandidatePath(ADDRESS, candidate.candidateId), candidate);
   tx.set(agentCandidateHeadPath(ADDRESS, "shot-plan"), { schemaVersion: 1, format: "studio-agent-candidate-head-v1", candidateId: candidate.candidateId });
  });
+ return { ...world, rt, candidate, baseRef };
+}
+
+async function acceptedCandidate(priced: boolean) {
+ const draft = await draftCandidate(priced);
+ const { db, rt, candidate, baseRef } = draft;
  const page = await readStudioAgentCandidateView(rt, ADDRESS, { person: owner, candidateId: candidate.candidateId });
  if (priced && typeof page.shotQuote?.starts?.ceilings.accept !== "number") throw new Error("fixture did not produce a finite study price");
  if (priced) {
@@ -82,7 +88,22 @@ async function acceptedCandidate(priced: boolean) {
  const pending = await readStudioShotAcceptance(db, ADDRESS, candidate.candidateId);
  if (pending === null) throw new Error("pending acceptance missing");
  const act = { kind: "version", stageId: "shot-plan", artifactId: baseRef.artifactId, revision: baseRef.revision + 1 } as const;
- return { ...world, rt, candidate, pending, accepted, act };
+ return { ...draft, pending, accepted, act };
+}
+
+async function pinOrdinaryShotNote(w: Awaited<ReturnType<typeof draftCandidate>>) {
+ const stage = loadStudioStageRegistry().byId["shot-plan"];
+ const { binding, source } = await readStageBinding(w.db, ADDRESS, stage, w.release);
+ const callsHead = await readStageCallsHead(w.db, ADDRESS, stage.id);
+ const notesHead = await readStageNotesHead(w.db, ADDRESS, stage.id);
+ const calls = await readStageCalls(w.db, ADDRESS, stage.id, callsHead);
+ const records = await readStageNotes(w.db, ADDRESS, stage.id, notesHead);
+ const notes = noteStates(records, await readStageNoteSends(w.db, ADDRESS, stage.id, calls));
+ const current = stageCallState(calls, binding.digest);
+ const status = current === null ? { stamp: "waiting_human" as const, word: "Waiting for you" } : current.call === "accept" ? { stamp: "passed" as const, word: "Accepted" } : { stamp: "held" as const, word: "Sent back" };
+ const view = { stageId: stage.id, decisionStage: false, waiting: current === null, version: null, binding,
+  viewDigest: stageViewDigest({ binding, status, notes, current, decisionViewDigest: null }), fence: stageCallFence(binding, callsHead, notesHead, source) };
+ return pinStageNote(w.rt, ADDRESS, { expectedEpoch: null, person: owner, clientViewDigest: view.viewDigest, view, body: "Clarify the shot list." });
 }
 
 async function runIntent(w: Awaited<ReturnType<typeof acceptedCandidate>>) {
@@ -113,6 +134,25 @@ if (process.env.BAKLOT_SHOT_FINALIZER_PACK !== "1") {
   if (code !== 0) throw new Error(`shot acceptance proof exited ${code}\n${stdout}\n${stderr}`);
  }, 30_000);
 } else describe("pending shot-list acceptance", () => {
+ test("an ordinary open note refuses the first acceptance transaction", async () => {
+  const w = await draftCandidate(true);
+  await pinOrdinaryShotNote(w);
+  const page = await readStudioAgentCandidateView(w.rt, ADDRESS, { person: owner, candidateId: w.candidate.candidateId });
+  await expect(acceptStudioAgentCandidate(w.rt, ADDRESS, { person: owner, candidateId: w.candidate.candidateId, viewDigest: page.viewDigest,
+   ...(page.shotQuote?.startsDigest ? { confirmedStartsDigest: page.shotQuote.startsDigest } : {}) })).rejects.toMatchObject({ code: "notes_open" });
+  expect((await readStudioArtifact(w.db, { ...ADDRESS, artifactId: w.baseRef.artifactId }))?.revision.revision).toBe(w.baseRef.revision);
+  expect(await readStudioShotAcceptance(w.db, ADDRESS, w.candidate.candidateId)).toBeNull();
+ });
+
+ test("an ordinary note opened after acceptance keeps its original journal and starts nothing", async () => {
+  const w = await acceptedCandidate(true);
+  await runIntent(w);
+  await pinOrdinaryShotNote(w);
+  await expect(finalizeStudioShotAcceptance(w.rt, ADDRESS, w.act, null)).rejects.toMatchObject({ name: "StudioProductionWaiting" });
+  expect((await readStudioActJournal(w.db, ADDRESS))?.entries[w.accepted.token.key]?.tokenId).toBe(w.accepted.token.tokenId);
+  await noAuthority(w);
+ });
+
  test("a pending plan check retains the original version journal token", async () => {
   const w = await acceptedCandidate(true);
   const instrument = w.release.instruments["basic-plan-schema"];
