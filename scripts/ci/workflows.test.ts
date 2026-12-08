@@ -177,11 +177,24 @@ describe("pack-dependent images", () => {
 describe("release admission", () => {
   const git = Bun.which("git");
   if (!git) throw new Error("git is required for cutoff ancestry tests");
-  const root = join(import.meta.dir, "../..");
+  const graph = mkdtempSync(join(tmpdir(), "baklot-release-ancestry-"));
+  const gitEnv = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" };
+  const init = spawnSync(git, ["init", "--bare", "--quiet", "--object-format=sha1", graph], { encoding: "utf8", env: gitEnv });
+  if (init.status !== 0) throw new Error(`cannot initialize ancestry fixture: ${init.stderr}`);
+  process.once("exit", () => rmSync(graph, { recursive: true, force: true }));
+  const hashObject = (type: "tree" | "commit", contents: string): string => {
+    const result = spawnSync(git, ["-C", graph, "hash-object", "-w", "-t", type, "--stdin"], { input: contents, encoding: "utf8", env: gitEnv });
+    if (result.status !== 0) throw new Error(`cannot create ancestry fixture: ${result.stderr}`);
+    return result.stdout.trim();
+  };
+  const tree = hashObject("tree", "");
+  const commit = (parent: string | null, message: string): string => hashObject("commit",
+    `tree ${tree}\n${parent ? `parent ${parent}\n` : ""}author Fixture <fixture@example.invalid> 1 +0000\ncommitter Fixture <fixture@example.invalid> 1 +0000\n\n${message}\n`);
+  const before = commit(null, "before");
+  const graphCutoff = commit(before, "cutoff");
+  const current = commit(graphCutoff, "after");
+  const side = commit(before, "side");
   const cutoff = "74a3ae97cd31ff8805c20e312ac6b3f4902958c5";
-  const current = spawnSync(git, ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" });
-  const before = spawnSync(git, ["rev-parse", `${cutoff}^`], { cwd: root, encoding: "utf8" });
-  if (current.status !== 0 || before.status !== 0) throw new Error("cutoff history is unavailable");
   const other = "b".repeat(40);
   const names = ["boundary", "workflow-lint", "typecheck", "test (ubuntu-latest, 1)", "test (ubuntu-latest, 2)", "test (ubuntu-latest, 3)", "test (ubuntu-latest, 4)", "test (macos-latest, mac)", "pack-verify", "path", "images", "verify"];
   for (const [scenario, succeeds] of [
@@ -195,11 +208,11 @@ describe("release admission", () => {
     ["request-rerun", false], ["publisher-rerun", false], ["attempt-mismatch", false], ["wrong-bypass-type", false], ["wrong-bypass-id", false], ["wrong-visible-bypass", false],
     ["missing-authorization", false], ["failed-authorization", false], ["failed-authorization-step", false],
     ["request-fetch", false], ["latest-ci-failed", false],
-    ["pre-cutoff", false], ["recheck-pre-cutoff", false],
+    ["pre-cutoff", false], ["recheck-pre-cutoff", false], ["side-branch", false],
   ] as const) {
     test(scenario, () => {
       const dir = mkdtempSync(join(tmpdir(), "baklot-release-gate-"));
-      const sha = scenario === "pre-cutoff" || scenario === "recheck-pre-cutoff" ? before.stdout.trim() : current.stdout.trim();
+      const sha = scenario === "pre-cutoff" || scenario === "recheck-pre-cutoff" ? before : scenario === "side-branch" ? side : current;
       try {
         const write = (name: string, value: unknown) => writeFileSync(join(dir, name), JSON.stringify(value));
         const repo = { full_name: "baklot/baklot" };
@@ -251,7 +264,7 @@ test "$#" = 6
 test "$1" = -C
 test "$3" = merge-base
 test "$4" = --is-ancestor
-if [ "$5" = "$CUTOFF" ]; then exec "$REAL_GIT" "$@"; fi
+if [ "$5" = "$CUTOFF" ]; then exec "$REAL_GIT" -C "$GRAPH" merge-base --is-ancestor "$GRAPH_CUTOFF" "$6"; fi
 test "$5" = "$EXPECTED_SHA"
 test "$6" = origin/main
 test "$SCENARIO" != off-main
@@ -283,7 +296,7 @@ esac
         const result = spawnSync("bash", [join(import.meta.dir, "release-gate.sh"), ...(recheck ? ["recheck"] : [])], {
           env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, FIXTURES: dir, SCENARIO: scenario,
             GITHUB_REPOSITORY: "baklot/baklot", GITHUB_EVENT_PATH: join(dir, "event.json"), GITHUB_OUTPUT: output,
-            REAL_GIT: git, CUTOFF: cutoff, EXPECTED_SHA: sha,
+            REAL_GIT: git, GRAPH: graph, GRAPH_CUTOFF: graphCutoff, CUTOFF: cutoff, EXPECTED_SHA: sha,
             GITHUB_TRIGGERING_ACTOR: scenario === "publisher-rerun" || scenario === "recheck-rerun" ? "other" : "release-owner",
             RELEASE_AUTHORIZED_ACTOR_LOGIN: "release-owner", RELEASE_AUTHORIZED_ACTOR_ID: "123",
             RELEASE_TAG: "v1.2.3", RELEASE_SHA: sha, RELEASE_TAG_OBJECT: sha,
@@ -294,6 +307,7 @@ esac
           encoding: "utf8",
         });
         expect(result.status).toBe(succeeds ? 0 : 1);
+        if (["pre-cutoff", "recheck-pre-cutoff", "side-branch"].includes(scenario)) expect(result.stderr).toContain("Tagged commit predates the release policy cutoff");
         if (succeeds && !recheck) {
           expect(readFileSync(output, "utf8")).toBe(`sha=${sha}\ntag=v1.2.3\ntag_object=${annotated ? other : sha}\n`);
         } else {
@@ -776,7 +790,7 @@ fi
         const env = { ...process.env, PATH: `${dir}:${process.env.PATH}`, SCENARIO: scenario, TRACE: trace, FIXTURES: dir,
           EXPECTED_SHA: sha, ASSET_DIGEST: assetDigest, GITHUB_REPOSITORY: "baklot/baklot", GITHUB_SHA: sha,
           RELEASE_SHA: sha, RELEASE_TAG: "v1.2.3" };
-        const invoke = (selectedEnv: typeof env) => spawnSync("/bin/bash", [join(import.meta.dir, "publish-release-manifest.sh"), dir, manifest], { env: selectedEnv, encoding: "utf8" });
+        const invoke = (selectedEnv: NodeJS.ProcessEnv) => spawnSync("/bin/bash", [join(import.meta.dir, "publish-release-manifest.sh"), dir, manifest], { env: selectedEnv, encoding: "utf8" });
         const result = invoke(env);
         expect(result.status).toBe(allowed ? 0 : 1);
         const calls = existsSync(trace) ? readFileSync(trace, "utf8").split("\n") : [];
