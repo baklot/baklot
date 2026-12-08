@@ -27,7 +27,7 @@ export const OPERATION_CLASS_IDS = [
 ] as const;
 export type OperationClass = (typeof OPERATION_CLASS_IDS)[number];
 
-export const OPERATION_CLASSES_DATA_SHA256 = "916f9afa25c0eb494bac46b3fb6e38c2b89a649664b03f8e532aba4e15f2e751";
+export const OPERATION_CLASSES_DATA_SHA256 = "b090e15c409de2be3e7514eb82411fe46dee3786f8df69b4a3920e53e9259294";
 
 export type ServiceCapability =
   | "image"
