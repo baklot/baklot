@@ -9,6 +9,7 @@ import { accountPath, digestOf, mintAccountId, normalizeEmail, proofAddress, pro
 import { openSession, personAdmitted, sessionExpiryFor } from "./session.ts";
 import { registrationKeyOf } from "./oauth.ts";
 import { signInMail } from "./sign-in-mail.ts";
+import { enqueueSignIn } from "./sign-in-outbox.ts";
 
 /** cld's rules, email-auth.ts:1-40 (L69). */
 export const CODE_TTL_MS = 10 * 60 * 1000;
@@ -18,7 +19,7 @@ export const MAX_SENDS_PER_ADDRESS_PER_HOUR = 5;
 export const MAX_SENDS_PER_CLIENT = 10;
 export const MAX_VERIFY_PER_CLIENT = 15;
 export const CLIENT_WINDOW_MS = 15 * 60 * 1000;
-const HOUR_MS = 60 * 60 * 1000;
+export const HOUR_MS = 60 * 60 * 1000;
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const CODE = /^[0-9]{8}$/;
 const DUMMY_SALT = "0".repeat(32);
@@ -36,6 +37,7 @@ export interface StudioEmailCodeRecord {
 export type CodeRequestOutcome =
   | { readonly kind: "sent" }
   | { readonly kind: "invalid_email" }
+  | { readonly kind: "unavailable" }
   | { readonly kind: "rate_limited"; readonly retryAfterSeconds: number };
 
 /**
@@ -225,6 +227,7 @@ export async function requestSignInCode(deps: StudioServerDeps, rawEmail: string
   const email = normalizeEmail(rawEmail);
   if (!EMAIL.test(email)) return { kind: "invalid_email" };
   const now = deps.clock.now();
+  if (deps.databaseUid !== undefined) return enqueueSignIn(deps, email, client, now);
   const limits = limitsFor(deps);
   const clientWait = takeWindow(limits.sendsByClient, clientKey(client), MAX_SENDS_PER_CLIENT, CLIENT_WINDOW_MS, now);
   if (clientWait !== null) return { kind: "rate_limited", retryAfterSeconds: clientWait };

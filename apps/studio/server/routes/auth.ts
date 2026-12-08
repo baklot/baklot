@@ -109,6 +109,7 @@ async function requestCode(ctx: StudioContext): Promise<void> {
   if (await refuseGlobalIngress(ctx)) return;
   const outcome = await requestSignInCode(ctx.deps, textField(jsonBody(ctx), "email"), clientOf(ctx));
   if (outcome.kind === "invalid_email") return ctx.json(400, { error: "invalid_email" });
+  if (outcome.kind === "unavailable") return ctx.json(503, { error: "sign_in_unavailable" });
   if (outcome.kind === "rate_limited") {
     return ctx.json(429, { error: "rate_limited", retryAfterSeconds: outcome.retryAfterSeconds }, { "retry-after": String(outcome.retryAfterSeconds) });
   }

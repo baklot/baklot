@@ -5,8 +5,9 @@ import { consentView, tokenRequest, verifyAccessToken } from "../server/oauth.ts
 import { oauthRoutes } from "../server/routes/oauth.ts";
 import { loadSession } from "../server/session.ts";
 import { verifySignInCode } from "../server/sign-in.ts";
+import { drainSignInOutbox } from "../server/sign-in-outbox.ts";
 import { ACCOUNT, authorizePath, CLIENT_REDIRECT, fieldOf, json, parse, registeredClient, requestIdOf, signIn, verifierOf, withServer } from "./agent-support.ts";
-import { browser, LISTED, latestCode, requestCode, sessionSetCookie, startHarness, tokenOf, verifyCode } from "./sign-in-harness.ts";
+import { browser, enableSignInDispatch, LISTED, latestCode, requestCode, sessionSetCookie, startHarness, tokenOf, verifyCode } from "./sign-in-harness.ts";
 import { loopbackRequest, testDeps } from "./support.ts";
 
 const ORIGINAL_UID = "11111111-1111-4111-8111-111111111111";
@@ -22,7 +23,9 @@ describe("authentication database UID", () => {
     await db.transaction(async (tx) => { tx.create(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([LISTED])); });
     const h = await startHarness({ accounts: [LISTED], databaseUid: ORIGINAL_UID, db });
     try {
+      await enableSignInDispatch(h);
       expect((await requestCode(h, LISTED)).status).toBe(202);
+      await drainSignInOutbox(h.deps);
       const code = latestCode(h);
       const copiedCodeDb = copyOf(db);
       const copiedDeps = { ...h.deps, db: copiedCodeDb, databaseUid: RESTORED_UID };

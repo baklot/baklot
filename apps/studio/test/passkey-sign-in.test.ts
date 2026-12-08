@@ -7,7 +7,8 @@ import { passkeySignatureChecks, passkeySignInOptions, verifyPasskeySignIn } fro
 import { beginPasskeyEnrollment, completePasskeyEnrollment, PASSKEY_CHALLENGE_LIFETIME_MS, passkeyCredentialPath, relyingPartyOf, type StoredPasskeyCredential } from "../server/passkeys.ts";
 import { FRESH_WINDOW_MS, PERSON_IDLE_TTL_MS, sessionPath, type StudioSessionRecord } from "../server/session.ts";
 import { limiterSizes } from "../server/sign-in.ts";
-import { fieldsOf, HTTPS_ORIGIN, jsonOf, LISTED, OTHER_LISTED, PROOF, browser, latestCode, ReadHookDb, requestCode, sessionSetCookie, startHarness, tokenOf, verifyCode, type HarnessOptions, type SignInHarness } from "./sign-in-harness.ts";
+import { drainSignInOutbox } from "../server/sign-in-outbox.ts";
+import { enableSignInDispatch, fieldsOf, HTTPS_ORIGIN, jsonOf, LISTED, OTHER_LISTED, PROOF, browser, latestCode, ReadHookDb, requestCode, sessionSetCookie, startHarness, tokenOf, verifyCode, type HarnessOptions, type SignInHarness } from "./sign-in-harness.ts";
 import { SoftwareAuthenticator, type AssertionInput } from "./software-authenticator.ts";
 import { loopbackRequest, type LoopbackResponse } from "./support.ts";
 
@@ -40,6 +41,7 @@ interface Person {
 async function person(h: SignInHarness, email: string = LISTED): Promise<Person> {
   const client = freshClient();
   await requestCode(h, email, client);
+  if (h.deps.databaseUid !== undefined) await drainSignInOutbox(h.deps);
   const res = await verifyCode(h, email, latestCode(h), client);
   const accountId = fieldsOf(jsonOf(res))["accountId"];
   if (typeof accountId !== "string") throw new Error(`no account id: ${res.body}`);
@@ -117,6 +119,7 @@ describe("sign in with a passkey", () => {
     const db = new MemoryStateDatabase();
     await db.transaction(async (tx) => { tx.create(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([LISTED, OTHER_LISTED])); });
     const h = await harness({ db, databaseUid: "11111111-1111-4111-8111-111111111111" });
+    await enableSignInDispatch(h);
     const who = await person(h);
     const challenge = await issue(h);
     const response = assertion(h, who, challenge);

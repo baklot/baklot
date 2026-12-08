@@ -59,6 +59,7 @@ import { studioFetchPolicy } from "./fetch-policy.ts";
 import { DIRECT_AUDIO_ENDPOINTS, studioResultPolicy, studioRouteHold } from "./route-holds.ts";
 import { STUDIO_WORK_SWEEP_BUDGET_MS, STUDIO_WORK_SWEEP_PATH, type StudioWorkMount } from "./routes/work.ts";
 import { googleSweeperKeys, type SweeperKeys } from "./work-auth.ts";
+import { drainSignInOutbox } from "./sign-in-outbox.ts";
 import { readStudioPollResponse, readStudioUnknownFailureResponse, recordStudioProviderFailure, settleStudioOpenOperations } from "../../../packages/pipeline/src/hosted/studio/settlement.ts";
 import fetchPolicies from "./media-fetch-policies.json";
 import { studioVault } from "./vault.ts";
@@ -987,7 +988,11 @@ export function studioWorkMountOver(deps: StudioServerDeps, runtime: StudioWorkR
   audience: `${deps.config.publicOrigin}${STUDIO_WORK_SWEEP_PATH}`,
   keys: keys ?? googleSweeperKeys({ fetch: deps.vendorFetch, clock: runtime.clock }),
   clock: runtime.clock,
-  sweep: () => sweepStudioWork(runtime, { budgetMs: STUDIO_WORK_SWEEP_BUDGET_MS }),
+  sweep: async () => {
+   const started = Date.now();
+   if (deps.databaseUid !== undefined) await drainSignInOutbox(deps);
+   return sweepStudioWork(runtime, { budgetMs: Math.max(1, STUDIO_WORK_SWEEP_BUDGET_MS - (Date.now() - started)) });
+  },
  };
 }
 
