@@ -167,6 +167,24 @@ describe("approved still guards", () => {
     expect(publications).toBe(0);
   });
 
+  test("the hosted KIE request sends the approved still as its first image", async () => {
+    const r = await rig();
+    const request = studioGenerationRequest({ state: r.state, shotId: SHOT, operationClass: "shot-video", model: { provider: "kie", model: "kling-3.0/video" }, startFrame: frame, steering: [] });
+    const published: unknown[] = [];
+    const transport = createStudioVideoTransport({
+      kie: {},
+      publishStartFrame: async (startFrame) => {
+        published.push(startFrame);
+        return { url: "https://fake.invalid/approved-still" };
+      },
+    });
+    const prepared = await transport.prepare(request);
+    const handle = prepared.handle as { body: string };
+    const body = JSON.parse(handle.body) as { input: { image_urls: string[] } };
+    expect(published).toEqual([frame]);
+    expect(body.input.image_urls).toEqual(["https://fake.invalid/approved-still"]);
+  });
+
   test("the media job entry point refuses a shot-video class before creating an action", async () => {
     const db = new MemoryStateDatabase();
     await expect(enqueueStudioMediaJob(db, ADDRESS, { operationClass: "shot-video", unit: { kind: "shot", id: SHOT }, stationId: "takes", scope: null,

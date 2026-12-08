@@ -34,7 +34,6 @@ export interface StudioConfig {
    * attestation is accepted, and the hold stays inert.
    */
   readonly rolloutId?: string;
-  readonly kieUploadPath?: string;
 }
 
 /** The revision a local stack reports when no commit is given. It is not a deployed revision. */
@@ -125,7 +124,6 @@ export function readStudioConfig(env: Env): StudioConfig {
     sourceRevision: parseRevision(optional(env, "STUDIO_SOURCE_REVISION") ?? LOCAL_SOURCE_REVISION, "STUDIO_SOURCE_REVISION"),
     ...imageDigestOf(env),
     ...rolloutIdOf(env),
-    ...(optional(env, "STUDIO_KIE_UPLOAD_PATH") === undefined ? {} : { kieUploadPath: optional(env, "STUDIO_KIE_UPLOAD_PATH")! }),
   };
 }
 
@@ -247,7 +245,6 @@ export function readDeployedJobConfig(env: Env): DeployedJobEnvironment {
       trustedProxies: parseTrustedProxies(env["STUDIO_TRUSTED_PROXIES"] ?? ""),
       sourceRevision,
       ...imageDigestOf(env),
-      ...(optional(env, "STUDIO_KIE_UPLOAD_PATH") === undefined ? {} : { kieUploadPath: optional(env, "STUDIO_KIE_UPLOAD_PATH")! }),
       ...rolloutIdOf(env),
     },
     gcpProject,
