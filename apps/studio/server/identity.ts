@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { requiresStrictAdmission } from "../../../packages/pipeline/src/hosted/studio/admission-reader.ts";
 import { studioPersonIdentityPath } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
 import { passkeySummaryPath, type StoredPasskeySummary } from "./passkeys.ts";
 
@@ -25,6 +26,7 @@ export interface StudioAccountRecord {
   readonly format: "studio-account-v1";
   readonly email: string;
   readonly createdAt: number;
+  readonly admissionGeneration?: number;
   readonly proof?: StudioProofMarker;
 }
 
@@ -108,7 +110,8 @@ export async function readIdentity(tx: Pick<StateTransaction, "get">, email: str
 export function writeIdentity(tx: StateTransaction, email: string, accountId: string, now: number, enrolledPasskeys: number = 0, proof?: StudioProofMarker): void {
   const normalized = normalizeEmail(email);
   tx.create<StudioIdentityRecord>(identityPath(normalized), { format: "studio-identity-v1", accountId, email: normalized, createdAt: now });
-  tx.create<StudioAccountRecord>(accountPath(accountId), { format: "studio-account-v1", email: normalized, createdAt: now, ...(proof === undefined ? {} : { proof }) });
+  tx.create<StudioAccountRecord>(accountPath(accountId), { format: "studio-account-v1", email: normalized, createdAt: now,
+    ...(proof === undefined ? (requiresStrictAdmission(tx) ? { admissionGeneration: 1 } : {}) : { proof }) });
   tx.create<StoredPasskeySummary>(passkeySummaryPath(accountId), { format: "studio-passkey-summary-v1", active: enrolledPasskeys, complete: true });
 }
 

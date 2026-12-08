@@ -1,6 +1,8 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingHttpHeaders } from "node:http";
 import type { StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { requiresStrictAdmission } from "../../../packages/pipeline/src/hosted/studio/admission-reader.ts";
+import { studioOwnerTermFrom } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
 import { authDatabaseUidMatches } from "./auth-database-uid.ts";
 import type { StudioConfig } from "./config.ts";
 import type { StudioServerDeps } from "./deps.ts";
@@ -151,7 +153,8 @@ export async function personAdmitted(
     if (account === null || account.format !== "studio-account-v1" || isProofMarked(account) || normalizeEmail(account.email) !== email) return false;
     if ((await readIdentity(reader, email)) !== input.accountId) return false;
   }
-  return deps.config.accounts.includes(email) || (input.accountId !== null && await studioInvitationAdmitsFrom(reader, email, input.accountId));
+  const owner = requiresStrictAdmission(reader) ? await studioOwnerTermFrom(reader, email) !== null : deps.config.accounts.includes(email);
+  return owner || (input.accountId !== null && await studioInvitationAdmitsFrom(reader, email, input.accountId));
 }
 
 type Evaluation =
@@ -181,7 +184,9 @@ async function evaluate(deps: StudioServerDeps, reader: Pick<StateTransaction, "
     standing = await studioStandingOf(deps.config, reader, account.email);
   } else {
     if (!(await personAdmitted(deps, reader, { email: account?.email ?? "", accountId: record.accountId, account }))) return { kind: "inadmissible" };
-    standing = deps.config.accounts.includes(normalizeEmail(account?.email ?? "")) ? "owner" : "member";
+    const email = normalizeEmail(account?.email ?? "");
+    const owner = requiresStrictAdmission(reader) ? await studioOwnerTermFrom(reader, email) !== null : deps.config.accounts.includes(email);
+    standing = owner ? "owner" : "member";
   }
   const at = readNow();
   if (at >= record.expiresAt) return { kind: "dead" };

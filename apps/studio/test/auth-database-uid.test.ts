@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
+import { initialStudioOwnerRoster, STUDIO_OWNER_ROSTER_PATH } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
 import { consentView, tokenRequest, verifyAccessToken } from "../server/oauth.ts";
 import { oauthRoutes } from "../server/routes/oauth.ts";
 import { loadSession } from "../server/session.ts";
@@ -18,6 +19,7 @@ function copyOf(db: MemoryStateDatabase): MemoryStateDatabase {
 describe("authentication database UID", () => {
   test("a code and its session work on the original store but not on a restored copy", async () => {
     const db = new MemoryStateDatabase();
+    await db.transaction(async (tx) => { tx.create(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([LISTED])); });
     const h = await startHarness({ accounts: [LISTED], databaseUid: ORIGINAL_UID, db });
     try {
       expect((await requestCode(h, LISTED)).status).toBe(202);
@@ -46,6 +48,7 @@ describe("authentication database UID", () => {
     const db = new MemoryStateDatabase();
     const deps = testDeps({ db, databaseUid: ORIGINAL_UID });
     const session = await signIn(deps, ACCOUNT);
+    await db.transaction(async (tx) => { tx.create(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([`${ACCOUNT}@example.test`])); });
     await withServer(deps, [oauthRoutes], async (port) => {
       const clientId = await registeredClient(port);
       const verifier = verifierOf();

@@ -1,5 +1,7 @@
 import { randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { studioInvitationAdmitsFrom } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
+import { requiresStrictAdmission } from "../../../packages/pipeline/src/hosted/studio/admission-reader.ts";
+import { studioOwnerTermFrom } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
 import { authDatabaseUidMatches } from "./auth-database-uid.ts";
 import type { StudioMail, StudioServerDeps } from "./deps.ts";
 import { createResendSender, ResendRefusal } from "./mail.ts";
@@ -202,7 +204,9 @@ async function issueCode(deps: StudioServerDeps, mail: StudioMail, email: string
     // SR1-PROOF-HUMAN-LOGIN: an identity that names a marked account is reserved whether or not the switch is on, so no code
     // is issued for it after the switch is turned off. The caller answers as it does for every address that gets no code.
     if (await proofIdentityReserved(tx, email)) return false;
-    if (invited && !(await studioInvitationAdmitsFrom(tx, email))) return false;
+    if (requiresStrictAdmission(tx)) {
+      if (await studioOwnerTermFrom(tx, email) === null && !(await studioInvitationAdmitsFrom(tx, email))) return false;
+    } else if (invited && !(await studioInvitationAdmitsFrom(tx, email))) return false;
     tx.set<StudioEmailCodeRecord>(codePath(email), record);
     return true;
   });

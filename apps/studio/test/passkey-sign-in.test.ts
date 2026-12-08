@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import type { AuthenticationResponseJSON } from "@simplewebauthn/server";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
+import { initialStudioOwnerRoster, STUDIO_OWNER_ROSTER_PATH } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
 import { accountPath, identityPath, OPERATOR_PROOF_KIND, writeIdentity, type StudioAccountRecord, type StudioIdentityRecord } from "../server/identity.ts";
 import { passkeySignatureChecks, passkeySignInOptions, verifyPasskeySignIn } from "../server/passkey-sign-in.ts";
 import { beginPasskeyEnrollment, completePasskeyEnrollment, PASSKEY_CHALLENGE_LIFETIME_MS, passkeyCredentialPath, relyingPartyOf, type StoredPasskeyCredential } from "../server/passkeys.ts";
@@ -114,6 +115,7 @@ async function counterOf(h: SignInHarness, who: Person): Promise<number> {
 describe("sign in with a passkey", () => {
   test("a challenge from the original database cannot sign in against a restored copy", async () => {
     const db = new MemoryStateDatabase();
+    await db.transaction(async (tx) => { tx.create(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([LISTED, OTHER_LISTED])); });
     const h = await harness({ db, databaseUid: "11111111-1111-4111-8111-111111111111" });
     const who = await person(h);
     const challenge = await issue(h);

@@ -137,7 +137,7 @@ export function studioPersonIdentityPath(email: string): string {
  * authority grants nothing. Operator proof uses its separate session-bound authority and never uses this person-only check.
  */
 export async function studioOwnerAdmissionFrom(
-  reader: StateTransaction,
+  reader: Pick<StateTransaction, "get">,
   person: StudioOwnerIdentity,
 ): Promise<StudioOwnerAdmissionStamp | null> {
   if (!opaqueAccountIdSchema.safeParse(person.accountId).success || !normalizedEmail(person.email)) return null;
