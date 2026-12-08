@@ -95,7 +95,7 @@ const rawShotContractSchema = z
     design: z.object({
       elements: z.array(z.object({
         element: z.string().regex(/^[a-z][a-z0-9-]*$/),
-        reason: z.string().min(1).max(120).regex(/^[^\r\n\u2028\u2029]+$/u),
+        reason: z.string().min(1).regex(/^[^\r\n\u2028\u2029]+$/u).refine((reason) => [...reason].length <= 120, "must be at most 120 characters"),
         params: z.record(z.unknown()).optional(),
       }).strict()).max(8).superRefine((elements, ctx) => {
         const seen = new Set<string>();

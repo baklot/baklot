@@ -16,7 +16,7 @@ const data = z.discriminatedUnion("kind", [
 ]);
 const checkedBy = z.union([studioGuaranteeCheckedBySchema, z.object({ kind: z.literal("person"), stage: creativeStationSchema }).strict()]);
 export const studioShotElementSchema = z.object({
-  schemaVersion: z.literal(1), id, name: text.max(32), sentence: text, fixed: z.boolean(),
+  schemaVersion: z.literal(1), id, name: text.refine((name) => [...name].length <= 32, "must be at most 32 characters"), sentence: text, fixed: z.boolean(),
   form: z.enum(["plan", "made", "modifier"]), modifies: id.nullable(),
   phase: z.object({ stage: creativeStationSchema, rank: z.number().int().nonnegative().safe() }).strict(),
   data,

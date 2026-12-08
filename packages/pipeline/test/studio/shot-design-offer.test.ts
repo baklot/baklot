@@ -90,7 +90,7 @@ describe("shot design offers", () => {
   const base = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "shot-contract/SH02" });
   if (!base?.content || typeof base.content !== "object" || Array.isArray(base.content)) throw new Error("missing shot");
   const baseRef = { artifactId: base.pointer.artifactId, revision: base.revision.revision, digest: base.revision.digest };
-  const content = { ...base.content, design: { elements: [{ element: "camera", reason: "Plan the reveal.", params: camera }] } };
+  const content = { ...base.content, prompt: "A lantern turns on a plain table.", design: { elements: [{ element: "camera", reason: "Plan the reveal.", params: camera }] } };
   const contentRef = await publishJsonValue(world.db, studioProductionScope(ACCOUNT, ADDRESS.productionId), "studio-document", content);
   const work = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: ADDRESS.productionId, stageId: "shot-plan", role: "art-director", bases: [baseRef], startedBy: { kind: "commission", stageId: "shot-plan", id: ADDRESS.productionId, at: workFixture.createdAt, person: owner } });
   await world.db.transaction(async (tx) => tx.set(agentWorkPath(ADDRESS, work.workId), work));
@@ -137,6 +137,11 @@ describe("shot design offers", () => {
   await acceptStudioAgentCandidate(rt, ADDRESS, { person: owner, candidateId: candidate.candidateId, viewDigest: view.viewDigest, ...(view.shotQuote?.startsDigest ? { confirmedStartsDigest: view.shotQuote.startsDigest } : {}) });
   const pending = await readStudioShotAcceptance(world.db, ADDRESS, candidate.candidateId);
   expect(pending?.state).toBe("pending");
+  if (!pending) throw new Error("missing pending acceptance");
+  expect(pending.studies.map((study) => study.artifactId)).toEqual(["board-study/SH02"]);
+  const due = await planStudioStudies(rt, ADDRESS, "storyboard", { assume: { callId: pending.callId, accepts: "shot-plan", sends: [] } });
+  if (due.kind !== "jobs") throw new Error(`expected the accepted shot's study, got ${due.kind}`);
+  expect(due.jobs.map((job) => ({ artifactId: job.input.result.artifactId, workDigest: job.workDigest }))).toEqual(pending.studies);
   expect(pending?.shotRefs.find((ref) => ref.artifactId === baseRef.artifactId)?.digest).toBe(contentRef.digest);
   expect(await world.db.listActions(ACCOUNT, ADDRESS.productionId)).toEqual(actions);
  });

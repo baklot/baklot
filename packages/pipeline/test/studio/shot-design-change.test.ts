@@ -1,5 +1,8 @@
 import { expect, test } from "bun:test";
 import { acceptStudioProposal, loadStudioProposal, requestStudioChange } from "../../src/hosted/studio/change.ts";
+import { quoteStudioChange } from "../../src/hosted/studio/change-quote.ts";
+import type { StudioChangeContext } from "../../src/hosted/studio/contract.ts";
+import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { studioShotElementOffer } from "../../src/hosted/studio/shot-elements.ts";
 import { ACCOUNT, ADDRESS, seedWorld } from "./fixtures/produce-flow.ts";
@@ -42,4 +45,29 @@ test("Change refuses an unavailable element or an offer that moved before accept
  await setOperationCaps(stale.world.db, { "shot-still": 555555 }, 88);
  await expect(acceptStudioProposal(stale.rt, ADDRESS, { person: owner, proposalId: stale.proposalId })).rejects.toMatchObject({ code: "expired" });
  expect((await readStudioArtifact(stale.world.db, { ...ADDRESS, artifactId: stale.base.pointer.artifactId }))?.revision.revision).toBe(stale.base.revision.revision);
+});
+
+test("the quoted Change entry receives the same offer without starting work", async () => {
+ const world = await seedWorld({ ownerAccountId: ACCOUNT });
+ await world.db.transaction(async (tx) => {
+  tx.set(`studioAccounts/${ACCOUNT}`, { format: "studio-account-v1", email: "owner@example.test" });
+  tx.set(studioTitlePath(ACCOUNT, ADDRESS.productionId), { format: STUDIO_TITLE_FORMAT, title: "Studio fixture" });
+ });
+ const base = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "shot-contract/SH02" });
+ if (!base) throw new Error("missing shot");
+ let shown: StudioChangeContext | null = null;
+ const interpreter = {
+  ...scriptedInterpreter(() => answer({ operations: [] })),
+  quote: async (input: { readonly context: StudioChangeContext }) => {
+   shown = input.context;
+   return { kind: "quoted" as const, provider: "fixture", model: "fixture", maximumMicros: 1, capMicros: 10, quotedCandidates: 1, quoteDigest: "fixture-price" };
+  },
+ };
+ const rt = { ...studioRuntime(world.db, world.release), interpreter };
+ const before = await world.db.listActions(ACCOUNT, ADDRESS.productionId);
+ const result = await quoteStudioChange(rt, ADDRESS, { person: owner, stageId: "shot-plan", artifactId: base.pointer.artifactId, baseRevision: base.revision.revision, text: "Add camera." });
+ expect(result.kind).toBe("quoted");
+ const context = shown as StudioChangeContext | null;
+ expect(context?.items.find((item) => item.kind === "elements")?.digest).toBe((await studioShotElementOffer(rt, ADDRESS)).digest);
+ expect(await world.db.listActions(ACCOUNT, ADDRESS.productionId)).toEqual(before);
 });
