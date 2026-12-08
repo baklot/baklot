@@ -4,8 +4,11 @@ import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { FileSystemArtifactStore } from "../../core/src/store.ts";
 import { loadStudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
 import { runMaster } from "../src/inspection/master.ts";
+import { IsolatedMediaClient } from "../src/isolated-media.ts";
+import { localInspectionRunner } from "../src/local-inspection.ts";
 import type { MasterRequest } from "../src/inspection/master-contract.ts";
 import { buildToolCommand } from "../src/tool-command.ts";
 
@@ -23,7 +26,7 @@ async function source(directory: string, channels: 1 | 2): Promise<{ path: strin
 }
 
 function request(digest: string, channels: number): MasterRequest {
- return { sourceDigest: digest, master: { kind: "picture", container: "mp4", codec: "h264", width: 320, height: 180, fps: 30, sampleRate: 48000, channels, programFrames: 90, loudness: { targetLufs: -12, toleranceLu: 6, maxLoudnessRangeLu: null, maxTruePeakDbfs: 0 } } };
+ return { sourceDigest: digest, master: { kind: "picture", container: "mp4", codec: "h264", width: 320, height: 180, fps: 30, sampleRate: 48000, channels, programFrames: 90, loudness: { targetLufs: -12, toleranceLu: 0.5, maxLoudnessRangeLu: null, maxTruePeakDbfs: 0 } } };
 }
 
 it("masters mono and stereo, including channel conversion, through picture copy and encode paths", async () => {
@@ -76,3 +79,23 @@ it("refuses invalid picture channel counts at the worker and registered command 
   }
  } finally { await rm(directory, { recursive: true, force: true }); }
 });
+
+it("returns the requested picture channels through the isolated media client", async () => {
+ const directory = await mkdtemp(join(tmpdir(), "isolated-master-channels-"));
+ try {
+  const input = await source(directory, 1);
+  const store = new FileSystemArtifactStore(join(directory, "store"));
+  const storedInput = await store.put(input.path, "video/mp4");
+  const client = new IsolatedMediaClient(store, { localRunner: localInspectionRunner() });
+  for (const channels of [1, 2] as const) {
+   const result = await client.master({ ...request(storedInput.digest, channels), sourceDigest: storedInput.digest }, store);
+   const storedOutput = await store.get(result.output.digest);
+   expect(storedOutput).not.toBeNull();
+   if (!storedOutput) throw new Error("master was not stored");
+   expect(await store.verify(result.output.digest)).toBe(true);
+   expect(result.output.facts.channels).toBe(channels);
+   const probe = JSON.parse(command("ffprobe", ["-v", "error", "-select_streams", "a:0", "-show_entries", "stream=channels", "-of", "json", storedOutput.path]).toString()) as { streams: Array<{ channels: number }> };
+   expect(probe.streams[0]?.channels).toBe(channels);
+  }
+ } finally { await rm(directory, { recursive: true, force: true }); }
+}, 120000);

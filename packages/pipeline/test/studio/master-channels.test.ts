@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import picture from "../../../../contracts/studio/documents/master-spec/valid-sample-ep01-master-spec.json";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+// Load the view entry point first, as the app does, to initialize the stage registry cycle.
+import "../../src/hosted/studio/stage-view.ts";
 import { stage } from "../../src/hosted/studio/stages/master-spec.ts";
 import type { StudioStageContext } from "../../src/hosted/studio/stages/generic.ts";
 
