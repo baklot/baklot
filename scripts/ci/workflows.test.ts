@@ -434,3 +434,182 @@ fi
     });
   }
 });
+
+describe("immutable release policy", () => {
+  for (const [scenario, allowed] of [
+    ["enforced", true], ["disabled", false], ["not-owner-enforced", false],
+    ["missing", false], ["forbidden", false], ["empty", false], ["invalid", false],
+  ] as const) {
+    test(scenario, () => {
+      const dir = mkdtempSync(join(tmpdir(), "baklot-immutable-policy-"));
+      try {
+        writeFileSync(join(dir, "gh"), `#!/bin/bash
+set -eu
+test "$#" = 2
+test "$1" = api
+test "$2" = repos/baklot/baklot/immutable-releases
+case "$SCENARIO" in
+  enforced) printf '{"enabled":true,"enforced_by_owner":true}\\n' ;;
+  disabled) printf '{"enabled":false,"enforced_by_owner":true}\\n' ;;
+  not-owner-enforced) printf '{"enabled":true,"enforced_by_owner":false}\\n' ;;
+  missing|forbidden) exit 1 ;;
+  empty) printf '{}\\n' ;;
+  invalid) printf 'not-json\\n' ;;
+  *) exit 1 ;;
+esac
+`);
+        chmodSync(join(dir, "gh"), 0o755);
+        const result = spawnSync("bash", [join(import.meta.dir, "check-release-immutability.sh")], {
+          env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, SCENARIO: scenario, GITHUB_REPOSITORY: "baklot/baklot" },
+          encoding: "utf8",
+        });
+        expect(result.status).toBe(allowed ? 0 : 1);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+describe("release image promotion", () => {
+  const names = ["studio", "inspection-worker", "render-worker", "assembly-worker", "media-fetch-broker"];
+  const sha = "a".repeat(40);
+  const digests: Record<string, string> = Object.fromEntries(names.map((name, index) => [name, `sha256:${String(index + 1).repeat(64)}`]));
+  for (const [scenario, allowed] of [
+    ["new", true], ["all-existing", true], ["partial-retry", false],
+    ["gate-refuse", false], ["policy-refuse", false], ["attestation-refuse", false],
+    ["token-denied", false], ["registry-denied", false], ["untrusted-absence", false],
+    ["malformed-header", false], ["staged-missing", false], ["conflict", false],
+    ["raced-conflict", false], ["readback-conflict", false], ["stale-manifest", false],
+  ] as const) {
+    test(scenario, () => {
+      const dir = mkdtempSync(join(tmpdir(), "baklot-promote-test-"));
+      try {
+        for (const name of names) {
+          const path = join(dir, `release-digest-${name}`);
+          mkdirSync(path);
+          writeFileSync(join(path, "digest"), `${digests[name]}\n`);
+        }
+        const trace = join(dir, "trace");
+        const manifest = join(dir, "release-manifest.json");
+        if (scenario === "stale-manifest") writeFileSync(manifest, "previous");
+        writeFileSync(join(dir, "bash"), `#!/bin/bash
+set -eu
+case "\${1##*/}" in
+  release-gate.sh) test "$2" = recheck; printf 'gate\\n' >> "$TRACE"; test "$SCENARIO" != gate-refuse ;;
+  check-release-immutability.sh) printf 'policy\\n' >> "$TRACE"; test "$SCENARIO" != policy-refuse ;;
+  verify-release-images.sh) test "$3" = staged; printf 'attestations\\n' >> "$TRACE"; test "$SCENARIO" != attestation-refuse ;;
+  *) exit 1 ;;
+esac
+`);
+        writeFileSync(join(dir, "curl"), `#!/bin/bash
+set -eu
+config="$(cat)"
+headers=
+body=
+url=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --config) test "$2" = -; shift 2 ;;
+    --silent|--show-error|--fail) shift ;;
+    --max-time|--header) shift 2 ;;
+    --dump-header) headers="$2"; shift 2 ;;
+    --output) body="$2"; shift 2 ;;
+    --write-out) test "$2" = '%{http_code}'; shift 2 ;;
+    https://*) url="$1"; shift ;;
+    *) exit 1 ;;
+  esac
+done
+case "$url" in
+  https://ghcr.io/token?*)
+    [[ "$config" = 'header = \"Authorization: Basic '* ]]
+    test "$SCENARIO" != token-denied
+    printf '{"token":"test-token"}\\n' ;;
+  https://ghcr.io/v2/baklot/*/manifests/*)
+    test "$config" = 'header = \"Authorization: Bearer test-token\"'
+    test -n "$headers"
+    test -n "$body"
+    tail="\${url#https://ghcr.io/v2/baklot/}"
+    name="\${tail%%/*}"
+    reference="\${tail#*/manifests/}"
+    digest="$(cat "$FIXTURES/release-digest-$name/digest")"
+    state="$FIXTURES/registry/$name/$reference"
+    countfile="$FIXTURES/count-$name-$reference"
+    count=0
+    if [ -f "$countfile" ]; then count="$(cat "$countfile")"; fi
+    count=$((count + 1))
+    printf '%s' "$count" > "$countfile"
+    printf 'read %s %s\\n' "$name" "$reference" >> "$TRACE"
+    if [[ "$SCENARIO" = registry-denied && "$reference" = v1.2.3 ]]; then
+      printf '{}' > "$body"; printf '403'
+    elif [[ "$SCENARIO" = untrusted-absence && "$reference" = v1.2.3 ]]; then
+      printf '{"errors":[{"code":"NAME_UNKNOWN"}]}' > "$body"; printf '404'
+    elif [[ "$SCENARIO" = staged-missing && "$reference" = sha256:* ]]; then
+      printf '{"errors":[{"code":"MANIFEST_UNKNOWN"}]}' > "$body"; printf '404'
+    elif [[ "$SCENARIO" = malformed-header && "$reference" = sha256:* ]]; then
+      printf 'HTTP/1.1 200 OK\\r\\n\\r\\n' > "$headers"; printf '{}' > "$body"; printf '200'
+    elif [[ "$SCENARIO" = conflict && "$name" = media-fetch-broker && "$reference" = v1.2.3 ]] ||
+         [[ "$SCENARIO" = raced-conflict && "$name" = studio && "$reference" = v1.2.3 && "$count" -eq 2 ]] ||
+         [[ "$SCENARIO" = readback-conflict && "$name" = studio && "$reference" = v1.2.3 && -f "$state" ]]; then
+      printf 'Docker-Content-Digest: sha256:%064d\\r\\n' 0 > "$headers"; printf '{}' > "$body"; printf '200'
+    elif [[ "$reference" = "$digest" || "$SCENARIO" = all-existing || -f "$state" ]]; then
+      printf 'Docker-Content-Digest: %s\\r\\n' "$digest" > "$headers"; printf '{}' > "$body"; printf '200'
+    else
+      printf '{"errors":[{"code":"MANIFEST_UNKNOWN"}]}' > "$body"; printf '404'
+    fi ;;
+  *) exit 1 ;;
+esac
+`);
+        writeFileSync(join(dir, "docker"), `#!/bin/bash
+set -eu
+test "$#" = 7
+test "$1" = buildx
+test "$2" = imagetools
+test "$3" = create
+test "$4" = --prefer-index=false
+test "$5" = --tag
+ref="\${6#ghcr.io/baklot/}"
+name="\${ref%%:*}"
+alias="\${ref#*:}"
+digest="$(cat "$FIXTURES/release-digest-$name/digest")"
+test "$7" = "ghcr.io/baklot/$name@$digest"
+printf 'write %s %s\\n' "$name" "$alias" >> "$TRACE"
+if [[ "$SCENARIO" = partial-retry && "$name" = media-fetch-broker && "$alias" = v1.2.3 ]]; then exit 1; fi
+mkdir -p "$FIXTURES/registry/$name"
+printf '%s' "$digest" > "$FIXTURES/registry/$name/$alias"
+`);
+        for (const file of ["bash", "curl", "docker"]) chmodSync(join(dir, file), 0o755);
+        const env = { ...process.env, PATH: `${dir}:${process.env.PATH}`, SCENARIO: scenario, TRACE: trace, FIXTURES: dir,
+          GITHUB_REPOSITORY: "baklot/baklot", GITHUB_ACTOR: "release-owner", GITHUB_SHA: sha, RELEASE_SHA: sha,
+          RELEASE_TAG: "v1.2.3", GH_TOKEN: "synthetic-token", RUNNER_TEMP: dir };
+        const invoke = (selectedEnv: typeof env) => spawnSync("/bin/bash", [join(import.meta.dir, "promote-release-images.sh"), dir, manifest], { env: selectedEnv, encoding: "utf8" });
+        const result = invoke(env);
+        expect(result.status).toBe(allowed ? 0 : 1);
+        const calls = existsSync(trace) ? readFileSync(trace, "utf8").split("\n") : [];
+        if (allowed) {
+          const data = JSON.parse(readFileSync(manifest, "utf8"));
+          expect(data).toEqual({ schema: "baklot.release-manifest.v1", repository: "baklot/baklot", tag: "v1.2.3",
+            source_sha: sha, images: names.map((name) => ({ name, image: `ghcr.io/baklot/${name}`, digest: digests[name] })) });
+          expect(calls.filter((line) => line.startsWith("write "))).toHaveLength(scenario === "all-existing" ? 0 : 10);
+        } else {
+          expect(existsSync(manifest)).toBe(scenario === "stale-manifest");
+          if (scenario === "stale-manifest") expect(readFileSync(manifest, "utf8")).toBe("previous");
+          if (["gate-refuse", "policy-refuse", "attestation-refuse", "token-denied", "registry-denied", "untrusted-absence",
+            "malformed-header", "staged-missing", "conflict", "raced-conflict", "stale-manifest"].includes(scenario)) {
+            expect(calls.some((line) => line.startsWith("write "))).toBe(false);
+          }
+        }
+        if (scenario === "partial-retry") {
+          const retry = invoke({ ...env, SCENARIO: "resume" });
+          expect(retry.status).toBe(0);
+          const data = JSON.parse(readFileSync(manifest, "utf8"));
+          expect(data.images.map((image: { digest: string }) => image.digest)).toEqual(names.map((name) => digests[name]));
+          const writes = readFileSync(trace, "utf8").split("\n");
+          expect(writes.filter((line) => line === "write studio v1.2.3")).toHaveLength(1);
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+});
