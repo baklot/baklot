@@ -17,6 +17,7 @@ import {
 } from "../../src/hosted/studio/live-feed.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { recordStageCall, type StageId } from "../../src/hosted/studio/stage-calls.ts";
+import { studioShotAcceptancePath } from "../../src/hosted/studio/shot-acceptance.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { readStudioStageCallView, type StudioStageViewOptions } from "../../src/hosted/studio/stage-view.ts";
 import { seedStudioStarter } from "../../src/hosted/studio/starter.ts";
@@ -182,6 +183,24 @@ describe("the live feed around a database", () => {
     expect(studioLiveRead(head, 0, seeing("animatic")).events).toEqual([]);
     expect(studioLiveRead(head, 0, new Set(loadStudioStageRegistry().inPhaseOrder.map((stage) => stage.id))).events).toEqual([]);
     expect(studioLiveRead(head, 0, "all").events).toEqual([{ seq: 1, at: AT, stages: "all", kinds: ["work"] }]);
+  });
+
+  test("shot acceptance changes refresh the owner without exposing the quote to a stage-limited member", async () => {
+    const db = new MemoryStateDatabase();
+    const live = withStudioLiveFeed(db, { clock });
+    const path = studioShotAcceptancePath(address, `cand_${"1".repeat(32)}`);
+    await live.transaction(async (tx) => { tx.create(path, { state: "pending", ceilingMicros: 3000 }); });
+    await live.flushLive();
+    await live.transaction(async (tx) => { tx.set(path, { state: "recorded", ceilingMicros: 3000 }); });
+    await live.flushLive();
+    await live.transaction(async (tx) => { tx.delete(path); });
+    await live.flushLive();
+    const head = await readStudioLiveHead(db, address);
+    expect(head.events.map(({ stages, kinds }) => ({ stages, kinds }))).toEqual([
+      { stages: "owner", kinds: ["work"] }, { stages: "owner", kinds: ["work"] }, { stages: "owner", kinds: ["work"] },
+    ]);
+    expect(studioLiveRead(head, 0, seeing("shot-plan")).events).toEqual([]);
+    expect(studioLiveRead(head, 0, "all").events).toHaveLength(3);
   });
 
   test("C-D: decision-price creates, replacements and deletions invalidate only the named stage without record data", async () => {

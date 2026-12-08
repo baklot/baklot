@@ -6,7 +6,6 @@ import { loadJsonValue } from "../state-values.ts";
 import { studioAfterChange } from "./change.ts";
 import { studioDigest, studioProductionScope, type StudioArtifactSnapshot, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { planProspectiveShotStudies } from "./intent-generation.ts";
 import { studioPriceFence } from "./price-fence.ts";
 import { studioShotDesignForecast, type StudioShotDesignForecast } from "./shot-elements.ts";
 import { loadStageBindingSource, readStageSourceFence, StudioStageCallRefused } from "./stage-calls.ts";
@@ -52,6 +51,8 @@ export async function studioShotCandidateQuote(rt: StudioRuntime, address: Studi
  }).sort((a, b) => a.ordinal - b.ordinal || a.id.localeCompare(b.id));
  const shotRefs = [...after.artifacts.values()].filter((item) => item.type === "shot-contract").map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })).sort((a, b) => a.artifactId < b.artifactId ? -1 : a.artifactId > b.artifactId ? 1 : 0);
  const callId = `call_${studioDigest({ stageId: "shot-plan", candidateId: candidate.candidateId }).slice(7, 39)}`;
+ // The study planner reaches generation; the front-door facade loads it only when a quote needs it.
+ const { planProspectiveShotStudies } = await import("./intent-generation.ts");
  const studyPlan = await planProspectiveShotStudies(rt, address, after, callId);
  const studies = studyPlan.kind === "jobs" ? studyPlan.jobs.map(({ input, workDigest }) => ({ artifactId: input.result.artifactId, workDigest })).sort((a, b) => a.artifactId < b.artifactId ? -1 : a.artifactId > b.artifactId ? 1 : 0) : [];
  const [starts, forecast] = await Promise.all([

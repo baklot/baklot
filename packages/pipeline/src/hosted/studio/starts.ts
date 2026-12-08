@@ -1,4 +1,4 @@
-import { OPERATION_CLASSES } from "../../../../core/src/operation-classes.ts";
+import { OPERATION_CLASSES, type OperationClass } from "../../../../core/src/operation-classes.ts";
 import type { CreativeStation, HumanStage, StatusReasonCode } from "../../../../core/src/studio/common.ts";
 import type { StateDatabase, StateTransaction } from "../production-state.ts";
 import { studioDigest, studioReviewHeadPath, type StudioRuntime } from "./contract.ts";
@@ -10,7 +10,6 @@ import { readStudioProductionSpend, STAGE_REASON_LINES, studioExactMoney, type S
 import type { StudioAgentTaskLookup } from "./agent-availability.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 import { studioStudyForCall, studioStudyForRejection, type StudioStudyStage } from "./study-request.ts";
-import type { StudioProspectiveStudyPlan } from "./intent-generation.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import { AGENT_WORK_ATTEMPT_LIMIT } from "./agent-answers.ts";
 import { readStageAgentState } from "./agent-records.ts";
@@ -18,6 +17,12 @@ import { isStudioEditorialStage, STUDIO_EDITORIAL_PRICE_LINE } from "./call-budg
 import { readStudioWorkFence } from "./resume-hold.ts";
 import { readStudioDecisionNotes, studioSendBackNotesDigest } from "./production-stage-support.ts";
 import type { StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
+
+/** The pricing enumerator needs the prospective jobs' spend shape, not the study engine. */
+type StudioProspectiveStudyPlan =
+ | { readonly kind: "waiting"; readonly reason: string }
+ | { readonly kind: "complete" }
+ | { readonly kind: "jobs"; readonly jobs: readonly { readonly input: { readonly stationId: CreativeStation | null; readonly operationClass: OperationClass; readonly result: { readonly artifactId: string } } }[] };
 
 /** Work actually started by one call, including separately priced hosted-agent work. */
 export interface StudioCallStartWork {
