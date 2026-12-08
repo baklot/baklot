@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { studioPersonIdentityPath } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
 import { passkeySummaryPath, type StoredPasskeySummary } from "./passkeys.ts";
 
 const BASE32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -70,7 +71,7 @@ export function digestOf(text: string): string {
 }
 
 export function identityPath(email: string): string {
-  return `studioIdentities/${digestOf(normalizeEmail(email))}`;
+  return studioPersonIdentityPath(email);
 }
 
 export function accountPath(accountId: string): string {

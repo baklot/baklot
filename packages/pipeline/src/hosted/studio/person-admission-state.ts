@@ -1,4 +1,5 @@
-import { normalizedEmailSchema } from "../../../../core/src/studio/common.ts";
+import { createHash } from "node:crypto";
+import { normalizedEmailSchema, opaqueAccountIdSchema } from "../../../../core/src/studio/common.ts";
 import type { StateTransaction } from "../production-state.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
 
@@ -118,4 +119,54 @@ export function nextStudioPersonGeneration(generation: number, wasAdmitted: bool
   if (!wasAdmitted || isAdmitted) return generation;
   if (generation === Number.MAX_SAFE_INTEGER) throw new StateValueIntegrityError("studio admission generation exhausted");
   return generation + 1;
+}
+
+/** The identity key is shared with sign-in; it never exposes the address in a document path. */
+export function studioPersonIdentityPath(email: string): string {
+  const normalized = email.trim().toLowerCase();
+  return `studioIdentities/${createHash("sha256").update(normalized).digest("hex")}`;
+}
+
+/**
+ * The current owner term and person generation for one identity. The same reader may be a database or the transaction that
+ * protects an operation. Unknown stored state throws; absent or mismatched authority grants nothing. Operator proof uses its
+ * separate session-bound authority and must not use this person-only check.
+ */
+export async function studioOwnerAdmissionFrom(
+  reader: Pick<StateTransaction, "get">,
+  person: { readonly accountId: string; readonly email: string },
+): Promise<StudioOwnerAdmissionStamp | null> {
+  if (!opaqueAccountIdSchema.safeParse(person.accountId).success || !normalizedEmail(person.email)) return null;
+  const [ownerTerm, account, identity] = await Promise.all([
+    studioOwnerTermFrom(reader, person.email),
+    reader.get<unknown>(`studioAccounts/${person.accountId}`),
+    reader.get<unknown>(studioPersonIdentityPath(person.email)),
+  ]);
+  if (ownerTerm === null || account === null || identity === null) return null;
+  if (typeof account !== "object" || Array.isArray(account) || (account as Record<string, unknown>).format !== "studio-account-v1") {
+    throw new StateValueIntegrityError("invalid studio account");
+  }
+  const accountRecord = account as Record<string, unknown>;
+  if (!normalizedEmail(accountRecord.email)) throw new StateValueIntegrityError("invalid studio account");
+  if (typeof identity !== "object" || Array.isArray(identity) || (identity as Record<string, unknown>).format !== "studio-identity-v1") {
+    throw new StateValueIntegrityError("invalid studio identity");
+  }
+  const identityRecord = identity as Record<string, unknown>;
+  if (!normalizedEmail(identityRecord.email) || !opaqueAccountIdSchema.safeParse(identityRecord.accountId).success) {
+    throw new StateValueIntegrityError("invalid studio identity");
+  }
+  if (accountRecord.proof !== undefined || accountRecord.email !== person.email
+    || identityRecord.email !== person.email || identityRecord.accountId !== person.accountId) return null;
+  return { ownerTerm, admissionGeneration: studioPersonGeneration(account) };
+}
+
+/** A credential is current only in the owner term and person admission generation that authorized it. */
+export async function studioOwnerAdmissionMatches(
+  reader: Pick<StateTransaction, "get">,
+  person: { readonly accountId: string; readonly email: string },
+  stamp: StudioOwnerAdmissionStamp,
+): Promise<boolean> {
+  if (!positiveInteger(stamp.ownerTerm) || !positiveInteger(stamp.admissionGeneration)) return false;
+  const current = await studioOwnerAdmissionFrom(reader, person);
+  return current !== null && current.ownerTerm === stamp.ownerTerm && current.admissionGeneration === stamp.admissionGeneration;
 }
