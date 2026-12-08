@@ -148,6 +148,7 @@ describe("release admission", () => {
     ["request-rerun", false], ["publisher-rerun", false], ["attempt-mismatch", false], ["wrong-bypass-type", false], ["wrong-bypass-id", false], ["wrong-visible-bypass", false],
     ["missing-authorization", false], ["failed-authorization", false], ["failed-authorization-step", false],
     ["request-fetch", false], ["latest-ci-failed", false],
+    ["pre-cutoff", false], ["recheck-pre-cutoff", false],
   ] as const) {
     test(scenario, () => {
       const dir = mkdtempSync(join(tmpdir(), "baklot-release-gate-"));
@@ -196,7 +197,13 @@ describe("release admission", () => {
         write("jobs.json", [{ jobs: scenario === "empty" ? [] : names.filter((name) => scenario !== "missing-job" || name !== "images").map((name) => ({
           name, status: "completed", conclusion: scenario === "failed" && name === "verify" ? "failure" : "success",
         })) }]);
-        writeFileSync(join(dir, "git"), '#!/bin/bash\n[ "$SCENARIO" != off-main ]\n');
+        writeFileSync(join(dir, "git"), `#!/bin/bash
+if [[ "$*" = *74a3ae97cd31ff8805c20e312ac6b3f4902958c5* ]]; then
+  [[ "$SCENARIO" != pre-cutoff && "$SCENARIO" != recheck-pre-cutoff ]]
+else
+  [[ "$SCENARIO" != off-main ]]
+fi
+`);
         writeFileSync(join(dir, "gh"), `#!/bin/bash
 case "$*" in
   *matching-refs*) cat "$FIXTURES/branches.json" ;;
