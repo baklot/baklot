@@ -41,7 +41,7 @@ function violations(name: string, source: string): string[] {
     const attest = actions.findIndex((step) => typeof step.uses === "string" && step.uses.startsWith("actions/attest-build-provenance@") && !step.if && !step["continue-on-error"]);
     const upload = actions.findIndex((step) => typeof step.uses === "string" && step.uses.startsWith("actions/upload-artifact@"));
     if (attest < 0 || upload <= attest) errors.push("image attestation missing or skipped");
-    if (upload >= 0 && object(actions[upload].with)["retention-days"] !== 90) errors.push("staged digests must remain available for retries");
+    if (upload >= 0 && object(object(actions[upload]).with)["retention-days"] !== 90) errors.push("staged digests must remain available for retries");
     const rerunGuard = actions.findIndex((step) => step.run === 'test "$GITHUB_RUN_ATTEMPT" = 1' && !step.if && !step["continue-on-error"]);
     const buildImage = actions.findIndex((step) => typeof step.uses === "string" && step.uses.startsWith("docker/build-push-action@"));
     if (rerunGuard < 0 || buildImage <= rerunGuard) errors.push("image rerun guard missing");
@@ -715,7 +715,7 @@ elif [[ "$1" = api && "$2" = --paginate && "$3" = --slurp ]]; then
     if [ -f "$FIXTURES/asset" ]; then
       digest="$(cat "$FIXTURES/asset")"
       if [ "$digest" = starter ]; then
-        printf '[[{"name":"release-manifest.json","state":"starter","size":0,"digest":null}]]\\n'
+        printf '[[{"id":333,"name":"release-manifest.json","state":"starter","size":0,"digest":null}]]\\n'
       else
         jq -nc --arg digest "$digest" '[[{name:"release-manifest.json",state:"uploaded",digest:$digest}]]'
       fi
@@ -786,11 +786,11 @@ fi
           expect(calls.some((line) => ["create draft", "upload", "publish"].includes(line))).toBe(false);
         }
         if (!allowed && scenario !== "native-refuse") expect(calls).not.toContain("native verify");
-        if (scenario === "starter") expect(result.stderr).toContain("empty starter manifest remains");
+        if (scenario === "starter") expect(result.stderr).toContain("Empty starter asset 333 remains in draft release 101");
         if (scenario === "incomplete-upload") {
           const retry = invoke({ ...env, SCENARIO: "resume" });
           expect(retry.status).toBe(1);
-          expect(retry.stderr).toContain("empty starter manifest remains");
+          expect(retry.stderr).toContain("Empty starter asset 333 remains in draft release 101");
           const retried = readFileSync(trace, "utf8").split("\n");
           expect(retried.filter((line) => line === "upload")).toHaveLength(1);
           expect(retried).not.toContain("publish");

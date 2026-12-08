@@ -50,11 +50,11 @@ find_release() {
 find_asset() {
   local id="$1" pages
   pages="$(gh api --paginate --slurp "repos/$repo/releases/$id/assets?per_page=100")" || fail 'Cannot list release assets'
-  printf '%s' "$pages" | jq -ce --arg digest "$asset_digest" '
+  printf '%s' "$pages" | jq -er --arg digest "$asset_digest" '
     if type != "array" or any(.[]; type != "array") then error("invalid asset list") else
       [ .[][] ] |
       if length == 0 then "absent"
-      elif length == 1 and .[0].name == "release-manifest.json" and .[0].state == "starter" and .[0].size == 0 and (.[0] | has("digest")) and .[0].digest == null then "incomplete"
+      elif length == 1 and .[0].name == "release-manifest.json" and .[0].state == "starter" and .[0].size == 0 and (.[0] | has("digest")) and .[0].digest == null and (.[0].id | type == "number" and . > 0 and floor == .) then "incomplete:" + (.[0].id | tostring)
       elif length == 1 and .[0].name == "release-manifest.json" and .[0].state == "uploaded" and .[0].digest == $digest then "matching"
       else error("conflicting release asset") end
     end
@@ -72,16 +72,16 @@ id="$(printf '%s' "$release" | jq -er --arg tag "$tag" '. | select(.tag_name == 
 draft="$(printf '%s' "$release" | jq -er '.draft | select(type == "boolean") | tostring')" || fail 'Missing release state'
 if [ "$draft" = false ]; then
   printf '%s' "$release" | jq -e '.immutable == true' >/dev/null || fail 'Existing release is not immutable'
-  [ "$(find_asset "$id")" = '"matching"' ] || fail 'Published release has no matching manifest'
+  [ "$(find_asset "$id")" = matching ] || fail 'Published release has no matching manifest'
   gh release verify-asset "$tag" "$manifest" --repo "$repo" || fail 'Native release asset verification failed'
   exit 0
 fi
 
 asset="$(find_asset "$id")" || fail 'Cannot inspect release asset'
-if [ "$asset" = '"incomplete"' ]; then
-  fail 'An empty starter manifest remains in the draft; inspect and remove it only after confirming no upload is active'
-fi
-if [ "$asset" = '"absent"' ]; then
+case "$asset" in
+  incomplete:*) fail "Empty starter asset ${asset#incomplete:} remains in draft release $id; inspect and remove it only after confirming no upload is active" ;;
+esac
+if [ "$asset" = absent ]; then
   check_write
   uploaded="$(gh api --method POST -H 'Content-Type: application/octet-stream' --input "$manifest" \
     "https://uploads.github.com/repos/$repo/releases/$id/assets?name=release-manifest.json")" || fail 'Cannot upload release manifest'
@@ -89,10 +89,10 @@ if [ "$asset" = '"absent"' ]; then
     .name == "release-manifest.json" and .state == "uploaded" and .digest == $digest
   ' >/dev/null || fail 'Uploaded manifest does not match'
 fi
-[ "$(find_asset "$id")" = '"matching"' ] || fail 'Release manifest readback failed'
+[ "$(find_asset "$id")" = matching ] || fail 'Release manifest readback failed'
 check_write
 gh api --method PATCH "repos/$repo/releases/$id" -F draft=false -f make_latest=false >/dev/null || fail 'Cannot publish release'
 release="$(gh api "repos/$repo/releases/$id")" || fail 'Cannot read published release'
 printf '%s' "$release" | jq -e --arg tag "$tag" '.tag_name == $tag and .draft == false and .immutable == true' >/dev/null || fail 'Published release is not immutable'
-[ "$(find_asset "$id")" = '"matching"' ] || fail 'Published manifest readback failed'
+[ "$(find_asset "$id")" = matching ] || fail 'Published manifest readback failed'
 gh release verify-asset "$tag" "$manifest" --repo "$repo" || fail 'Native release asset verification failed'
