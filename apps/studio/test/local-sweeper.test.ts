@@ -1,13 +1,17 @@
 import { describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
+import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { buildStudioDeployGeneration, STUDIO_DEPLOY_GENERATION_PATH } from "../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
 import { initialStudioOwnerRoster, STUDIO_OWNER_ROSTER_PATH } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
+import { createStudioServer } from "../server/app.ts";
+import { createVendorFetchGuard } from "../server/deps.ts";
 import { startStudioLocalStack } from "../server/local-stack.ts";
 import { createLocalSweeper } from "../server/local-sweeper.ts";
-import { STUDIO_WORK_SWEEP_PATH } from "../server/routes/work.ts";
-import { SIGN_IN_DISPATCH_PATH } from "../server/sign-in-outbox.ts";
+import { studioWorkMountOver } from "../server/runtime.ts";
+import { STUDIO_WORK_SWEEP_PATH, studioWorkRoutes } from "../server/routes/work.ts";
+import { configureSignInDispatch, enqueueSignIn, SIGN_IN_DISPATCH_PATH, SIGN_IN_SWEEP_HEALTH_PATH } from "../server/sign-in-outbox.ts";
 import { testBundleDirectory } from "./bundle.ts";
-import { loopbackRequest } from "./support.ts";
+import { closeServer, listenLoopback, loopbackRequest } from "./support.ts";
 
 /** The local stack mounts the sweep route the deployed app serves, behind the same token check. */
 describe("the local stack's sweep", () => {
@@ -50,8 +54,8 @@ describe("the local stack's sweep", () => {
     const email = "reader@example.test";
     await db.transaction(async (tx) => {
       tx.set(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([email]));
-      tx.set(SIGN_IN_DISPATCH_PATH, { format: "studio-sign-in-dispatch-v1", databaseUid: uid, accepting: true, maxIdleMs: 120_000 });
     });
+    await configureSignInDispatch(db, { databaseUid: uid, accepting: true, maxIdleMs: 120_000, expectedGeneration: null });
     const stack = await startStudioLocalStack({ db, accounts: [email], testOnlyDatabaseUid: uid, bundleDir: await testBundleDirectory() });
     try {
       await stack.sweep();
@@ -74,6 +78,54 @@ describe("the local stack's sweep", () => {
       await stack.sweep();
       expect(stack.resend.messages()).toHaveLength(1);
     } finally {
+      await stack.close();
+    }
+  });
+
+  test.each(["throws", "stalls"] as const)("a mail store that %s cannot block ordinary mounted work or publish health", async (mode) => {
+    const db = new MemoryStateDatabase();
+    const uid = "11111111-1111-4111-8111-111111111111";
+    const email = "reader@example.test";
+    await db.transaction(async (tx) => { tx.set(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([email])); });
+    await configureSignInDispatch(db, { databaseUid: uid, accepting: true, maxIdleMs: 120_000, expectedGeneration: null });
+    const stack = await startStudioLocalStack({ db, accounts: [email], testOnlyDatabaseUid: uid, bundleDir: await testBundleDirectory() });
+    let server: ReturnType<typeof createStudioServer> | undefined;
+    const blocked = Promise.withResolvers<void>();
+    try {
+      await stack.sweep();
+      const health = await db.get(SIGN_IN_SWEEP_HEALTH_PATH);
+      expect(await enqueueSignIn(stack.deps, email, "independent-client", Date.now())).toEqual({ kind: "sent" });
+      const failing: StateDatabase = {
+        get: async (path) => {
+          if (path === SIGN_IN_DISPATCH_PATH) {
+            if (mode === "throws") throw new Error("mail store unavailable");
+            await blocked.promise;
+          }
+          return db.get(path);
+        },
+        listActions: (accountKey, productionId) => db.listActions(accountKey, productionId),
+        transaction: (body) => db.transaction(body),
+      };
+      const sweeper = createLocalSweeper();
+      let sends = 0;
+      const vendorFetch = createVendorFetchGuard([sweeper.certs, { host: "api.resend.com", fetch: async () => { sends++; return Response.json({ id: "test" }); } }]).fetch;
+      const deps = { ...stack.deps, db: failing, sweeperEmail: sweeper.email, vendorFetch };
+      const work = stack.composition().work;
+      if (work === null) throw new Error("missing work runtime");
+      const mount = studioWorkMountOver(deps, work, undefined, 25);
+      server = createStudioServer(deps, [studioWorkRoutes(mount)]);
+      const port = await listenLoopback(server);
+      const audience = `${deps.config.publicOrigin}${STUDIO_WORK_SWEEP_PATH}`;
+      const response = await loopbackRequest(port, { method: "POST", path: STUDIO_WORK_SWEEP_PATH, headers: { authorization: `Bearer ${sweeper.token(audience, Date.now())}` } });
+      expect(response.status).toBe(200);
+      expect(JSON.parse(response.body).refresh.state).toBe("complete");
+      blocked.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      expect(await db.get(SIGN_IN_SWEEP_HEALTH_PATH)).toEqual(health);
+      expect(sends).toBe(0);
+    } finally {
+      blocked.resolve();
+      if (server !== undefined) await closeServer(server);
       await stack.close();
     }
   });

@@ -97,8 +97,8 @@ function textField(body: unknown, name: string): string {
   return typeof value === "string" ? value : "";
 }
 
-async function refuseGlobalIngress(ctx: StudioContext): Promise<boolean> {
-  const retryAfterSeconds = await takeAuthIngress(ctx.deps);
+async function refuseGlobalIngress(ctx: StudioContext, kind: "start" | "verify"): Promise<boolean> {
+  const retryAfterSeconds = await takeAuthIngress(ctx.deps, kind);
   if (retryAfterSeconds === null) return false;
   ctx.json(429, { error: "rate_limited", retryAfterSeconds }, { "retry-after": String(retryAfterSeconds) });
   return true;
@@ -106,7 +106,7 @@ async function refuseGlobalIngress(ctx: StudioContext): Promise<boolean> {
 
 async function requestCode(ctx: StudioContext): Promise<void> {
   requireOrigin(ctx);
-  if (await refuseGlobalIngress(ctx)) return;
+  if (await refuseGlobalIngress(ctx, "start")) return;
   const outcome = await requestSignInCode(ctx.deps, textField(jsonBody(ctx), "email"), clientOf(ctx));
   if (outcome.kind === "invalid_email") return ctx.json(400, { error: "invalid_email" });
   if (outcome.kind === "unavailable") return ctx.json(503, { error: "sign_in_unavailable" });
@@ -118,7 +118,7 @@ async function requestCode(ctx: StudioContext): Promise<void> {
 
 async function verify(ctx: StudioContext): Promise<void> {
   requireOrigin(ctx);
-  if (await refuseGlobalIngress(ctx)) return;
+  if (await refuseGlobalIngress(ctx, "verify")) return;
   const body = jsonBody(ctx);
   const outcome = await verifySignInCode(ctx.deps, textField(body, "email"), textField(body, "code"), clientOf(ctx));
   if (outcome.kind === "rate_limited") {
@@ -132,7 +132,7 @@ async function verify(ctx: StudioContext): Promise<void> {
 
 async function passkeyOptions(ctx: StudioContext): Promise<void> {
   requireOrigin(ctx);
-  if (await refuseGlobalIngress(ctx)) return;
+  if (await refuseGlobalIngress(ctx, "start")) return;
   const outcome = await passkeySignInOptions(ctx.deps, clientOf(ctx));
   if (outcome.kind === "rate_limited") {
     return ctx.json(429, { error: "rate_limited", retryAfterSeconds: outcome.retryAfterSeconds }, { "retry-after": String(outcome.retryAfterSeconds) });
@@ -142,7 +142,7 @@ async function passkeyOptions(ctx: StudioContext): Promise<void> {
 
 async function passkeyVerify(ctx: StudioContext): Promise<void> {
   requireOrigin(ctx);
-  if (await refuseGlobalIngress(ctx)) return;
+  if (await refuseGlobalIngress(ctx, "verify")) return;
   // A body that is not JSON is a refusal like any malformed attempt, never an error: it still counts against the window.
   let body: unknown;
   try {

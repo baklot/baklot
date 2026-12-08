@@ -75,7 +75,7 @@ async function deployedWith(env: Env, secrets: FakeSecrets, firestore: FakeFires
 describe("studio deployed entry", () => {
   test("the configured auth UID must match the actual database before the store or secrets open", async () => {
     const uid = "11111111-1111-4111-8111-111111111111";
-    const env = deployedEnv({ PORT: String(await freePort()), STUDIO_BUNDLE_DIR: await BUNDLE, STUDIO_FIRESTORE_DATABASE_UID: uid });
+    const env = deployedEnv({ PORT: String(await freePort()), STUDIO_BUNDLE_DIR: await BUNDLE, STUDIO_FIRESTORE_DATABASE_UID: uid, STUDIO_AUTH_GLOBAL_LIMIT: "20", STUDIO_AUTH_GLOBAL_WINDOW_MS: "60000" });
     const secrets = fakeSecrets({ [MASTER]: MASTER_BYTES });
     const firestore = fakeFirestore();
     await expect(startDeployedStudio(env, {
@@ -97,7 +97,7 @@ describe("studio deployed entry", () => {
   test("an activated store cannot start a UID-off listener or a mismatched restored copy", async () => {
     const uid = "11111111-1111-4111-8111-111111111111";
     const copyUid = "22222222-2222-4222-8222-222222222222";
-    const env = deployedEnv({ PORT: String(await freePort()), STUDIO_BUNDLE_DIR: await BUNDLE });
+    const env = deployedEnv({ PORT: String(await freePort()), STUDIO_BUNDLE_DIR: await BUNDLE, STUDIO_AUTH_GLOBAL_LIMIT: "20", STUDIO_AUTH_GLOBAL_WINDOW_MS: "60000" });
     const secrets = fakeSecrets({ [MASTER]: MASTER_BYTES });
     const db = new MemoryStateDatabase();
     const start = (candidate: Env, actualUid: string) => startDeployedStudio(candidate, {
@@ -109,6 +109,8 @@ describe("studio deployed entry", () => {
     await expect(start({ ...env, STUDIO_FIRESTORE_DATABASE_UID: copyUid }, copyUid)).rejects.toThrow("activation UID does not match");
     await db.transaction(async (tx) => { tx.set(STUDIO_AUTH_ACTIVATION_PATH, { format: "invalid", databaseUid: uid }); });
     await expect(start(env, uid)).rejects.toThrow("invalid studio admission activation marker");
+    expect(() => readDeployedConfig({ ...env, STUDIO_FIRESTORE_DATABASE_UID: uid, STUDIO_AUTH_GLOBAL_LIMIT: undefined })).toThrow("STUDIO_AUTH_GLOBAL_LIMIT");
+    expect(() => readDeployedConfig({ ...env, STUDIO_FIRESTORE_DATABASE_UID: uid, STUDIO_AUTH_GLOBAL_LIMIT: "1" })).toThrow("at least 2");
     expect(secrets.accessed).toEqual([MASTER, MASTER, MASTER, MASTER]);
   });
 

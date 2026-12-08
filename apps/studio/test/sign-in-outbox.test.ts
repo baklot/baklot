@@ -3,9 +3,9 @@ import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memor
 import type { StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { initialStudioOwnerRoster, nextStudioOwnerRoster, STUDIO_OWNER_ROSTER_PATH } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
 import { changeStudioOwnerRoster } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
-import { drainSignInOutbox, SIGN_IN_DISPATCH_PATH, SIGN_IN_OUTBOX_PATH } from "../server/sign-in-outbox.ts";
+import { configureSignInDispatch, drainSignInOutbox, enqueueSignIn, SIGN_IN_DISPATCH_PATH, SIGN_IN_OUTBOX_PATH, SIGN_IN_SWEEP_HEALTH_PATH } from "../server/sign-in-outbox.ts";
 import { CODE_TTL_MS, MIN_SEND_INTERVAL_MS, codePath, verifySignInCode, type StudioEmailCodeRecord } from "../server/sign-in.ts";
-import { enableSignInDispatch, jsonOf, latestCode, LISTED, ReadHookDb, requestCode, startHarness, verifyCode } from "./sign-in-harness.ts";
+import { enableSignInDispatch, jsonOf, latestCode, LISTED, OTHER_LISTED, ReadHookDb, requestCode, startHarness, verifyCode } from "./sign-in-harness.ts";
 
 const UID = "11111111-1111-4111-8111-111111111111";
 const STRANGER = "stranger@example.com";
@@ -45,10 +45,67 @@ describe("durable sign-in dispatch", () => {
       h.clock.advance(120_001);
       expect((await requestCode(h, LISTED)).status).toBe(503);
       await drainSignInOutbox(h.deps);
-      await h.deps.db.transaction(async (tx) => { tx.set(SIGN_IN_DISPATCH_PATH, { format: "studio-sign-in-dispatch-v1", databaseUid: UID, accepting: false, maxIdleMs: 120_000 }); });
+      await configureSignInDispatch(h.deps.db, { databaseUid: UID, accepting: false, maxIdleMs: 120_000, expectedGeneration: 1 });
       expect((await requestCode(h, LISTED)).status).toBe(503);
       await enableSignInDispatch(h);
       expect((await requestCode(h, LISTED)).status).toBe(202);
+    } finally { await h.close(); }
+  });
+
+  test("pause and resume fence the old lease and heartbeat even when a worker is mid-dispatch", async () => {
+    const { h } = await fixture();
+    try {
+      await enableSignInDispatch(h);
+      const oldHealth = await h.deps.db.get(SIGN_IN_SWEEP_HEALTH_PATH);
+      expect((await requestCode(h, LISTED)).status).toBe(202);
+      let transactions = 0;
+      const racing: StateDatabase = {
+        get: (path) => h.deps.db.get(path),
+        listActions: (accountKey, productionId) => h.deps.db.listActions(accountKey, productionId),
+        transaction: async (body) => {
+          if (++transactions === 2) {
+            expect(await configureSignInDispatch(h.deps.db, { databaseUid: UID, accepting: false, maxIdleMs: 120_000, expectedGeneration: 1 })).toBe(2);
+            await expect(configureSignInDispatch(h.deps.db, { databaseUid: UID, accepting: true, maxIdleMs: 120_000, expectedGeneration: 1 })).rejects.toThrow("stale");
+            expect(await configureSignInDispatch(h.deps.db, { databaseUid: UID, accepting: true, maxIdleMs: 120_000, expectedGeneration: 2 })).toBe(3);
+          }
+          return h.deps.db.transaction(body);
+        },
+      };
+      await drainSignInOutbox({ ...h.deps, db: racing });
+      expect(h.resend.messages()).toHaveLength(0);
+      expect(await h.deps.db.get(SIGN_IN_SWEEP_HEALTH_PATH)).toEqual(oldHealth);
+      expect((await requestCode(h, OTHER_LISTED)).status).toBe(503);
+      await drainSignInOutbox(h.deps);
+      expect(await h.deps.db.get(SIGN_IN_SWEEP_HEALTH_PATH)).toMatchObject({ generation: 3 });
+      expect((await requestCode(h, OTHER_LISTED)).status).toBe(202);
+      expect(await h.deps.db.get(SIGN_IN_DISPATCH_PATH)).toMatchObject({ generation: 3, accepting: true });
+    } finally { await h.close(); }
+  });
+
+  test("unknown intake and a failed older delivery cannot spend the fresh owner's send slots", async () => {
+    const db = new MemoryStateDatabase();
+    await db.transaction(async (tx) => { tx.create(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([LISTED, OTHER_LISTED])); });
+    const h = await startHarness({ db, databaseUid: UID });
+    try {
+      await enableSignInDispatch(h);
+      expect((await requestCode(h, LISTED)).status).toBe(202);
+      const sends: string[] = [];
+      const vendorFetch: typeof h.deps.vendorFetch = async (input, init) => {
+        const mail = JSON.parse(String(init?.body)) as { to: string[] };
+        sends.push(mail.to[0]!);
+        if (mail.to[0] === LISTED) return Response.json({ name: "transport_error" }, { status: 503 });
+        return h.deps.vendorFetch(input, init);
+      };
+      await drainSignInOutbox({ ...h.deps, vendorFetch });
+      h.clock.advance(60_001);
+      for (let index = 0; index < 80; index++) {
+        expect(await enqueueSignIn(h.deps, `unknown-${index}@example.com`, `client-${index}`, h.clock.now())).toEqual({ kind: "sent" });
+      }
+      expect((await requestCode(h, OTHER_LISTED)).status).toBe(202);
+      await drainSignInOutbox({ ...h.deps, vendorFetch });
+      expect(sends).toEqual([LISTED, OTHER_LISTED, LISTED]);
+      expect(h.resend.messages().map((mail) => mail.to)).toEqual([OTHER_LISTED]);
+      expect((await verifyCode(h, OTHER_LISTED, latestCode(h))).status).toBe(200);
     } finally { await h.close(); }
   });
 

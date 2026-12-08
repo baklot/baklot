@@ -140,7 +140,11 @@ export function readStudioConfig(env: Env): StudioConfig {
  */
 export function readDeployedConfig(env: Env): DeployedEnvironment {
   const port = parsePort(required(env, "PORT"));
-  return { ...readDeployedJobConfig(env), bindHost: DEPLOYED_BIND_HOST, port };
+  const deployed = readDeployedJobConfig(env);
+  if (deployed.databaseUid !== undefined && (deployed.config.authIngress === undefined || deployed.config.authIngress.requests < 2)) {
+    throw new Error("STUDIO_AUTH_GLOBAL_LIMIT and STUDIO_AUTH_GLOBAL_WINDOW_MS are required for UID-bound admission; the limit must be at least 2");
+  }
+  return { ...deployed, bindHost: DEPLOYED_BIND_HOST, port };
 }
 
 /**

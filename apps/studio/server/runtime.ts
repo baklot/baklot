@@ -980,8 +980,25 @@ export function studioWorkRuntimeOrNull(deps: StudioServerDeps, studio: StudioRu
  return deps.sweeperEmail === undefined ? null : studioWorkRuntime(deps, studio, options);
 }
 
+const SIGN_IN_SWEEP_BUDGET_MS = 10_000;
+
+async function drainSignInWithinBudget(deps: StudioServerDeps, budgetMs: number): Promise<void> {
+ const controller = new AbortController();
+ let timer: ReturnType<typeof setTimeout> | undefined;
+ const timeout = new Promise<void>((resolve) => {
+  timer = setTimeout(() => { controller.abort(); resolve(); }, budgetMs);
+ });
+ try {
+  await Promise.race([drainSignInOutbox(deps, { signal: controller.signal }).then(() => {}), timeout]);
+ } catch (error) {
+  console.log(JSON.stringify({ event: "sign_in_sweep_failed", reason: error instanceof Error ? error.name : "unknown" }));
+ } finally {
+  if (timer !== undefined) clearTimeout(timer);
+ }
+}
+
 /** The scheduler's route over a sweep runtime that already exists, so the listener builds the runtime once and keeps it. */
-export function studioWorkMountOver(deps: StudioServerDeps, runtime: StudioWorkRuntime, keys?: SweeperKeys): StudioWorkMount | null {
+export function studioWorkMountOver(deps: StudioServerDeps, runtime: StudioWorkRuntime, keys?: SweeperKeys, signInBudgetMs = SIGN_IN_SWEEP_BUDGET_MS): StudioWorkMount | null {
  if (deps.sweeperEmail === undefined) return null;
  return {
   email: deps.sweeperEmail,
@@ -989,9 +1006,11 @@ export function studioWorkMountOver(deps: StudioServerDeps, runtime: StudioWorkR
   keys: keys ?? googleSweeperKeys({ fetch: deps.vendorFetch, clock: runtime.clock }),
   clock: runtime.clock,
   sweep: async () => {
-   const started = Date.now();
-   if (deps.databaseUid !== undefined) await drainSignInOutbox(deps);
-   return sweepStudioWork(runtime, { budgetMs: Math.max(1, STUDIO_WORK_SWEEP_BUDGET_MS - (Date.now() - started)) });
+   const [result] = await Promise.all([
+    sweepStudioWork(runtime, { budgetMs: STUDIO_WORK_SWEEP_BUDGET_MS }),
+    deps.databaseUid === undefined ? Promise.resolve() : drainSignInWithinBudget(deps, signInBudgetMs),
+   ]);
+   return result;
   },
  };
 }

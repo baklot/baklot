@@ -40,6 +40,25 @@ describe("shared authentication ingress", () => {
     }));
   });
 
+  test("strict start traffic cannot spend the separate verification budget", async () => {
+    const db = new MemoryStateDatabase();
+    let now = START;
+    const config = readStudioConfig({ STUDIO_PUBLIC_ORIGIN: ORIGIN, STUDIO_AUTH_GLOBAL_LIMIT: "4", STUDIO_AUTH_GLOBAL_WINDOW_MS: "60000" });
+    const deps = testDeps({ db, databaseUid: "11111111-1111-4111-8111-111111111111", config, clock: { now: () => now } });
+    await withServer(deps, [], async (first) => withServer(deps, [], async (second) => {
+      const send = (port: number, path: string) => loopbackRequest(port, { method: "POST", path, headers: { origin: ORIGIN, "content-type": "application/json" }, body: json({}) });
+      expect((await send(first, "/auth/passkey/options")).status).toBe(200);
+      expect((await send(second, "/auth/passkey/options")).status).toBe(200);
+      expect((await send(first, "/auth/passkey/options")).status).toBe(429);
+      expect((await send(first, "/auth/verify")).status).toBe(400);
+      expect((await send(second, "/auth/passkey/verify")).status).toBe(400);
+      expect((await send(first, "/auth/verify")).status).toBe(429);
+      now += 60_000;
+      expect((await send(second, "/auth/passkey/options")).status).toBe(200);
+      expect((await send(second, "/auth/verify")).status).toBe(400);
+    }));
+  });
+
   test("the deployment supplies both bounded budget settings or neither", () => {
     const base = { STUDIO_PUBLIC_ORIGIN: ORIGIN };
     expect(readStudioConfig(base).authIngress).toBeUndefined();

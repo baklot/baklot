@@ -6,7 +6,7 @@ import { readStudioConfig } from "../server/config.ts";
 import { createVendorFetchGuard, type StudioClock, type StudioServerDeps, type VendorFetchMount } from "../server/deps.ts";
 import { createCapturedResend, type CapturedResend, type MailMessage } from "../server/mail.ts";
 import { authRoutes } from "../server/routes/auth.ts";
-import { drainSignInOutbox, SIGN_IN_DISPATCH_PATH } from "../server/sign-in-outbox.ts";
+import { configureSignInDispatch, drainSignInOutbox, SIGN_IN_DISPATCH_PATH } from "../server/sign-in-outbox.ts";
 import { closeServer, listenLoopback, loopbackRequest, testDeps, type LoopbackResponse } from "./support.ts";
 
 export const ORIGIN = "http://localhost:4317";
@@ -221,9 +221,8 @@ export function requestCode(h: SignInHarness, email: string, client?: string): P
 export async function enableSignInDispatch(h: SignInHarness): Promise<void> {
   const uid = h.deps.databaseUid;
   if (uid === undefined) throw new Error("test requires database UID");
-  await h.deps.db.transaction(async (tx) => {
-    tx.set(SIGN_IN_DISPATCH_PATH, { format: "studio-sign-in-dispatch-v1", databaseUid: uid, accepting: true, maxIdleMs: 120_000 });
-  });
+  const current = await h.deps.db.get<{ readonly generation: number }>(SIGN_IN_DISPATCH_PATH);
+  await configureSignInDispatch(h.deps.db, { databaseUid: uid, accepting: true, maxIdleMs: 120_000, expectedGeneration: current?.generation ?? null });
   await drainSignInOutbox(h.deps);
 }
 export function verifyCode(h: SignInHarness, email: string, code: string, client?: string): Promise<LoopbackResponse> {
