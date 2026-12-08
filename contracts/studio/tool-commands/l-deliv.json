@@ -51,7 +51,9 @@
         "-ar",
         "48000",
         "-ac",
-        "2",
+        {
+          "param": "channels"
+        },
         "-af",
         {
           "param": "gain-filter"
@@ -88,6 +90,12 @@
           "pattern": "^scale=[0-9]+:[0-9]+:flags=lanczos,format=yuv420p$",
           "min": null,
           "max": null
+        },
+        "channels": {
+          "kind": "number",
+          "pattern": "^[12]$",
+          "min": 1,
+          "max": 2
         },
         "gain-filter": {
           "kind": "filter",
@@ -134,7 +142,9 @@
         "-ar",
         "48000",
         "-ac",
-        "2",
+        {
+          "param": "channels"
+        },
         "-af",
         {
           "param": "gain-filter"
@@ -165,6 +175,12 @@
           "pattern": null,
           "min": null,
           "max": null
+        },
+        "channels": {
+          "kind": "number",
+          "pattern": "^[12]$",
+          "min": 1,
+          "max": 2
         },
         "gain-filter": {
           "kind": "filter",
