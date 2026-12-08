@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
+import { StateValueIntegrityError } from "../../../packages/pipeline/src/hosted/state-values.ts";
 import { seedStarterFixture } from "../../../packages/pipeline/test/studio/fixtures/starter-production.ts";
 import { studioRuntimeOf } from "../server/app.ts";
 import { sessionPath } from "../server/session.ts";
-import { AgentAccessLost, assertAgentAccessCurrent, tokenRequest, verifyAccessToken } from "../server/oauth.ts";
+import { AgentAccessLost, assertAgentAccessCurrent, consentView, decideConsent, tokenRequest, verifyAccessToken } from "../server/oauth.ts";
 import { strictAdmissionDatabase } from "../../../packages/pipeline/src/hosted/studio/admission-reader.ts";
 import { assertStudioAccessCurrent, studioAccessOf, StudioAccessRefused } from "../../../packages/pipeline/src/hosted/studio/access.ts";
 import { initialStudioOwnerRoster, nextStudioOwnerRoster, parseStudioOwnerRoster, STUDIO_OWNER_ROSTER_PATH } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
@@ -75,6 +76,14 @@ describe("owner admission on mounted production routes", () => {
       if (code === null) throw new Error("no authorization code");
       const exchange = new URLSearchParams({ grant_type: "authorization_code", code, client_id: pendingClient, redirect_uri: CLIENT_REDIRECT, code_verifier: verifier });
       const refresh = new URLSearchParams({ grant_type: "refresh_token", refresh_token: connected.refresh, client_id: clientId });
+      const unapprovedClient = await registeredClient(port);
+      const unapproved = await request(port, owner, "GET", authorizePath(unapprovedClient, verifierOf()));
+      const unapprovedId = requestIdOf(unapproved.headers.location);
+      const brokenDb = MemoryStateDatabase.fromDocuments(db.exportDocuments());
+      await brokenDb.transaction(async (tx) => { tx.delete(STUDIO_OWNER_ROSTER_PATH); });
+      const unchanged = brokenDb.exportDocuments();
+      await expect(verifyAccessToken({ ...deps, db: brokenDb }, connected.access)).rejects.toBeInstanceOf(StateValueIntegrityError);
+      expect(brokenDb.exportDocuments()).toEqual(unchanged);
       const ownRoot = `/api/studio/productions/${ownId}`;
       expect((await request(port, owner, "GET", ownRoot)).status).toBe(200);
       const stage = await request(port, owner, "GET", `${ownRoot}/stages/pages`);
@@ -92,6 +101,8 @@ describe("owner admission on mounted production routes", () => {
       });
       expect((await request(port, owner, "GET", ownRoot)).status).toBe(404);
       expect(await verifyAccessToken(deps, connected.access)).toBeNull();
+      await expect(consentView(deps, unapprovedId, ACCOUNT)).rejects.toMatchObject({ code: "not_found" });
+      await expect(decideConsent(deps, unapprovedId, ACCOUNT, "allow")).rejects.toMatchObject({ code: "access_denied" });
       await expect(db.transaction((tx) => assertAgentAccessCurrent(tx, authenticated, deps.clock.now()))).rejects.toBeInstanceOf(AgentAccessLost);
       const tokensBefore = [...db.exportDocuments().keys()].filter((path) => path.startsWith("studioAgentTokens/")).length;
       await expect(tokenRequest(deps, exchange)).rejects.toMatchObject({ code: "invalid_grant" });

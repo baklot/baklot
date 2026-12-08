@@ -100,6 +100,7 @@ interface AuthorizationRequestRecord {
   readonly databaseUid?: string;
   readonly ownerAdmission?: AgentOwnerAdmission;
   readonly operatorProof?: true;
+  readonly proofSession?: string;
 }
 
 interface CodeRecord {
@@ -440,7 +441,7 @@ export function checkAuthorizeParams(query: URLSearchParams): AuthorizeParams | 
 }
 
 /** Records a pending consent for a signed-in person. The request is single use and expires in REQUEST_TTL_MS. */
-export async function openAuthorizationRequest(deps: StudioServerDeps, target: AuthorizeTarget, params: AuthorizeParams, accountId: string): Promise<string> {
+export async function openAuthorizationRequest(deps: StudioServerDeps, target: AuthorizeTarget, params: AuthorizeParams, accountId: string, proofSession?: string): Promise<string> {
   const requestId = secret();
   const now = deps.clock.now();
   const record: AuthorizationRequestRecord = {
@@ -463,7 +464,8 @@ export async function openAuthorizationRequest(deps: StudioServerDeps, target: A
     const account = await tx.get<StudioAccountRecord>(accountPath(accountId));
     if (account === null) throw new OAuthRefused("access_denied");
     if (operatorProofVerified(deps.proof, account)) {
-      tx.create<AuthorizationRequestRecord>(requestPath(requestId), { ...record, operatorProof: true });
+      if (proofSession === undefined || !await parentSessionLive(tx, proofSession, accountId, now, deps.proof, deps.databaseUid)) throw new OAuthRefused("access_denied");
+      tx.create<AuthorizationRequestRecord>(requestPath(requestId), { ...record, operatorProof: true, proofSession });
       return;
     }
     const stamp = await studioOwnerAdmissionFrom(tx, { accountId, email: account.email });
@@ -490,9 +492,19 @@ export interface ConsentView {
 }
 
 export async function consentView(deps: StudioServerDeps, requestId: string, accountId: string, timeZone = ""): Promise<ConsentView> {
-  const record = openRequest(await deps.db.get<AuthorizationRequestRecord>(requestPath(requestId)), accountId, deps.clock.now(), deps.databaseUid);
-  const client = liveClient(await deps.db.get<AgentClientRecord>(clientPath(record.clientId)), deps.clock.now());
-  if (client === null) throw new OAuthRefused("not_found");
+  const { record, client } = await deps.db.transaction(async (tx) => {
+    const now = deps.clock.now();
+    const record = openRequest(await tx.get<AuthorizationRequestRecord>(requestPath(requestId)), accountId, now, deps.databaseUid);
+    if (deps.databaseUid !== undefined || requiresStrictAdmission(tx)) {
+      const allowed = record.operatorProof === true
+        ? record.proofSession !== undefined && await parentSessionLive(tx, record.proofSession, accountId, now, deps.proof, deps.databaseUid)
+        : await ordinaryOwnerLive(tx, accountId, record.ownerAdmission, true);
+      if (!allowed) throw new OAuthRefused("not_found");
+    }
+    const client = liveClient(await tx.get<AgentClientRecord>(clientPath(record.clientId)), now);
+    if (client === null) throw new OAuthRefused("not_found");
+    return { record, client };
+  });
   const options: Intl.DateTimeFormatOptions = {
     year: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "short",
   };
@@ -524,7 +536,7 @@ export async function decideConsent(deps: StudioServerDeps, requestId: string, a
     const record = openRequest(await tx.get<AuthorizationRequestRecord>(requestPath(requestId)), accountId, now, deps.databaseUid);
     if (decision === "allow" && (deps.databaseUid !== undefined || requiresStrictAdmission(tx))) {
       const authorized = record.operatorProof === true
-        ? proofSession !== undefined && await parentSessionLive(tx, proofSession, accountId, now, deps.proof, deps.databaseUid)
+        ? proofSession !== undefined && record.proofSession === proofSession && await parentSessionLive(tx, proofSession, accountId, now, deps.proof, deps.databaseUid)
         : proofSession === undefined && await ordinaryOwnerLive(tx, accountId, record.ownerAdmission, true);
       if (!authorized) throw new OAuthRefused("access_denied");
     }

@@ -17,7 +17,7 @@ import {
   SIGN_IN_PATH,
   tokenRequest,
 } from "../oauth.ts";
-import { browserSessionOf, requireSignedInWrite, type BrowserSession, type LiveSession } from "../session.ts";
+import { browserSessionOf, requireSignedInWrite, sessionCookieName, sessionTokenOf, type BrowserSession, type LiveSession } from "../session.ts";
 import { digestOf } from "../identity.ts";
 import { refuseBearer } from "./browser-act.ts";
 import { clientOf } from "./auth.ts";
@@ -103,7 +103,9 @@ export const oauthRoutes: StudioRouteModule = [
           redirect(ctx, `${origin}${SIGN_IN_PATH}?next=${encodeURIComponent(ctx.url.pathname + ctx.url.search)}`);
           return;
         }
-        const requestId = await openAuthorizationRequest(ctx.deps, target, params, session.accountId);
+        const token = session.operatorIssued ? sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config)) : undefined;
+        if (session.operatorIssued && token === undefined) throw new HttpError(401, "unauthenticated");
+        const requestId = await openAuthorizationRequest(ctx.deps, target, params, session.accountId, token === undefined ? undefined : digestOf(token));
         redirect(ctx, `${origin}${CONSENT_PATH}?request=${encodeURIComponent(requestId)}`);
       });
     },
