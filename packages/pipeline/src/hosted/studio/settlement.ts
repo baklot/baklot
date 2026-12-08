@@ -25,6 +25,7 @@ import { studioDigest, type StudioRunValue, type StudioSynchronousReceipt } from
 import type { StudioAddress } from "./controller-core.ts";
 import type { StudioMediaStore } from "./media-ports.ts";
 import { studioQuoteDigest, type StudioQuoteBinding, type StudioQuotedSettlementRate } from "./quotes.ts";
+import { PROVIDER_POLL_EVIDENCE_MAX_BYTES } from "./poll-limits.ts";
 
 export const STUDIO_COST_EVIDENCE_FORMAT = "studio-cost-evidence-v1";
 export const STUDIO_POLL_EVIDENCE_POINTER_FORMAT = "studio-poll-evidence-pointer-v1";
@@ -229,6 +230,7 @@ export async function readStudioSettlementHold(reader: Pick<StateDatabase, "get"
   try { return studioDigest(evidence) === hold.evidenceDigest ? hold : null; } catch { return null; }
  }
  if ((METERED_KINDS[operation.endpointId ?? ""] === "atlas-prediction-price-v1" && hold.reason === "unreported") ||
+  (operation.provider === "sand" && operation.endpointId === "sand.video" && hold.reason === "unreported") ||
   ((operation.endpointId === "kie.video" || operation.endpointId === "kie.music") && (hold.reason === "unreported" || hold.reason === "unrated"))) {
   return await verifiedPollEvidence(reader, accountId, operation, hold.evidenceDigest) === null ? null : hold;
  }
@@ -371,6 +373,39 @@ async function verifiedPollEvidence(reader: Pick<StateDatabase, "get">, accountI
   httpStatus: poll.httpStatus, responseDigest: poll.responseDigest, ...(poll.endpointId === undefined ? {} : { endpointId: poll.endpointId }),
  };
  return `sha256:${createHash("sha256").update(JSON.stringify(evidence)).digest("hex")}` === evidenceDigest ? poll : null;
+}
+
+export type SavedSandPoll = { readonly kind: "absent" | "invalid" | "unavailable" } | { readonly kind: "terminal"; readonly status: "succeeded" | "failed" | "cancelled" | "expired"; readonly evidenceDigest: string };
+
+/** Verify the persisted response bytes and the account, job, nonce and credential that captured them. */
+export async function readSavedSandPoll(reader: Pick<StateDatabase, "get">, accountId: string, operation: ProviderOperation, readBytes: ((digest: string) => Promise<Uint8Array>) | undefined): Promise<SavedSandPoll> {
+ const pointer = await reader.get<StudioPollEvidencePointer>(studioPollEvidencePointerPath(accountId, operation.id));
+ if (pointer === null) return { kind: "absent" };
+ if (operation.provider !== "sand" || operation.endpointId !== "sand.video" || operation.model !== "magi-2" || operation.state !== "acknowledged") return { kind: "invalid" };
+ const poll = await verifiedPollEvidence(reader, accountId, operation, pointer.pollEvidenceDigest);
+ if (poll === null) return { kind: "invalid" };
+ if (readBytes === undefined) return { kind: "unavailable" };
+ let bytes: Uint8Array;
+ try { bytes = await readBytes(poll.responseDigest); } catch { return { kind: "unavailable" }; }
+ try {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength < 1 || bytes.byteLength > PROVIDER_POLL_EVIDENCE_MAX_BYTES || `sha256:${createHash("sha256").update(bytes).digest("hex")}` !== poll.responseDigest) return { kind: "invalid" };
+  const body: unknown = JSON.parse(new TextDecoder().decode(bytes));
+  if (!isObject(body) || (body.id !== undefined && body.id !== operation.providerJobId)) return { kind: "invalid" };
+  if (body.status !== "succeeded" && body.status !== "failed" && body.status !== "cancelled" && body.status !== "expired") return { kind: "invalid" };
+  if (body.status === "succeeded" && (!isObject(body.content) || typeof body.content.video_url !== "string" || !body.content.video_url)) return { kind: "invalid" };
+  return { kind: "terminal", status: body.status, evidenceDigest: pointer.pollEvidenceDigest };
+ } catch { return { kind: "invalid" }; }
+}
+
+/** Fence a recovered receipt again inside the action's finishing transaction. */
+export async function savedSandPollStillBound(reader: Pick<StateDatabase, "get">, accountId: string, operation: ProviderOperation, evidenceDigest: string): Promise<boolean> {
+ const current = await reader.get<ProviderOperation>(hostedOperationPath(accountId, operation.id));
+ if (!current || current.state !== "acknowledged" || current.id !== operation.id || current.productionId !== operation.productionId ||
+  current.parentActionId !== operation.parentActionId || current.provider !== operation.provider || current.model !== operation.model ||
+  current.operationClass !== operation.operationClass || current.endpointId !== operation.endpointId || current.logicalStepId !== operation.logicalStepId ||
+  current.requestDigest !== operation.requestDigest || current.transportDigest !== operation.transportDigest || current.providerJobId !== operation.providerJobId ||
+  current.dispatchNonce !== operation.dispatchNonce || current.credentialRevision !== operation.credentialRevision) return false;
+ return await verifiedPollEvidence(reader, accountId, current, evidenceDigest) !== null;
 }
 
 export type StudioOxenPollStatus = "failed" | "cancelled" | "succeeded" | "pending" | "unparseable";
@@ -746,7 +781,7 @@ export async function settleStudioOperation(db: StateDatabase, address: { readon
   }
   return { status: "waiting", operationId: operation.id, reason: result.reason };
  }
- if (METERED_KINDS[endpointId] === undefined && endpointId !== "oxen.video" && endpointId !== "elevenlabs.sfx") return { status: "waiting", operationId: operation.id, reason: "no metered price for this endpoint: needs an operator attestation" };
+ if (METERED_KINDS[endpointId] === undefined && endpointId !== "oxen.video" && endpointId !== "sand.video" && endpointId !== "elevenlabs.sfx") return { status: "waiting", operationId: operation.id, reason: "no metered price for this endpoint: needs an operator attestation" };
  return settleMetered(db, address, operation, options);
 }
 
@@ -801,7 +836,8 @@ async function settleMetered(db: StateDatabase, address: { readonly accountId: s
   (endpointId === "elevenlabs.tts" && isObject(response) && isObject(response["headers"]) && response["headers"]["character-cost"] === undefined) ||
   ((endpointId === "kie.video" || endpointId === "kie.music") && data?.["state"] === "success" && data["taskId"] === operation.providerJobId && data["creditsConsumed"] == null) ||
   (endpointId.startsWith("atlas.") && data?.["status"] === "completed" && data["id"] === operation.providerJobId) ||
-  (endpointId === "oxen.video" && isObject(response) && response["status"] === "succeeded" && response["generation_id"] === operation.providerJobId);
+  (endpointId === "oxen.video" && isObject(response) && response["status"] === "succeeded" && response["generation_id"] === operation.providerJobId) ||
+  (endpointId === "sand.video" && operation.provider === "sand" && isObject(response) && response["status"] === "succeeded" && (response["id"] === undefined || response["id"] === operation.providerJobId));
  if (unreported) {
   await markCostHold(db, accountId, operation, "unreported", evidenceDigest, sync ? "sync" : "poll");
   return waiting(endpointId === "oxen.video" || endpointId === "elevenlabs.sfx" ? "no metered price for this endpoint: needs an operator attestation" : "the completed response reports no metered price");

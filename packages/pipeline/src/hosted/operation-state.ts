@@ -621,8 +621,9 @@ export class OperationRepository {
    const atlasRoute = atlasPollRoute(operation.model);
    const atlas = (endpoint === "atlas.video" || endpoint === "atlas.image" || endpoint === "atlas.audio" || endpoint === "atlas.3d") && atlasRoute !== null && url.host === "api.atlascloud.ai" && /^[a-zA-Z0-9_-]{1,500}$/.test(operation.providerJobId) && !url.search && url.pathname === `/api/v1/model/${atlasRoute.path}/${operation.providerJobId}`;
    const oxen = endpoint === "oxen.video" && url.host === "hub.oxen.ai" && /^[A-Za-z0-9_-]+$/.test(operation.providerJobId) && !url.search && url.pathname === `/api/ai/queue/${operation.providerJobId}`;
-   const expectedTransport = endpoint === "oxen.video" ? "oxen.video.poll" : endpoint;
-   if ((!kie && !fal && !atlas && !oxen) || transport.endpointId !== expectedTransport || transport.method !== "GET" || transport.bodyDigest !== emptyBody || url.protocol !== "https:" || url.username || url.password || url.hash) throw new StateConflict("poll transport binding conflict");
+   const sand = operation.provider === "sand" && operation.model === "magi-2" && operation.operationClass === "shot-video" && endpoint === "sand.video" && url.host === "api.sand.ai" && !url.search && url.pathname === `/compatible/ark/api/v3/contents/generations/tasks/${encodeURIComponent(operation.providerJobId)}`;
+   const expectedTransport = endpoint === "oxen.video" || endpoint === "sand.video" ? `${endpoint}.poll` : endpoint;
+   if ((!kie && !fal && !atlas && !oxen && !sand) || transport.endpointId !== expectedTransport || transport.method !== "GET" || transport.bodyDigest !== emptyBody || url.protocol !== "https:" || url.username || url.password || url.hash) throw new StateConflict("poll transport binding conflict");
    await this.options.authority.dispatch(tx, { ...context, operation, phase: "poll" });
   });
  }

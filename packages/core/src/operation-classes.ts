@@ -106,7 +106,7 @@ export const OPERATION_CLASSES: Readonly<Record<OperationClass, OperationClassDe
     spendClass: "production",
     owningStation: { kind: "fixed", station: "takes" },
     routedByPrice: true,
-    launchProviders: ["kie", "atlasCloud", "oxen"],
+    launchProviders: ["kie", "atlasCloud", "oxen", "sand"],
     job: "Shot video from an approved still",
     sharedLibrary: false,
     requiredCapabilities: ["startFrame", "imageToVideo"],

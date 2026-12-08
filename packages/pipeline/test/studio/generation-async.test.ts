@@ -6,9 +6,13 @@ import type { SelectionQuote } from "../../../core/src/provider-selection.ts";
 import type { ArtifactStore, StoredArtifact } from "../../../core/src/ports.ts";
 import { paidFetch } from "../../../core/src/spend-authority.ts";
 import { syntheticPng } from "../../../providers/test/wire-fakes/png.ts";
+import { createStudioVideoTransport } from "../../../cli/src/studio/video-transport.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedActionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type StateDatabase } from "../../src/hosted/production-state.ts";
-import { currentHostedOperationId, hostedOperationPath, operationInputDigest, type ProviderOperation } from "../../src/hosted/operation-state.ts";
+import { currentHostedOperationId, hostedOperationPath, operationInputDigest, OperationRepository, type ProviderOperation } from "../../src/hosted/operation-state.ts";
+import { captureProviderPollEvidence } from "../../src/hosted/provider-poll-evidence.ts";
+import { reservationPath } from "../../src/hosted/budget-state.ts";
+import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { loadStudioBindingState, openStudioStillRound } from "../../src/hosted/studio/controller.ts";
 import { commitStudioTransition, loadStudioRun, readStudioHead, studioProduction, StudioControllerRefused, type StudioAddress } from "../../src/hosted/studio/controller-core.ts";
 import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
@@ -32,7 +36,13 @@ import {
 import { studioGateBinding } from "../../src/hosted/studio/graph.ts";
 import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
 import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../src/hosted/studio/media-fetch.ts";
-import { executeStudioGeneration, type StudioGenerationClaim, type StudioGenerationRuntime } from "../../src/hosted/studio/generation.ts";
+import { executeStudioGeneration, loadStudioGenerationContext, type StudioGenerationClaim, type StudioGenerationRuntime } from "../../src/hosted/studio/generation.ts";
+import { studioGenerationRequest } from "../../src/hosted/studio/admission.ts";
+import { STUDIO_POLL_UNUSABLE_LIMIT_MS } from "../../src/hosted/studio/poll-limits.ts";
+import { unverifiedWriteOffHold } from "../../src/hosted/studio/unverified-write-off.ts";
+import { studioShotAttempts } from "../../src/hosted/studio/attempts.ts";
+import { STUDIO_RETRY_FORMAT, studioActPaths, studioLastAttempt, studioRetryOffer } from "../../src/hosted/studio/production-authority.ts";
+import { readSavedSandPoll } from "../../src/hosted/studio/settlement.ts";
 import { enqueueFundedGeneration as enqueueStudioGeneration } from "./funding.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../../src/hosted/workflow-graph.ts";
 import { F3_ACCOUNT_ID, F3_OWNER_ID, F3_PRODUCTION_ID, F3_SHOT_IDS, type F3Seeded } from "./fixtures/produce-production.ts";
@@ -199,6 +209,12 @@ class MemoryArtifacts implements ArtifactStore {
   async verify(digest: ArtifactDigest): Promise<boolean> {
     const blob = this.blobs.get(digest);
     return blob !== undefined && `sha256:${createHash("sha256").update(blob.bytes).digest("hex")}` === digest;
+  }
+
+  async readBytes(digest: string): Promise<Uint8Array> {
+    const blob = this.blobs.get(digest);
+    if (!blob) throw new Error("missing artifact");
+    return blob.bytes;
   }
 }
 
@@ -679,4 +695,129 @@ describe("the asynchronous take: submit, acknowledgement, poll and finish (E11a,
     expect(await w.artifacts.get(evidence)).not.toBeNull();
     expect(vendor.creates).toBe(1);
   });
+});
+
+test("a resumed Sand result does not re-sign its expired input", async () => {
+  const w = await approvedWorld();
+  const vendor = new VendorFake();
+  const take = await enqueueTake(w);
+  const first = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, take.actionId, take.production.revision), runtimeFor(w, new AsyncTransport(KIE, vendor), "kie"));
+  expect(first.outcome).toMatchObject({ outcome: "waiting_provider" });
+  const original = await operationOf(w.db, "shot/SH02/take/1");
+  if (!original || !take.payload.startFrame) throw new Error("missing operation or frame");
+  const loaded = await loadStudioGenerationContext(w.db, ADDRESS, w.seeded.release);
+  const request = studioGenerationRequest({ state: loaded.state, shotId: "SH02", operationClass: "shot-video", model: { provider: "sand", model: "magi-2" }, steering: [], startFrame: take.payload.startFrame });
+  await w.db.transaction(async (tx) => {
+    tx.set(hostedOperationPath(ACCOUNT, original.id), { ...original, provider: "sand", model: "magi-2", endpointId: "sand.video", requestDigest: operationInputDigest(request as unknown as Json) });
+    tx.set(`providerCredentials/${hostedCredentialDocumentId(ACCOUNT, "sand")}`, { schema: 1, state: "active", revision: original.credentialRevision });
+  });
+  const bound = await operationOf(w.db, "shot/SH02/take/1");
+  if (!bound?.providerJobId) throw new Error("missing acknowledged Sand job");
+  const earlier = new TextEncoder().encode(JSON.stringify({ status: "succeeded", content: { video_url: "https://files.example/older-result.mp4" }, id: bound.providerJobId }));
+  await captureProviderPollEvidence({ db: w.db, store: w.artifacts, accountId: ACCOUNT, operation: bound, providerJobId: bound.providerJobId, httpStatus: 200, responseBytes: earlier });
+  let preparations = 0;
+  const transport: StudioMediaTransport = {
+    async prepare() { preparations++; throw new Error("expired input must not be re-signed"); },
+    async send() { throw new Error("must not resubmit"); },
+    async poll(context) {
+      const response = await paidFetch("sand.video.poll", `https://api.sand.ai/compatible/ark/api/v3/contents/generations/tasks/${context.providerJobId}`, { method: "GET" }, async () => Response.json({ id: context.providerJobId, status: "succeeded", content: { video_url: "https://files.example/result.mp4" } }));
+      return { state: "result", bytes: TAKE_BYTES, mediaType: "video/mp4", evidence: { httpStatus: response.status, responseBytes: new Uint8Array(await response.arrayBuffer()) } };
+    },
+  };
+  const done = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, take.actionId, take.production.revision), { ...runtimeFor(w, transport, "sand"), readPollEvidence: (digest) => w.artifacts.readBytes(digest) });
+  expect(done.outcome).toMatchObject({ outcome: "result", artifactId: "take/SH02/1" });
+  expect(preparations).toBe(0);
+  expect((await operationOf(w.db, "shot/SH02/take/1"))?.state).toBe("result_ready");
+});
+
+test("a persisted Sand terminal receipt resumes without another conflicting poll", async () => {
+  const w = await approvedWorld();
+  const vendor = new VendorFake();
+  const take = await enqueueTake(w);
+  await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, take.actionId, take.production.revision), runtimeFor(w, new AsyncTransport(KIE, vendor), "kie"));
+  const original = await operationOf(w.db, "shot/SH02/take/1");
+  if (!original || !take.payload.startFrame) throw new Error("missing operation or frame");
+  const loaded = await loadStudioGenerationContext(w.db, ADDRESS, w.seeded.release);
+  const request = studioGenerationRequest({ state: loaded.state, shotId: "SH02", operationClass: "shot-video", model: { provider: "sand", model: "magi-2" }, steering: [], startFrame: take.payload.startFrame });
+  const operation: ProviderOperation = { ...original, provider: "sand", model: "magi-2", endpointId: "sand.video", requestDigest: operationInputDigest(request as unknown as Json) };
+  await w.db.transaction(async (tx) => {
+    tx.set(hostedOperationPath(ACCOUNT, operation.id), operation);
+    tx.set(`providerCredentials/${hostedCredentialDocumentId(ACCOUNT, "sand")}`, { schema: 1, state: "active", revision: operation.credentialRevision });
+  });
+  const receipt = new TextEncoder().encode(JSON.stringify({ id: operation.providerJobId, status: "failed" }));
+  await captureProviderPollEvidence({ db: w.db, store: w.artifacts, accountId: ACCOUNT, operation, providerJobId: operation.providerJobId!, httpStatus: 200, responseBytes: receipt });
+  expect(await readSavedSandPoll(w.db, ACCOUNT, operation, async () => new Uint8Array([0]))).toEqual({ kind: "invalid" });
+  expect(await readSavedSandPoll(w.db, ACCOUNT, operation, async () => { throw new Error("storage temporarily unavailable"); })).toEqual({ kind: "unavailable" });
+  expect(await readSavedSandPoll(w.db, "other-account", operation, (digest) => w.artifacts.readBytes(digest))).toEqual({ kind: "absent" });
+  expect(await readSavedSandPoll(w.db, ACCOUNT, { ...operation, credentialRevision: operation.credentialRevision + 1 }, (digest) => w.artifacts.readBytes(digest))).toEqual({ kind: "invalid" });
+  expect(await readSavedSandPoll(w.db, ACCOUNT, { ...operation, providerJobId: "other-job" }, (digest) => w.artifacts.readBytes(digest))).toEqual({ kind: "invalid" });
+  let polls = 0;
+  const transport: StudioMediaTransport = {
+    async prepare() { throw new Error("must not prepare"); },
+    async send() { throw new Error("must not submit"); },
+    async poll(context) {
+      polls++;
+      const response = await paidFetch("sand.video.poll", `https://api.sand.ai/compatible/ark/api/v3/contents/generations/tasks/${context.providerJobId}`, { method: "GET" }, async () => Response.json({ status: "failed", id: context.providerJobId }));
+      return { state: "failed", reason: "failed", evidence: { httpStatus: response.status, responseBytes: new Uint8Array(await response.arrayBuffer()) } };
+    },
+  };
+  const runtime = { ...runtimeFor(w, transport, "sand"), readPollEvidence: (digest: string) => w.artifacts.readBytes(digest) };
+  const done = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, take.actionId, take.production.revision), runtime);
+  expect(done.outcome).toMatchObject({ outcome: "held", reason: "submission_unknown", route: "A" });
+  expect(polls).toBe(0);
+  expect((await operationOf(w.db, "shot/SH02/take/1"))?.state).toBe("acknowledged");
+
+  const operations = new OperationRepository(w.db, ACCOUNT, { clock, maxClockSkewMs: 0, authority: {
+    quote: async () => { throw new Error("unexpected quote"); }, dispatch: async () => {}, cost: async () => { throw new Error("unexpected cost"); },
+  } });
+  await operations.writeOffOperation({ operationId: operation.id, evidenceDigest: "synthetic-owner-write-off", states: ["acknowledged"], basis: "owner_unverified" });
+  const after = await loadStudioGenerationContext(w.db, ADDRESS, w.seeded.release);
+  const digest = studioShotAttempts({ state: after.state, run: after.run, review: after.review, policy: after.state.policy, shotId: "SH02" }).take.inputDigest;
+  const offer = studioRetryOffer(after.run, "SH02", "take", digest);
+  const previous = studioLastAttempt(after.run, "SH02", "take");
+  if (!offer || !previous || digest === null) throw new Error("retry was not offered");
+  await w.db.transaction(async (tx) => tx.create(studioActPaths.retry(ADDRESS, offer.retryId), {
+    format: STUDIO_RETRY_FORMAT, id: offer.retryId, productionId: PRODUCTION, stageId: "takes", shotId: "SH02", kind: "take",
+    heldAt: previous.attempt.at, tries: previous.tries, inputDigest: digest, actor: OWNER, createdAt: NOW,
+  }));
+  const retry = await enqueueStudioGeneration(w.db, ADDRESS, { ...TAKE, authority: { kind: "retry", stageId: "takes", retryId: offer.retryId } }, { release: w.seeded.release, clock });
+  expect(retry.payload).toMatchObject({ attempt: 2, logicalStepId: "shot/SH02/take/2", expectedOrdinal: 0, startFrame: take.payload.startFrame });
+  const nextVendor = new VendorFake();
+  const next = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, retry.actionId, retry.production.revision), runtimeFor(w, new AsyncTransport(KIE, nextVendor), "kie"));
+  expect(next.outcome).toMatchObject({ outcome: "waiting_provider" });
+  expect(nextVendor.creates).toBe(1);
+});
+
+test("an oversized Sand poll past the deadline becomes an owner-resolvable hold", async () => {
+  const w = await approvedWorld();
+  const vendor = new VendorFake();
+  const take = await enqueueTake(w);
+  await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, take.actionId, take.production.revision), runtimeFor(w, new AsyncTransport(KIE, vendor), "kie"));
+  const original = await operationOf(w.db, "shot/SH02/take/1");
+  if (!original || !take.payload.startFrame) throw new Error("missing operation or frame");
+  const loaded = await loadStudioGenerationContext(w.db, ADDRESS, w.seeded.release);
+  const request = studioGenerationRequest({ state: loaded.state, shotId: "SH02", operationClass: "shot-video", model: { provider: "sand", model: "magi-2" }, steering: [], startFrame: take.payload.startFrame });
+  await w.db.transaction(async (tx) => {
+    tx.set(hostedOperationPath(ACCOUNT, original.id), { ...original, provider: "sand", model: "magi-2", endpointId: "sand.video", createdAtMs: CLOCK_MS - STUDIO_POLL_UNUSABLE_LIMIT_MS, requestDigest: operationInputDigest(request as unknown as Json) });
+    tx.set(`providerCredentials/${hostedCredentialDocumentId(ACCOUNT, "sand")}`, { schema: 1, state: "active", revision: original.credentialRevision });
+  });
+  let chunksRead = 0;
+  const transport = createStudioVideoTransport({
+    sand: { fetch: async () => new Response(new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksRead++;
+        if (chunksRead <= 40) controller.enqueue(new Uint8Array(65_536).fill(120));
+        else controller.close();
+      },
+    }), { status: 200 }) },
+    publishStartFrame: async () => { throw new Error("must not re-sign"); },
+  });
+  const done = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, take.actionId, take.production.revision), runtimeFor(w, transport, "sand"));
+  expect(done.outcome).toMatchObject({ outcome: "held", reason: "submission_unknown", route: "C" });
+  const operation = await operationOf(w.db, "shot/SH02/take/1");
+  const action = await actionOf(w.db, take.actionId);
+  expect(operation).toMatchObject({ state: "acknowledged" });
+  expect(operation && unverifiedWriteOffHold(operation, action, CLOCK_MS)).toMatchObject({ route: "C" });
+  expect(await w.db.get(reservationPath(ACCOUNT, original.id))).toMatchObject({ status: "reserved", actualMicros: null });
+  expect(chunksRead).toBeLessThan(25);
 });

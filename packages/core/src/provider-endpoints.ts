@@ -57,6 +57,7 @@ export const STUDIO_ROUTES: readonly StudioRoute[] = [
   route("kie", "shot-video", "kie.video", "kie.video", "video", "provider_facts", "kie-credits-v1"),
   route("atlasCloud", "shot-video", "atlas.video", "atlas.video", "video", "provider_quote", "atlas-prediction-price-v1"),
   route("oxen", "shot-video", "oxen.video", "oxen.video.poll", "video", "attested", "owner-write-off"),
+  route("sand", "shot-video", "sand.video", "sand.video.poll", "video", "provider_facts", "owner-write-off"),
   route("kie", "shot-edit", "kie.video", "kie.video", "edit", "provider_facts", "kie-credits-v1"),
   route("atlasCloud", "shot-edit", "atlas.video", "atlas.video", "edit", "provider_quote", "atlas-prediction-price-v1"),
   route("fal", "model-3d", "fal.queue", "fal.queue", "mesh", "provider_facts", "fal-billing-event-v1"),

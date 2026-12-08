@@ -635,7 +635,7 @@ export function studioMediaRuntimeOf(
  owner: string,
  claim?: StudioGenerationClaim,
  spool?: StudioSpoolReservation,
-): StudioMediaRuntime & { readonly modelPort: StudioModelPort; readonly clock: () => number } {
+): StudioMediaRuntime & Pick<StudioGenerationRuntime, "readPollEvidence"> & { readonly modelPort: StudioModelPort; readonly clock: () => number } {
  const io = deps.providerIo;
  const media = deps.media;
  if (io === undefined || media === undefined) throw new StateConflict("provider media services are unavailable");
@@ -651,7 +651,7 @@ export function studioMediaRuntimeOf(
  const still = createStudioStillTransport({ fal: { credentialMode: "hosted", fetch: deps.vendorFetch }, atlas: { credentialMode: "hosted", fetch: deps.vendorFetch } });
  function videoFor(route: StudioMediaRoute, reuseLegacyBinding = false): StudioMediaTransport {
   return createStudioVideoTransport({
-   kie: {}, atlas: { fetch: deps.vendorFetch },
+   kie: {}, atlas: { fetch: deps.vendorFetch }, sand: { fetch: deps.vendorFetch },
    async publishStartFrame(startFrame) {
     if (claim === undefined) throw new StateConflict("a video start frame needs its own claimed action");
     const policy = studioProviderInputPolicy(deps, db, address, actionId, owner, route, clock, skew);
@@ -698,8 +698,15 @@ export function studioMediaRuntimeOf(
    if (hold !== null) throw Object.assign(new StudioAdmissionHeld("route_unavailable", hold.sentence), { routeHoldKind: hold.kind });
    return routed.prepare(request, context);
   },
+  assertCanDispatch(operation) {
+   if (operation.provider !== "sand") return;
+   const hold = studioRouteHold({ provider: operation.provider, model: operation.model, operationClass: operation.operationClass ?? "shot-video" }, operation.endpointId ?? "sand.video");
+   if (hold !== null) throw new StudioAdmissionHeld("route_unavailable", hold.sentence);
+  },
   async send(prepared, context) {
    if (context === undefined) throw new StateConflict("a provider send requires its claimed operation");
+   const operation = context.operation;
+   if (operation.provider === "sand" && studioRouteHold(operation, operation.endpointId) !== null) throw new StateConflict("the Sand pilot is held");
    return routed.send(prepared, context);
   },
   async poll(context) {
@@ -709,6 +716,7 @@ export function studioMediaRuntimeOf(
  };
  return {
   release, transport, quotes, artifacts: io.content, credentials, pricing, maxClockSkewMs: skew, workerId: owner, leaseMs: WORK_LEASE_MS, clock,
+  readPollEvidence: (digest) => evidenceBytes(io.content, digest),
   providerInput: (route) => studioProviderInputPolicy(deps, db, address, actionId, owner, route, clock, skew),
   async measuredDuration(target, input) {
    if (target.accountId !== address.accountId || target.productionId !== address.productionId) return null;

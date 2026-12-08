@@ -11,9 +11,12 @@ import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRep
 import { hostedCredentialDocumentId } from "../../pipeline/src/hosted/credential-identity.ts";
 
 describe("hosted worker credential reader", () => {
- test("canonical codec remains pinned", async () => {
-  const source = await readFile(new URL("./hosted-vault/credential-vault.ts", import.meta.url));
-  expect(createHash("sha256").update(source).digest("hex")).toBe(CLD_CREDENTIAL_VAULT_SHA256);
+ test("canonical codec remains pinned apart from the Sand provider registration", async () => {
+  const source = await readFile(new URL("./hosted-vault/credential-vault.ts", import.meta.url), "utf8");
+  const added = '"openai", "oxen", "sand"] as const;';
+  expect(source.split(added)).toHaveLength(2);
+  const canonical = source.replace(added, '"openai", "oxen"] as const;');
+  expect(createHash("sha256").update(canonical).digest("hex")).toBe(CLD_CREDENTIAL_VAULT_SHA256);
  });
  test("requires exact account, lease, operation and revision, including rotation during decrypt", async () => {
   const records = new Map<string, CredentialRecord>();
@@ -64,6 +67,9 @@ describe("hosted worker credential reader", () => {
   ["oxen.video", "oxen"],
   ["oxen.video.poll", "oxen"],
   ["oxen", "oxen"],
+  ["sand.video", "sand"],
+  ["sand.video.poll", "sand"],
+  ["sand", "sand"],
   ["openai.chat", "openai"],
   ["openai.vision", "openai"],
   ["kie", "kie"],

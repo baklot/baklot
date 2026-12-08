@@ -3,7 +3,7 @@ import { Firestore } from "@google-cloud/firestore";
 import { SecretManagerServiceClient } from "@google-cloud/secret-manager";
 import { config } from "./config.js";
 
-export const CREDENTIAL_PROVIDERS = ["kie", "twelveLabs", "fal", "elevenLabs", "pexels", "gemini", "atlasCloud", "openai", "oxen"] as const;
+export const CREDENTIAL_PROVIDERS = ["kie", "twelveLabs", "fal", "elevenLabs", "pexels", "gemini", "atlasCloud", "openai", "oxen", "sand"] as const;
 export type CredentialProvider = typeof CREDENTIAL_PROVIDERS[number];
 export type CredentialAction = "manage" | "worker-read";
 

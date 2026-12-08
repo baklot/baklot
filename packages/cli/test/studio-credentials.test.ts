@@ -145,7 +145,7 @@ describe("the operation key", () => {
     expect(reads[1]).toEqual(["kie", 1, "op-1"]);
   });
 
-  test("the real hosted reader binds all seven routed providers to the recorded operation and lease", async () => {
+  test("the real hosted reader binds routed providers to the recorded operation and lease", async () => {
     const db = new MemoryStateDatabase();
     const repository = repositoryOf(db);
     const vault = vaultOf(db);
@@ -155,7 +155,7 @@ describe("the operation key", () => {
     await production.enqueue({ productionId: "film", expectedRevision: 0, nextStatus: "active", nextState: null, action: { id: "action", kind: "studio.media", paid: false, payload: null } });
     const lease = await production.claim("film", "action", 1, "worker", "claim", 1000);
     if (!lease) throw new Error("lease missing");
-    const providers: readonly CredentialProvider[] = ["fal", "kie", "atlasCloud", "oxen", "elevenLabs", "openai", "gemini"];
+    const providers: readonly CredentialProvider[] = ["fal", "kie", "atlasCloud", "oxen", "sand", "elevenLabs", "openai", "gemini"];
     for (const provider of providers) {
       await vault.save(ACCOUNT, provider, `key-${provider}`);
       const operation: ProviderOperation = {

@@ -16,7 +16,7 @@ import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/stu
 import { studioDigest, studioPolicyPath } from "../../src/hosted/studio/contract.ts";
 import { studioModelUsageEvidencePath, STUDIO_SETTLEMENT_HOLD_LINES } from "../../src/hosted/studio/settlement.ts";
 import { unverifiedWriteOffHold } from "../../src/hosted/studio/unverified-write-off.ts";
-import { STUDIO_POLL_UNUSABLE_LIMIT_MS } from "../../src/hosted/studio/media-jobs.ts";
+import { STUDIO_POLL_UNUSABLE_LIMIT_MS } from "../../src/hosted/studio/poll-limits.ts";
 import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
@@ -763,6 +763,19 @@ describe("lasting spend and activity views", () => {
   }
   expect(listed.sort()).toEqual(accepted.sort());
   expect(accepted.sort()).toEqual(["hold-A", "hold-B", "hold-C", "hold-D", "hold-E"]);
+ });
+
+ test("Sand terminal, result-route and deadline holds reach the owner's write-off list", async () => {
+  const db = new MemoryStateDatabase();
+  await seedBudget(db);
+  for (const route of ["A", "B", "C"] as const) await addAcknowledgedHold(db, `sand-${route}`, "succeeded", heldResult(route), { provider: "sand", model: "magi-2", endpointId: "sand.video" });
+  const listed = await studioSpendPage(db, ADDRESS, { providerFailure: async () => null });
+  expect(listed.toSettle.map((row) => row.operationId).sort()).toEqual(["sand-A", "sand-B", "sand-C"]);
+  for (const route of ["A", "B", "C"] as const) {
+   const operation = await db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, `sand-${route}`));
+   const action = await db.get<Action>(hostedActionPath(ACCOUNT, `action-sand-${route}`));
+   expect(operation && unverifiedWriteOffHold(operation, action)).toMatchObject({ route });
+  }
  });
 
  test("an Oxen acknowledged hold is offered only after the reconcile limit has passed since the hold was recorded", async () => {

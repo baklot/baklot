@@ -35,6 +35,8 @@ import { loadStudioAppliedEscalations } from "./applied-escalations.ts";
 import { studioShotAttempts } from "./attempts.ts";
 import { coverageKey, STUDIO_ACT_USE_FORMAT, studioActCoverage, studioActPaths, studioAttemptHeld, studioPersonsAct, studioRetryNamesHold, type StudioActUseRecord } from "./production-authority.ts";
 import { STUDIO_ROUTE_HOLD_SENTENCES, type StudioVisibleRouteHold } from "./production-words.ts";
+import { STUDIO_POLL_UNUSABLE_LIMIT_MS } from "./poll-limits.ts";
+import { readSavedSandPoll, savedSandPollStillBound, type UnverifiedHoldRoute } from "./settlement.ts";
 import { studioShotWork } from "./production-starts.ts";
 import { StudioCallBudgetExceeded, StudioConfirmedPriceRequired } from "./call-budget.ts";
 import {
@@ -116,6 +118,8 @@ export interface StudioGenerationRuntime {
  readonly quotes: StudioQuoteSource;
  readonly renderer?: StudioStillRenderer | undefined;
  readonly artifacts: ArtifactStore;
+ /** Read a stored provider poll response by digest for restart recovery. */
+ readonly readPollEvidence?: ((digest: string) => Promise<Uint8Array>) | undefined;
  /** Reads the credential a submit or a poll uses, at the operation's revision (L48, L50). */
  readonly credentials: StudioCredentials;
  /** Downloads finished media through the broker, never through paidFetch (L48). */
@@ -135,7 +139,7 @@ export type StudioGenerationOutcome =
  | { readonly outcome: "result"; readonly artifactId: string; readonly revision: number; readonly digest: string; readonly operationId: string | null }
  | { readonly outcome: "failed"; readonly reason: string; readonly operationId: string | null }
  | { readonly outcome: "not_submitted"; readonly operationId: string | null; readonly reason?: StudioAdmissionHoldReason | "catalog_changed" | "request_changed" | "dispatch_refused" | "admission_refused"; readonly detail?: string; readonly notSubmittedReason?: "catalog_changed" }
- | { readonly outcome: "held"; readonly reason: string; readonly detail: string }
+ | { readonly outcome: "held"; readonly reason: string; readonly detail: string; readonly route?: UnverifiedHoldRoute }
  | { readonly outcome: "waiting_provider"; readonly operationId: string };
 
 export interface StudioGenerationFinished {
@@ -226,9 +230,9 @@ export function nextAttemptNumber(state: StudioBindingState, run: Pick<StudioRun
   const n = artifact.artifactId.slice(prefix.length);
   if (/^[1-9][0-9]*$/.test(n)) highest = Math.max(highest, Number(n));
  }
- // A not_submitted attempt never counted, so its number is reused: the re-admission advances the ordinal instead (R3).
+ // A known-unsent hold reuses its number. A held operation already sent must not reuse its step.
  for (const attempt of run?.attempts ?? []) {
-  if (attempt.unitId === unitId && attempt.kind === kind && attempt.outcome !== "not_submitted" && attempt.outcome !== "held") highest = Math.max(highest, attempt.n);
+  if (attempt.unitId === unitId && attempt.kind === kind && attempt.outcome !== "not_submitted" && (attempt.outcome !== "held" || attempt.operationId !== null)) highest = Math.max(highest, attempt.n);
  }
  return highest + 1;
 }
@@ -866,8 +870,10 @@ async function dispatchAdmitted(db: StateDatabase, address: StudioAddress, claim
   }
  }
  try {
+  await runtime.transport.assertCanDispatch?.(operation);
   await operations.consumeDispatch({ permit, productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, transport: prepared.transport });
  } catch (error) {
+  if (error instanceof StudioAdmissionHeld) return cancelUnsent(db, address, claim, runtime, context, payload, operation, error.reason, error.detail);
   if (error instanceof StudioCatalogChanged) return readmitAfterCatalogChange(db, address, claim, runtime, context, payload, operation);
   if (error instanceof StudioRightsHeld) return cancelUnsent(db, address, claim, runtime, context, payload, operation, error.reason, error.detail);
   return cancelUnsent(db, address, claim, runtime, context, payload, operation, "dispatch_refused", messageOf(error));
@@ -944,19 +950,24 @@ async function dispatchAdmitted(db: StateDatabase, address: StudioAddress, claim
  }
 }
 
-/** The request and transport an operation was admitted for, rebuilt from the state with no selection. Null when they differ. */
-async function rebuildRequest(runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation): Promise<StudioDispatchable | null> {
+/** Reconstruct the operation's approved request without publishing another provider input. */
+function boundGenerationRequest(context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation): StudioGenerationRequest | null {
  if (payload.operationClass === null) return null;
- let request: StudioGenerationRequest;
  try {
   const inputs = studioStepInputs(context, payload);
-  request = studioGenerationRequest({ state: context.state, shotId: payload.shotId, operationClass: payload.operationClass, model: { provider: operation.provider, model: operation.model }, startFrame: inputs.startFrame, steering: inputs.steering });
+  const request = studioGenerationRequest({ state: context.state, shotId: payload.shotId, operationClass: payload.operationClass, model: { provider: operation.provider, model: operation.model }, startFrame: inputs.startFrame, steering: inputs.steering });
+  return operationInputDigest(request as unknown as Json) === operation.requestDigest ? request : null;
  } catch (error) {
   if (error instanceof StudioControllerRefused) return null;
   throw error;
  }
- const requestDigest = operationInputDigest(request as unknown as Json);
- if (requestDigest !== operation.requestDigest) return null;
+}
+
+/** Rebuild the exact wire transport only when an unsent operation may still dispatch. */
+async function rebuildRequest(runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation): Promise<StudioDispatchable | null> {
+ const request = boundGenerationRequest(context, payload, operation);
+ if (request === null) return null;
+ const requestDigest = operation.requestDigest;
  const prepared = await runtime.transport.prepare(request, {
   operationId: operation.id,
   ...(operation.transportDigest === undefined ? {} : { admittedTransportDigest: operation.transportDigest }),
@@ -986,7 +997,12 @@ function resultFinish(db: StateDatabase, address: StudioAddress, claim: StudioGe
 
 /** A reserved operation, or a dispatch whose permit was never consumed, was not sent: dispatch it, or cancel it when its request differs. */
 async function resumeUnsent(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation, authorized: boolean): Promise<StudioGenerationFinished> {
- const rebuilt = await rebuildRequest(runtime, context, payload, operation);
+ let rebuilt: StudioDispatchable | null;
+ try { rebuilt = await rebuildRequest(runtime, context, payload, operation); }
+ catch (error) {
+  if (error instanceof StudioAdmissionHeld) return cancelUnsent(db, address, claim, runtime, context, payload, operation, error.reason, error.detail);
+  throw error;
+ }
  if (rebuilt === null) return cancelUnsent(db, address, claim, runtime, context, payload, operation);
  return dispatchAdmitted(db, address, claim, runtime, context, payload, operation, rebuilt, authorized);
 }
@@ -1078,26 +1094,70 @@ async function waitingProvider(db: StateDatabase, address: StudioAddress, claim:
 
 /** Polls an acknowledged job once and finishes from what it answers (L46). A pending read, or a read that failed, waits. */
 async function pollAcknowledged(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation): Promise<StudioGenerationFinished> {
+ const saved = operation.provider === "sand" ? await readSavedSandPoll(db, address.accountId, operation, runtime.readPollEvidence) : { kind: "absent" as const };
+ if (saved.kind === "unavailable") {
+  if (operation.createdAtMs !== undefined && (runtime.clock ?? Date.now)() - operation.createdAtMs >= STUDIO_POLL_UNUSABLE_LIMIT_MS) {
+   const outcome: StudioGenerationOutcome = { outcome: "held", reason: "submission_unknown", detail: "The saved provider response is unavailable. The reservation remains until the owner resolves it.", route: "C" };
+   return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "held" }, (runtime.clock ?? Date.now)()), outcome);
+  }
+  return waitingProvider(db, address, claim, runtime, context, operation.id);
+ }
+ if (saved.kind === "invalid") {
+  const outcome: StudioGenerationOutcome = { outcome: "held", reason: "submission_unknown", detail: "The saved provider response could not be verified. The reservation remains until the owner resolves it.", route: "C" };
+  return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "held" }, (runtime.clock ?? Date.now)()), outcome);
+ }
+ if (saved.kind === "terminal" && saved.status !== "succeeded") {
+  const outcome: StudioGenerationOutcome = { outcome: "held", reason: "submission_unknown", detail: "The provider reported a terminal failure. The reservation remains until the owner resolves it.", route: "A" };
+  const guard = async (tx: StateTransaction) => {
+   if (!await savedSandPollStillBound(tx, address.accountId, operation, saved.evidenceDigest)) throw new StateConflict("saved Sand poll evidence changed");
+   await leaseGuard(address, claim, runtime)(tx, operation);
+  };
+  return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "held" }, (runtime.clock ?? Date.now)()), outcome, "succeeded", guard);
+ }
  const apiKey = await runtime.credentials.forOperation(operation);
  const fetchState = { refusal: null } as StudioMediaFetchState;
  const poll = apiKey === null ? null : await pollOnce(db, address, claim, runtime, payload, operation, apiKey, fetchState);
  if (fetchState.refusal !== null) {
-  const outcome: StudioGenerationOutcome = { outcome: "held", reason: "route_unavailable", detail: fetchState.refusal.detail };
+  const outcome: StudioGenerationOutcome = { outcome: "held", reason: "route_unavailable", detail: fetchState.refusal.detail, ...(operation.provider === "sand" ? { route: "B" as const } : {}) };
   return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "held" }, (runtime.clock ?? Date.now)()), outcome);
  }
- if (poll === null || poll.state === "pending") return waitingProvider(db, address, claim, runtime, context, operation.id);
- await captureEvidence(db, address, claim, runtime, operation, poll.evidence);
+ if (poll === null || poll.state === "pending") {
+  if (operation.provider === "sand" && operation.createdAtMs !== undefined && (runtime.clock ?? Date.now)() - operation.createdAtMs >= STUDIO_POLL_UNUSABLE_LIMIT_MS) {
+   const outcome: StudioGenerationOutcome = { outcome: "held", reason: "submission_unknown", detail: "The provider did not return a usable result before the poll limit. The reservation remains until the owner resolves it.", route: "C" };
+   return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "held" }, (runtime.clock ?? Date.now)()), outcome);
+  }
+  return waitingProvider(db, address, claim, runtime, context, operation.id);
+ }
+ if (saved.kind === "terminal" && poll.state === "failed") {
+  const outcome: StudioGenerationOutcome = { outcome: "held", reason: "submission_unknown", detail: "The provider returned conflicting terminal responses. The reservation remains until the owner resolves it.", route: "C" };
+  return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "held" }, (runtime.clock ?? Date.now)()), outcome);
+ }
+ if (saved.kind === "absent") await captureEvidence(db, address, claim, runtime, operation, poll.evidence);
+ if (poll.state === "failed" && operation.provider === "sand") {
+  if (poll.evidence === null) {
+   const outcome: StudioGenerationOutcome = { outcome: "held", reason: "submission_unknown", detail: "The provider's terminal response could not be verified. The reservation remains until the owner resolves it.", route: "C" };
+   return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "held" }, (runtime.clock ?? Date.now)()), outcome);
+  }
+  const outcome: StudioGenerationOutcome = { outcome: "held", reason: "submission_unknown", detail: "The provider reported a terminal failure. The reservation remains until the owner resolves it.", route: "A" };
+  return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "held" }, (runtime.clock ?? Date.now)()), outcome);
+ }
  if (poll.state === "failed") {
   const outcome: StudioGenerationOutcome = { outcome: "failed", reason: poll.reason, operationId: operation.id };
   return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "failed" }, (runtime.clock ?? Date.now)()), outcome, "failed");
  }
- return pollResult(db, address, claim, runtime, context, payload, operation, poll.bytes, poll.mediaType);
+ return pollResult(db, address, claim, runtime, context, payload, operation, poll.bytes, poll.mediaType, saved.kind === "terminal" ? saved.evidenceDigest : undefined);
 }
 
 /** A completed poll: its bytes become this operation's revision. The reservation stays held for settlement (10a, L51). */
-async function pollResult(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation, bytes: Uint8Array, mediaType: string): Promise<StudioGenerationFinished> {
- const rebuilt = await rebuildRequest(runtime, context, payload, operation);
- if (rebuilt === null) throw new StateConflict("the acknowledged request no longer matches its admission");
+async function pollResult(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime, context: StudioGenerationContext, payload: StudioGenerateActionPayload, operation: ProviderOperation, bytes: Uint8Array, mediaType: string, savedEvidenceDigest?: string): Promise<StudioGenerationFinished> {
+ const request = operation.provider === "sand"
+  ? (operation.endpointId === "sand.video" && operation.model === "magi-2" && operation.providerJobId !== null && operation.dispatchConsumed === true && operation.transportDigest ? boundGenerationRequest(context, payload, operation) : null)
+  : (await rebuildRequest(runtime, context, payload, operation))?.request ?? null;
+ if (request === null) throw new StateConflict("the acknowledged request no longer matches its admission");
+ const receiptGuard = async (tx: Pick<StateTransaction, "get">) => {
+  if (savedEvidenceDigest !== undefined && !await savedSandPollStillBound(tx, address.accountId, operation, savedEvidenceDigest)) throw new StateConflict("saved Sand poll evidence changed");
+ };
+ await receiptGuard(db);
  const stored = await ownedStoreOf(db, address, runtime, claim, payload.logicalStepId, payload.operationClass ?? "shot-still", operation.id).put(bytes, mediaType);
  const artifactId = `${payload.artifact}/${payload.shotId}/${payload.attempt}`;
  const revision = await writeRevision(db, address, runtime, claim, {
@@ -1109,9 +1169,10 @@ async function pollResult(db: StateDatabase, address: StudioAddress, claim: Stud
   inputDigest: payload.contextDigest ?? payload.inputDigest,
   ...(payload.startFrame == null ? {} : { inputs: [payload.startFrame] }),
   operationId: operation.id,
-  generator: { provider: operation.provider, model: operation.model, ...generatorDigests(rebuilt.request, operation) },
+  generator: { provider: operation.provider, model: operation.model, ...generatorDigests(request, operation) },
+  guard: receiptGuard,
  });
- await repositoryOf(db, address, runtime).recordResultPendingCost({ operationId: operation.id, nonce: operation.dispatchNonce ?? "" }, stored.digest, { guard: leaseGuard(address, claim, runtime) });
+ await repositoryOf(db, address, runtime).recordResultPendingCost({ operationId: operation.id, nonce: operation.dispatchNonce ?? "" }, stored.digest, { guard: async (tx, current) => { await leaseGuard(address, claim, runtime)(tx, current); await receiptGuard(tx); } });
  return resultFinish(db, address, claim, runtime, context, payload, operation, artifactId, revision.revision, stored.digest);
 }
 

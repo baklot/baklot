@@ -5,6 +5,8 @@ import { hostedAccountKey, StateConflict, type StateDatabase, type StateTransact
 import { hostedOperationPath, type ProviderOperation } from "./operation-state.ts";
 import { recordStudioPollEvidence } from "./studio/settlement.ts";
 
+import { PROVIDER_POLL_EVIDENCE_MAX_BYTES } from "./studio/poll-limits.ts";
+
 export interface ProviderPollEvidence {
  accountId: string; operationId: string; productionId: string; logicalStepId: string;
  provider: string; providerJobId: string; dispatchNonce: string; credentialRevision: number;
@@ -12,8 +14,9 @@ export interface ProviderPollEvidence {
 }
 
 /** Outbox operations (no endpointId) keep the KIE pair they always had. A studio operation names its endpoint (L42, L46). */
-const STUDIO_POLL_EVIDENCE_ENDPOINTS: readonly string[] = ["kie.video", "kie.music", "atlas.image", "atlas.video", "atlas.audio", "atlas.3d", "oxen.video", "fal.queue"];
+const STUDIO_POLL_EVIDENCE_ENDPOINTS: readonly string[] = ["kie.video", "kie.music", "atlas.image", "atlas.video", "atlas.audio", "atlas.3d", "oxen.video", "sand.video", "fal.queue"];
 function pollEvidenceEndpoint(operation: ProviderOperation): boolean {
+ if (operation.endpointId === "sand.video") return operation.provider === "sand" && operation.operationClass === "shot-video" && operation.model === "magi-2";
  if (operation.endpointId === "fal.queue") return operation.provider === "fal" && (operation.operationClass === "still-edit" || operation.operationClass === "model-3d");
  return operation.endpointId === undefined ? ["kie.video", "kie.music"].includes(operation.provider) : STUDIO_POLL_EVIDENCE_ENDPOINTS.includes(operation.endpointId);
 }
@@ -24,7 +27,7 @@ function assertPollOperation(current: ProviderOperation | null, operation: Provi
  * evidence of receipt, not a USD cost or authorization to settle a reservation. */
 export async function captureProviderPollEvidence(input: { db: StateDatabase; store: ArtifactStore; accountId: string; operation: ProviderOperation; providerJobId: string; httpStatus: number; responseBytes: Uint8Array; assertLeaseActive?: () => void; guard?: (tx: StateTransaction, operation: ProviderOperation) => Promise<void> }): Promise<string> {
  const { operation, accountId } = input;
- if (!operation.dispatchNonce || !operation.providerJobId || operation.providerJobId !== input.providerJobId || !pollEvidenceEndpoint(operation) || !Number.isSafeInteger(input.httpStatus) || input.httpStatus < 100 || input.httpStatus > 599 || !(input.responseBytes instanceof Uint8Array) || input.responseBytes.byteLength < 1 || input.responseBytes.byteLength > 1024 * 1024) throw new StateConflict("invalid provider poll evidence");
+ if (!operation.dispatchNonce || !operation.providerJobId || operation.providerJobId !== input.providerJobId || !pollEvidenceEndpoint(operation) || !Number.isSafeInteger(input.httpStatus) || input.httpStatus < 100 || input.httpStatus > 599 || !(input.responseBytes instanceof Uint8Array) || input.responseBytes.byteLength < 1 || input.responseBytes.byteLength > PROVIDER_POLL_EVIDENCE_MAX_BYTES) throw new StateConflict("invalid provider poll evidence");
  const guard = input.guard === undefined ? undefined : async (tx: StateTransaction) => {
   const current = await tx.get<ProviderOperation>(hostedOperationPath(accountId, operation.id));
   assertPollOperation(current, operation);

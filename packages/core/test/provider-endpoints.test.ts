@@ -78,13 +78,20 @@ describe("studio route table", () => {
     });
   });
 
+  test("Sand video submits and polls separate endpoints and holds settlement for owner write-off", () => {
+    expect(studioRouteFor("sand", "shot-video")).toEqual({
+      provider: "sand", operationClass: "shot-video", endpointId: "sand.video", pollEndpointId: "sand.video.poll",
+      mode: "asynchronous", transport: "video", quote: "provider_facts", settles: "owner-write-off",
+    });
+  });
+
   test("studioRouteFor returns null for a provider or class with no route", () => {
     expect(studioRouteFor("kie", "shot-still")).toBeNull();
     expect(studioRouteFor("kie", "poc-study")).toBeNull();
   });
 
   test("routes expose the configured key providers and the sourced edit and 3D launch routes", () => {
-    expect(STUDIO_KEY_PROVIDERS).toEqual(["atlasCloud", "elevenLabs", "fal", "gemini", "kie", "openai", "oxen"]);
+    expect(STUDIO_KEY_PROVIDERS).toEqual(["atlasCloud", "elevenLabs", "fal", "gemini", "kie", "openai", "oxen", "sand"]);
     expect([
       studioRouteFor("fal", "still-edit"),
       studioRouteFor("atlasCloud", "still-edit"),

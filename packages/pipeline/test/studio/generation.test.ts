@@ -68,11 +68,12 @@ import {
   loadStudioGenerationContext,
   prepareStudioRendererWait,
   resumeStudioRendererWait,
+  nextAttemptNumber,
   type StudioGenerationClaim,
   type StudioGenerationContext,
   type StudioGenerationRuntime,
 } from "../../src/hosted/studio/generation.ts";
-import { createStudioOperationAuthority } from "../../src/hosted/studio/admission.ts";
+import { createStudioOperationAuthority, StudioAdmissionHeld } from "../../src/hosted/studio/admission.ts";
 import type { RightsRecord } from "../../../core/src/studio/rights.ts";
 import { readStudioRightsRecord, recordStudioRights, studioRightsHistoryPath, studioRightsPath } from "../../src/hosted/studio/rights-ledger.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../../src/hosted/workflow-graph.ts";
@@ -483,6 +484,72 @@ describe("the take: admitted only under a current approval, from the approved st
 });
 
 describe("cancel, failure, transforms and the outstanding action (L29, L30, L37)", () => {
+  test("a route held before dispatch cancels its unsent reservation", async () => {
+    const w = await world();
+    const queued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    const lease = await claim(w.db, queued.actionId, queued.production.revision);
+    const begun = await beginStudioGeneration(w.db, ADDRESS, lease, w.runtime);
+    const transport = {
+      prepare: w.transport.prepare.bind(w.transport),
+      send: w.transport.send.bind(w.transport),
+      assertCanDispatch: () => { throw new StudioAdmissionHeld("route_unavailable", "The route is held."); },
+    };
+    const done = await executeStudioGeneration(w.db, ADDRESS, lease, { ...w.runtime, transport });
+    expect(done.outcome).toMatchObject({ outcome: "not_submitted", operationId: begun.operation.id, reason: "route_unavailable" });
+    expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, begun.operation.id)))?.state).toBe("not_submitted");
+    expect((await new BudgetRepository(w.db, ACCOUNT).getProductionBudget(PRODUCTION))?.reservedMicros).toBe(0);
+    expect(w.transport.sent).toHaveLength(0);
+  });
+
+  test("a held route cancels an issued but unconsumed permit without a debit", async () => {
+    const w = await world();
+    const queued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    const lease = await claim(w.db, queued.actionId, queued.production.revision);
+    const begun = await beginStudioGeneration(w.db, ADDRESS, lease, w.runtime);
+    const operations = new OperationRepository(w.db, ACCOUNT, { maxClockSkewMs: 0, clock, authority: createStudioOperationAuthority({
+      db: w.db, accountId: ACCOUNT, transport: w.transport, quotes,
+      context: async (productionId) => {
+        const loaded = await loadStudioGenerationContext(w.db, { accountId: ACCOUNT, productionId }, w.seeded.release);
+        return { state: loaded.state, run: loaded.run, review: loaded.review };
+      },
+      clock,
+    }) });
+    await operations.authorizeDispatch({ operationId: begun.operation.id, productionId: PRODUCTION, expectedRevision: lease.expectedRevision, lease: lease.lease });
+    const transport: StudioMediaTransport = {
+      prepare: w.transport.prepare.bind(w.transport), send: w.transport.send.bind(w.transport),
+      assertCanDispatch: () => { throw new StudioAdmissionHeld("route_unavailable", "The route is held."); },
+    };
+    const done = await executeStudioGeneration(w.db, ADDRESS, lease, { ...w.runtime, transport });
+    expect(done.outcome).toMatchObject({ outcome: "not_submitted", reason: "route_unavailable" });
+    expect(await operations.getOperation(begun.operation.id)).toMatchObject({ state: "not_submitted", actualMicros: 0 });
+    expect(await new BudgetRepository(w.db, ACCOUNT).getProductionBudget(PRODUCTION)).toMatchObject({ reservedMicros: 0, spentMicros: 0 });
+    expect(w.transport.sent).toHaveLength(0);
+  });
+
+  test("a route held while rebuilding an unsent request releases its reservation", async () => {
+    const w = await world();
+    const queued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    const lease = await claim(w.db, queued.actionId, queued.production.revision);
+    const begun = await beginStudioGeneration(w.db, ADDRESS, lease, w.runtime);
+    const transport: StudioMediaTransport = {
+      async prepare() { throw new StudioAdmissionHeld("route_unavailable", "The route is held."); },
+      async send() { throw new Error("must not submit"); },
+    };
+    const done = await executeStudioGeneration(w.db, ADDRESS, lease, { ...w.runtime, transport });
+    expect(done.outcome).toMatchObject({ outcome: "not_submitted", operationId: begun.operation.id, reason: "route_unavailable" });
+    expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, begun.operation.id)))?.state).toBe("not_submitted");
+    expect((await new BudgetRepository(w.db, ACCOUNT).getProductionBudget(PRODUCTION))?.reservedMicros).toBe(0);
+  });
+
+  test("a dispatched held take advances its number, while an unsent hold reuses it", async () => {
+    const w = await world();
+    const { state } = await loadStudioGenerationContext(w.db, ADDRESS, w.seeded.release);
+    const held = { unitId: shotUnit("SH02").id, kind: "take", n: 1, outcome: "held", operationId: "dispatched" } as StudioAttempt;
+    expect(nextAttemptNumber(state, { attempts: [held] }, "take", "SH02")).toBe(2);
+    expect(nextAttemptNumber(state, { attempts: [{ ...held, operationId: null }] }, "take", "SH02")).toBe(1);
+    expect(nextAttemptNumber(state, { attempts: [{ ...held, outcome: "not_submitted" }] }, "take", "SH02")).toBe(1);
+  });
+
   test("cancel then re-enqueue admits at admission ordinal 1 under a new action; the cancelled attempt is not_submitted and its operation is not_submitted", async () => {
     const w = await world();
     const first = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: w.seeded.release, clock });
