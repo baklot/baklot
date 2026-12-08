@@ -1,14 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { resolve } from "node:path";
 import * as workflow from "../../src/hosted/workflow-graph.ts";
 import type { GatePolicy, WorkflowBinding, WorkflowEvidence, WorkflowGraphInput, WorkflowUnitInput } from "../../src/hosted/workflow-graph.ts";
-import { loadPipeline } from "../../src/load.ts";
 import type { BacklotRunState } from "../../src/run.ts";
-import { outboxV2Cases } from "./golden/outbox-v2-inputs.ts";
-
-const loaded = loadPipeline(resolve(import.meta.dir, "../../../../factories/film"));
-if (!loaded.ok) throw new Error(JSON.stringify(loaded.problems));
-const film = loaded.spec;
+import { fixturePipeline as film, outboxV2Cases } from "./golden/outbox-v2-inputs.ts";
 type Spec = typeof film;
 
 const digest = (character: string) => `sha256:${character.repeat(64)}`;

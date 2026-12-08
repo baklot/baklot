@@ -229,7 +229,7 @@ export const STUDIO_DECISION_PRICE_NEEDED = "An approver or a screener can decid
  * paid work or has no finite price, `needed` (with the Confirm button) until the owner confirms it, `confirmed` once this very work, under
  * the settings and epoch now, has been. A choice with a signed maximum is the same for its own call.
  */
-export async function studioPriceConfirmations(rt: StudioRuntime, address: StudioAddress, stageId: StageId, detail: StudioStageStartsDetail | null, choices: unknown, reads: StudioReads = { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] }): Promise<StudioPriceConfirmations> {
+export async function studioPriceConfirmations(rt: StudioRuntime, address: StudioAddress, stageId: StageId, detail: StudioStageStartsDetail | null, choices: unknown, reads: StudioReads = { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] }): Promise<StudioPriceConfirmations> {
   const [fence, work] = await Promise.all([studioPriceFence(rt.db, address), readStudioWorkFence(rt.db, address)]);
   const confirmation = async (call: StudioDecisionCall, choice: string | null, startsPaid: boolean, ceiling: StudioCallCeiling, whatDigest: string, items: readonly StudioPricedItem[]): Promise<StudioPriceConfirmation | null> => {
     if (!startsPaid || typeof ceiling !== "number") return null;

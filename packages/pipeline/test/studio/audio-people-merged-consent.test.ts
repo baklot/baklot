@@ -188,7 +188,7 @@ describe("an ordinary People acceptance on a merged stage", () => {
     tx.delete(studioHeadPath(w.address.accountId, w.address.productionId));
     tx.set(path, { ...production, state: { ...production.state as Record<string, Json>, engine: null } });
    });
-   const options = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] } };
+   const options = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] } };
    const page = await readStudioStageView(w.rt, w.address, w.person, "people", options);
    const view = await readStudioStageCallView(w.rt, w.address, w.person, "people", options);
    expect(view.viewDigest).toBe(stageViewDigest({

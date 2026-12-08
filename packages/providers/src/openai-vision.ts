@@ -11,11 +11,7 @@ import type {
 } from "../../core/src/domain.ts";
 import type { SemanticGate, SemanticGateRequest } from "../../core/src/ports.ts";
 import { paidFetch } from "../../core/src/spend-authority.ts";
-import {
- buildResponseSchema,
- buildRubricPrompt,
- resolveActivePack,
-} from "../../gates/src/rubric.ts";
+import { loadStudioPack } from "../../pipeline/src/hosted/studio/pack/load.ts";
 import type { ProviderDescriptor } from "./registry.ts";
 
 export class OpenAIReviewError extends Error {
@@ -181,7 +177,8 @@ export class OpenAISemanticGate implements SemanticGate {
   windowEndSec: number,
   pack: RubricPack
  ): string {
-  const rubricText = buildRubricPrompt(req.departments, pack, req.rubricVersion);
+  const rubricText = pack.departments.filter((department) => req.departments.includes(department.id))
+   .map((department) => `${department.title}: ${department.question}\nPass: ${department.passCriteria}\nFail indicators: ${department.failIndicators.join("; ")}`).join("\n\n");
 
   const requiredVisibleSection =
    req.requiredVisible.length > 0
@@ -199,7 +196,7 @@ export class OpenAISemanticGate implements SemanticGate {
     : `EVALUATION WINDOW: Analyze the full duration from ${windowStartSec.toFixed(2)}s to ${windowEndSec.toFixed(2)}s.`;
 
   return [
-   "OmniOpera Semantic Gate Review",
+   "Media review",
    "You are a rigorous film quality control gate. Evaluate the visual evidence against each requested department.",
    "",
    windowSection,
@@ -250,6 +247,11 @@ export class OpenAISemanticGate implements SemanticGate {
 
  async review(req: SemanticGateRequest): Promise<Verdict> {
   const contextDigest = computeContextDigest(req);
+  const activePack = loadStudioPack().code.review.rubric;
+  if (activePack === null) return this.makeInconclusive(req, contextDigest, "vision review is unavailable: no rubric is configured");
+  if (req.departments.some((id) => !activePack.departments.some((department) => department.id === id))) {
+   return this.makeInconclusive(req, contextDigest, "vision review is unavailable: a requested department is absent from the rubric");
+  }
   const key = this.apiKey;
   if (!key || key.trim() === "") {
    return this.makeInconclusive(req, contextDigest, "OPENAI_API_KEY is not configured");
@@ -318,9 +320,7 @@ export class OpenAISemanticGate implements SemanticGate {
    }
   }
 
-  const activePack = resolveActivePack(req.pack);
   const promptText = this.buildPromptText(req, windowStartSec, windowEndSec, activePack);
-  const rawSchema = buildResponseSchema(req.departments, activePack);
 
   // Adapt schema for OpenAI strict structured outputs
   const schemaWithNoAdditionalProperties = {

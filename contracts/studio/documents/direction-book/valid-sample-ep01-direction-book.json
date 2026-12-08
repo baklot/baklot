@@ -1,0 +1,13 @@
+{
+  "cameraLanguage": [
+    "static"
+  ],
+  "look": "Soft harbor light and practical lantern glow.",
+  "rules": [],
+  "schemaVersion": 1,
+  "scope": "production",
+  "shotDefaults": [],
+  "shotTypes": [
+    "wide"
+  ]
+}

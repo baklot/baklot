@@ -14,13 +14,13 @@
  * print one line and fail the check. The check exits 0 only when every item matches.
  */
 import { createHash } from "node:crypto";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { packRoot } from "../../packages/pipeline/src/hosted/studio/pack-link.ts";
 
 const REPO = resolve(import.meta.dir, "../..");
 const RENDER_DOCKERFILE = "packages/bridge/render-worker.Dockerfile";
 const TOOL_CONTRACTS = "contracts/studio/tools";
-const BLENDER_SCRIPTS = "packages/product3d/blender";
 const DEBIAN_PACKAGE_URL = /^https:\/\/packages\.debian\.org\/trixie\/([a-z0-9][a-z0-9.+-]*)$/;
 const VERSION_CHARACTER = "[0-9A-Za-z.+~:-]";
 
@@ -183,7 +183,7 @@ export function parseRenderDockerfile(text: string): RenderDockerfile {
 }
 
 /** The repository's pins, read from the tool contracts, the render Dockerfile and the Blender scripts. */
-export function readPins(root: string = REPO): { readonly pins: Pins; readonly problems: readonly string[] } {
+export function readPins(root: string = REPO, activePackRoot: string = packRoot()): { readonly pins: Pins; readonly problems: readonly string[] } {
   const problems: string[] = [];
   const tools: ToolPin[] = [];
   const debianPins: { readonly contract: string; readonly name: string; readonly version: string }[] = [];
@@ -213,8 +213,8 @@ export function readPins(root: string = REPO): { readonly pins: Pins; readonly p
   }
 
   const scripts: Record<string, string> = {};
-  const blenderDir = join(root, BLENDER_SCRIPTS);
-  for (const name of readdirSync(blenderDir).filter((entry) => entry.endsWith(".py")).sort()) {
+  const blenderDir = join(activePackRoot, "checks/render/blender");
+  for (const name of (existsSync(blenderDir) ? readdirSync(blenderDir) : []).filter((entry) => entry.endsWith(".py")).sort()) {
     const digest = createHash("sha256").update(readFileSync(join(blenderDir, name))).digest("hex");
     scripts[`blender/${name}`] = `sha256:${digest}`;
   }

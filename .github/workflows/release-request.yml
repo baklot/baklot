@@ -1,0 +1,11 @@
+name: Release request
+on:
+  push:
+    tags: ['v*.*.*']
+permissions: {}
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo 'Release requested; admission runs from the default branch.'

@@ -47,7 +47,7 @@ export async function studioStudySentBackSince(rt: StudioRuntime, address: Studi
 export async function studioAssumedSend(rt: StudioRuntime, address: StudioAddress, stageId: "proof-of-concept" | "storyboard", callId: string, at: string): Promise<readonly StudioNoteSend[]> {
   const definition = loadStudioStageRegistry().byId[stageId];
   if (definition.decision !== null) return [{ kind: "decision", decisionId: callId, at }];
-  const { binding } = await readStageBinding(rt.db, address, definition, rt.release ?? STUDIO_GATE_RELEASE);
+  const { binding } = await readStageBinding(rt.db, address, definition, rt.release ?? STUDIO_GATE_RELEASE());
   const open = noteStates(await readStageNotes(rt.db, address, stageId), await readStageNoteSends(rt.db, address, stageId));
   try {
     return [{ kind: "stage_call", callId, noteIds: assertStageNotesCanSendBack(open, binding.digest), at }];

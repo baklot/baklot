@@ -35,7 +35,7 @@ const NOTHING_OPEN = "Nothing is open for your call here yet.";
 
 type Mode = { readonly kind: "escalation"; readonly shotId: string; readonly context: "still" | "take" } | { readonly kind: "take" } | null;
 
-const readsOf = (rt: StudioRuntime): StudioReads => ({ release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] });
+const readsOf = (rt: StudioRuntime): StudioReads => ({ release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] });
 
 /** A refusal of the escalation engine is the stage call's refusal, so the route answers it with its own words. */
 function asCallRefusal(error: unknown): never {

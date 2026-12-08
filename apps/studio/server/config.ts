@@ -34,6 +34,7 @@ export interface StudioConfig {
    * attestation is accepted, and the hold stays inert.
    */
   readonly rolloutId?: string;
+  readonly kieUploadPath?: string;
 }
 
 /** The revision a local stack reports when no commit is given. It is not a deployed revision. */
@@ -82,6 +83,8 @@ export interface DeployedJobEnvironment {
   readonly mediaFetchUrl?: string;
   /** The operator's Ed25519 public key (SPKI PEM) a hold attestation must be signed with (STUDIO_HOLD_ATTESTATION_PUBLIC_KEY). Absent: the hold stays inert. */
   readonly holdAttestationPublicKey?: string;
+  readonly holdWriterInventory?: { readonly protocol: string; readonly writers: readonly string[] };
+  readonly holdAttestationSecretName?: string;
 }
 
 /** The deployed service's validated settings, including the address it listens on. */
@@ -122,6 +125,7 @@ export function readStudioConfig(env: Env): StudioConfig {
     sourceRevision: parseRevision(optional(env, "STUDIO_SOURCE_REVISION") ?? LOCAL_SOURCE_REVISION, "STUDIO_SOURCE_REVISION"),
     ...imageDigestOf(env),
     ...rolloutIdOf(env),
+    ...(optional(env, "STUDIO_KIE_UPLOAD_PATH") === undefined ? {} : { kieUploadPath: optional(env, "STUDIO_KIE_UPLOAD_PATH")! }),
   };
 }
 
@@ -243,6 +247,7 @@ export function readDeployedJobConfig(env: Env): DeployedJobEnvironment {
       trustedProxies: parseTrustedProxies(env["STUDIO_TRUSTED_PROXIES"] ?? ""),
       sourceRevision,
       ...imageDigestOf(env),
+      ...(optional(env, "STUDIO_KIE_UPLOAD_PATH") === undefined ? {} : { kieUploadPath: optional(env, "STUDIO_KIE_UPLOAD_PATH")! }),
       ...rolloutIdOf(env),
     },
     gcpProject,
@@ -258,12 +263,23 @@ export function readDeployedJobConfig(env: Env): DeployedJobEnvironment {
     pricing,
     ...(mediaFetchUrl === undefined ? {} : { mediaFetchUrl }),
     ...(holdAttestationPublicKey === undefined ? {} : { holdAttestationPublicKey }),
+    ...(holdWriterInventoryOf(env) === undefined ? {} : { holdWriterInventory: holdWriterInventoryOf(env)! }),
+    ...(optional(env, "STUDIO_HOLD_ATTESTATION_SECRET_NAME") === undefined ? {} : { holdAttestationSecretName: optional(env, "STUDIO_HOLD_ATTESTATION_SECRET_NAME")! }),
   };
 }
 
 function optional(env: Env, name: string): string | undefined {
   const value = env[name]?.trim();
   return value === undefined || value === "" ? undefined : value;
+}
+
+function holdWriterInventoryOf(env: Env): DeployedJobEnvironment["holdWriterInventory"] {
+ const raw = optional(env, "STUDIO_HOLD_WRITER_INVENTORY");
+ if (raw === undefined) return undefined;
+ let value: unknown;
+ try { value = JSON.parse(raw); } catch { throw new Error("STUDIO_HOLD_WRITER_INVENTORY must be JSON"); }
+ if (typeof value !== "object" || value === null || Array.isArray(value) || !("protocol" in value) || typeof value.protocol !== "string" || !value.protocol.trim() || !("writers" in value) || !Array.isArray(value.writers) || value.writers.some((item: unknown) => typeof item !== "string" || !item.trim())) throw new Error("STUDIO_HOLD_WRITER_INVENTORY is invalid");
+ return { protocol: value.protocol, writers: value.writers };
 }
 
 function required(env: Env, name: string): string {

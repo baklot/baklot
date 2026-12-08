@@ -43,10 +43,10 @@ export function runtimeOver(db: StateDatabase, interpreter: StudioChangeInterpre
  */
 export function releaseForTests(): StudioGateRelease {
  const instruments: Record<string, { implementationDigest: string | null; controls: Record<string, string> }> = {};
- for (const node of STUDIO_DEPENDENCY_GRAPH.evidence) {
+ for (const node of STUDIO_DEPENDENCY_GRAPH().evidence) {
   if (node.authority !== "human") instruments[node.instrument] = { implementationDigest: null, controls: {} };
  }
- return { schemaVersion: 1, graphSha256: STUDIO_DEPENDENCY_GRAPH_SHA256, instruments };
+ return { schemaVersion: 1, graphSha256: STUDIO_DEPENDENCY_GRAPH_SHA256(), instruments };
 }
 
 /** A database that counts every create and set, so a test can prove a call wrote nothing. */

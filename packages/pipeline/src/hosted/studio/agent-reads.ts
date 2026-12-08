@@ -109,7 +109,7 @@ export async function completeAgentRead(rt: StudioRuntime, address: StudioAddres
     instructionsDigest: work.instructionsDigest, assessmentDigest, executor: input.output.executor,
     answerDigest: input.output.answerDigest, operationIds: work.operationIds, createdAt: new Date((rt.clock ?? Date.now)()).toISOString(),
   });
-  const release = rt.release ?? STUDIO_GATE_RELEASE;
+  const release = rt.release ?? STUDIO_GATE_RELEASE();
   let confirmationDigest: string | null = null;
   let journalToken: StudioActToken | undefined;
   const within = async (tx: StateTransaction): Promise<void> => {

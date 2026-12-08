@@ -65,12 +65,12 @@ describe("tools routes", () => {
     expect(remotion.body).toMatchObject({ facts: expect.arrayContaining([{ label: "Commercial work", value: "Allowed" }]) });
   });
 
-  test("GET technique returns the server's pending controls and never writes", async () => {
+  test("GET technique returns the server's unavailable state and never writes", async () => {
     const before = storedText(db);
     const reply = await get("/api/studio/techniques/stage-real-product", owner);
     expect(reply.status).toBe(200);
     expect(reply.body).toEqual(studioTechniqueView("stage-real-product", { registry }));
-    expect(JSON.stringify(reply.body)).toContain("Its controls are not confirmed yet, so a person is the check.");
+    expect(reply.body).toMatchObject({ availability: "The studio cannot use this technique yet." });
     expect(storedText(db)).toBe(before);
   });
 

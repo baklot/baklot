@@ -26,7 +26,7 @@ import { assertStudioWorkActive } from "../resume-hold.ts";
 import { requestStudioReviewMedia, runStudioReviewMedia } from "../review-media.ts";
 import { readStageBinding, readStageCalls, readStageCallsHead, readStageSourceFence, stageCallState, StudioStageCallRefused } from "../stage-calls.ts";
 import { loadStudioStageRegistry, studioStageNotApplicable } from "../stage-registry.ts";
-import { recordFinishingTechnique } from "../techniques/finishing-run.ts";
+import { recordFinishingTechnique } from "./finishing-run.ts";
 import { writeStudioCaptions } from "./captions.ts";
 import { cutModelOfVersion, expandResolvedPassages, type StudioCutModel } from "./cut-model.ts";
 import { readMediaFacts } from "./facts.ts";
@@ -119,7 +119,7 @@ export async function advanceFinalLock(rt: StudioRuntime, address: StudioAddress
     return;
   }
   if (await studioProduceLockCurrent(rt.db, address, view)) return;
-  const binding = await readStageBinding(rt.db, address, loadStudioStageRegistry().byId.qc, rt.release ?? STUDIO_GATE_RELEASE);
+  const binding = await readStageBinding(rt.db, address, loadStudioStageRegistry().byId.qc, rt.release ?? STUDIO_GATE_RELEASE());
   const accepted = stageCallState(recorded, binding.binding.digest);
   if (accepted?.call !== "accept" || (options.expectedCallId !== undefined && accepted.id !== options.expectedCallId)) return;
   if (!(await canMakeFinal(rt, address)).ok) {
@@ -128,7 +128,7 @@ export async function advanceFinalLock(rt: StudioRuntime, address: StudioAddress
   }
   const source = await readStageSourceFence(rt.db, address);
   try {
-    const lockOptions = { release: rt.release ?? STUDIO_GATE_RELEASE, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: epoch, ...(rt.clock ? { clock: rt.clock } : {}) };
+    const lockOptions = { release: rt.release ?? STUDIO_GATE_RELEASE(), maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: epoch, ...(rt.clock ? { clock: rt.clock } : {}) };
     await resolveStudioUnits(rt.db, address, lockOptions);
     const refreshed = await readStageBinding(rt.db, address, loadStudioStageRegistry().byId.qc, lockOptions.release).catch((error: unknown) => {
       if (error instanceof StudioStageCallRefused && error.code === "view_changed") throw new StateConflict("the final checks binding moved");
@@ -226,7 +226,7 @@ export async function advanceFinishing(rt: StudioRuntime, address: StudioAddress
     if (result.state !== "finished" || result.started) renders.push({ stageId, renderId: result.renderId, started: result.started });
   };
   const accepted = async (id: "picture" | "mix" | "titles-captions" | "qc") => {
-    const binding = await readStageBinding(rt.db, address, registry.byId[id], rt.release ?? STUDIO_GATE_RELEASE);
+    const binding = await readStageBinding(rt.db, address, registry.byId[id], rt.release ?? STUDIO_GATE_RELEASE());
     return stageCallState(await readStageCalls(rt.db, address, id), binding.binding.digest)?.call === "accept";
   };
   if (stageWanted("picture")) {
@@ -320,7 +320,7 @@ export async function completeFinishingRender(rt: StudioRuntime, address: Studio
   const stageId = record.subject.stageId;
   const primary = ({ picture: "picture-treatment", mix: "mix", "titles-captions": "titles", qc: "finished-cut" } as Readonly<Record<string, string>>)[stageId];
   if (!primary) return;
-  const view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   const version = record.subject.version ?? ((view.state.artifacts.get(primary)?.revision ?? 0) + 1);
   const source = await finishingReviewSource(rt, address, version, stageId);
   if (source) await finishReviewHandoff(rt, address, epoch, stageId, version, source);

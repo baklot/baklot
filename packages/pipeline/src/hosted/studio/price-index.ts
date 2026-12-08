@@ -1,8 +1,9 @@
+import { loadStudioPack } from "./pack/load.ts";
 import { studioKind, STUDIO_KINDS, type StudioKindId } from "../../../../core/src/kinds-of-work.ts";
 import type { CatalogEntry, FactSource } from "../../../../core/src/provider-catalog-entry.ts";
 import { studioRouteFor } from "../../../../core/src/provider-endpoints.ts";
 import { OPERATION_CLASSES, type OperationClass } from "../../../../core/src/operation-classes.ts";
-import { PROVIDER_CATEGORIES, PROVIDER_RECORDS } from "../../../../core/src/provider-records.ts";
+
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
 import type { StateDatabase } from "../production-state.ts";
 import { selectionCredentials, studioCredentialStandings } from "./credential-standing.ts";
@@ -139,7 +140,7 @@ export async function studioPriceIndexView(db: StateDatabase, accountId: string,
   let group = groups.get(key);
   if (group === undefined) { group = { identity: identity?.id ?? null, label: identity?.name ?? "Not matched across providers", offers: [] }; groups.set(key, group); }
   group.offers.push({
-   provider: entry.provider, providerName: PROVIDER_RECORDS[entry.provider]?.name ?? entry.provider, model: entry.model, name: entry.name, operationClass: cls,
+   provider: entry.provider, providerName: loadStudioPack().code.providerData.records[entry.provider]?.name ?? entry.provider, model: entry.model, name: entry.name, operationClass: cls,
    listed: { micros: listed, rateMicros: rate?.amountMicroUsd ?? null, unit: rate?.unit ?? null, outputRateMicros: rate?.outputAmountMicroUsd ?? null, line: listedLine, amount: listed === null ? null : studioMoney(listed), note: listedNote, cite: citeOf(listedSource), source: listedSource },
    reference: { ...quote, line: referenceLine, amount: unstated || quote.basis === "vendor_prices_each_request" || quote.maximumMicroUsd === null ? null : studioMoney(quote.maximumMicroUsd), note: referenceNote, cite: citeOf(quote.source) }, standing: status, standingLine,
    hold: status !== "excluded" && hold?.kind === "result_route_unverified" ? `The studio holds this route: ${hold.reason}.` : null
@@ -151,13 +152,13 @@ export async function studioPriceIndexView(db: StateDatabase, accountId: string,
  const pickedHold = chosen === undefined ? null : options.holdOf?.(chosen.provider, cls) ?? null;
  // A run can pick Atlas Cloud only through a route the studio does not hold.
  const atlasPicks = kind.classes.some((item) => studioRouteFor("atlasCloud", item) !== null && (options.holdOf?.("atlasCloud", item) ?? null) === null);
- const pick = pickedEntry === undefined ? (OPERATION_CLASSES[cls].routedByPrice ? "No estimate pick is available for this work." : "Checks keep the model their controls were confirmed on.") : `The estimate picks ${pickedEntry.name} on ${PROVIDER_RECORDS[pickedEntry.provider]?.name ?? pickedEntry.provider} at ${amount === null ? "an unknown price" : studioMoney(amount)}, based on ${studioQuoteBasis(pickedQuote)}.${studioCeilingCaveat(pickedEntry, cls, pickedQuote)}${pickedHold?.kind === "result_route_unverified" ? ` The studio holds this route: ${pickedHold.reason}.` : ""}`;
+ const pick = pickedEntry === undefined ? (OPERATION_CLASSES[cls].routedByPrice ? "No estimate pick is available for this work." : "Checks keep the model their controls were confirmed on.") : `The estimate picks ${pickedEntry.name} on ${loadStudioPack().code.providerData.records[pickedEntry.provider]?.name ?? pickedEntry.provider} at ${amount === null ? "an unknown price" : studioMoney(amount)}, based on ${studioQuoteBasis(pickedQuote)}.${studioCeilingCaveat(pickedEntry, cls, pickedQuote)}${pickedHold?.kind === "result_route_unverified" ? ` The studio holds this route: ${pickedHold.reason}.` : ""}`;
  return {
-  kind: kind.id, kindLabel: kind.label, use, title: "Prices", referenceJob: PROVIDER_CATEGORIES.find((category) => category.id === kind.category)!.referenceWords,
+  kind: kind.id, kindLabel: kind.label, use, title: "Prices", referenceJob: loadStudioPack().code.providerData.categories.find((category) => category.id === kind.category)?.referenceWords ?? "No reference job configured.",
   referenceClass: cls, referenceClassLine: `This estimate uses ${OPERATION_CLASSES[cls].job.toLowerCase()} as its reference for this kind of work.`,
   labels: { work: "Kind of work", use: "Use", listed: "Listed price", reference: "A run is bound to", standing: "The studio", fallbacks: "Fallback order", noFallbacks: "No fallback is available for this estimate.", revision: "Catalog revision" },
-  kinds: STUDIO_KINDS.map(({ id, label, category }) => ({ id, label, group: PROVIDER_CATEGORIES.find((item) => item.id === category)!.label })), uses: [{ id: "commercial", label: "Commercial" }, { id: "non_commercial", label: "Noncommercial" }],
-  pick, runDifference: atlasPicks ? "Atlas Cloud prices the exact request when it runs, so a run may pick it." : "This estimate is for the reference job. A run is priced for its own request.", fallbackOrder: selected?.fallbacks.map((item) => `${catalog.entry(item.provider, item.model)?.name ?? item.model} on ${PROVIDER_RECORDS[item.provider]?.name ?? item.provider}`) ?? [],
+  kinds: STUDIO_KINDS.map(({ id, label, category }) => ({ id, label, group: loadStudioPack().code.providerData.categories.find((item) => item.id === category)?.label ?? category })), uses: [{ id: "commercial", label: "Commercial" }, { id: "non_commercial", label: "Noncommercial" }],
+  pick, runDifference: atlasPicks ? "Atlas Cloud prices the exact request when it runs, so a run may pick it." : "This estimate is for the reference job. A run is priced for its own request.", fallbackOrder: selected?.fallbacks.map((item) => `${catalog.entry(item.provider, item.model)?.name ?? item.model} on ${loadStudioPack().code.providerData.records[item.provider]?.name ?? item.provider}`) ?? [],
   catalogRevision: catalog.revision, catalogLine: catalogLine(catalog.revision, studioReadRange(readDays)),
   unmatchedCount, unmatchedLine: `${unmatchedCount} ${unmatchedCount === 1 ? "offer is" : "offers are"} not matched across providers.`, groups: [...groups.values()]
  };

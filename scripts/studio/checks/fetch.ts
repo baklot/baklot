@@ -110,7 +110,8 @@ if (import.meta.main) {
  const { values } = parseArgs({ args: process.argv.slice(2), options: { dir: { type: "string" }, "require-unarmed": { type: "boolean" } } });
  let result: { code: number; lines: readonly string[] };
  try {
-  result = await fetchCommand({ sets: loadCheckSets(), dir: resolve(values.dir ?? EXAMPLES_DIR), bucket: process.env.STUDIO_CHECKS_BUCKET, requireUnarmed: values["require-unarmed"] === true });
+  const bucket = process.env.STUDIO_CHECKS_BUCKET;
+  result = await fetchCommand({ sets: loadCheckSets(), dir: resolve(values.dir ?? EXAMPLES_DIR), ...(bucket === undefined ? {} : { bucket }), requireUnarmed: values["require-unarmed"] === true });
  } catch (error) {
   result = { code: 1, lines: [error instanceof Error ? error.message : String(error)] };
  }

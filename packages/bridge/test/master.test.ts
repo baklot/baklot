@@ -56,7 +56,7 @@ it("refuses a probe with no container", async () => {
     stderr: Buffer.from("[Parsed_ebur128_0 @ 0x1] t: 3.0  TARGET:-23 LUFS    M: -20.0 S: -20.0     I: -20.0 LUFS       LRA:   0.0 LU  FTPK: -2.0 dBFS  TPK: -2.0 dBFS\nSummary:\n I: -20 LUFS\n LRA: 1 LU\n Peak: -2 dBFS")
    };
   })).rejects.toMatchObject({ code: "source_unreadable", detail: "Program container is unavailable" });
-  expect(calls).toEqual(["ffprobe/master-facts", "ffmpeg/loudness", "ffmpeg/loudness-range"]);
+  expect(calls).toEqual(["ffprobe/master-facts"]);
  } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -99,8 +99,9 @@ it("masters a lavfi picture and rejects enlargement", async () => {
   await expect(runMaster(source, { ...req, master: { ...req.master, width: 3840, height: 2160 } })).rejects.toMatchObject({ code: "cannot_upscale" });
   await expect(client.master({ ...req, sourceDigest: input.digest, master: { ...req.master, fps: 25 } }, store)).rejects.toMatchObject({ code: "rate_differs" });
   await expect(client.master({ ...req, sourceDigest: input.digest, master: { ...req.master, width: 1280, height: 700 } }, store)).rejects.toMatchObject({ code: "aspect_differs" });
+  // Lossless and trimmed to exactly 144000 samples, so the decoded program is exactly 3 s on every ffmpeg build (lavfi rounds a source up to whole frames and an AAC encoder adds priming, both of which differ between builds).
   const mix = join(dir, "mix.m4a");
-  const makeMix = spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3", "-c:a", "aac", "-ac", "1", mix]);
+  const makeMix = spawnSync("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=3", "-af", "atrim=end_sample=144000", "-c:a", "alac", "-ac", "1", mix]);
   if (makeMix.status !== 0) throw new Error(makeMix.stderr.toString());
   const mixInput = await store.put(mix, "audio/mp4");
   const sound = await client.master({ ...req, sourceDigest: mixInput.digest, master: { ...req.master, kind: "sound", container: "wav", codec: "pcm_s24le", width: null, height: null, fps: null, sampleRate: 44100, channels: 1 } }, store);

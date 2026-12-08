@@ -12,12 +12,13 @@ import { loadStageBindingSource } from "./stage-calls.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { selectTechnique, studioGuaranteeStatus, studioTechniqueAskSchema, type StudioTechniqueAvailability, type StudioTechniqueBasePublication, type StudioTechniqueControls, type StudioTechniqueImplementation, type StudioTechniqueJob, type StudioTechniqueRegistry, type StudioTechniqueResult } from "./techniques.ts";
 import { studioMediaInputOptions, studioToolArgvTemplate, studioToolInputCoder } from "./tools.ts";
+import { loadStudioPack } from "./pack/load.ts";
 
 export interface StudioTechniqueRunJob extends StudioTechniqueJob {
   /** The service supplies these ports. They are never assembled from production text. */
   readonly registry: StudioTechniqueRegistry;
   readonly availability: StudioTechniqueAvailability;
-  readonly implementations: Readonly<Record<string, StudioTechniqueImplementation>>;
+  readonly implementations?: Readonly<Record<string, StudioTechniqueImplementation>>;
   readonly controls: StudioTechniqueControls;
   /** The work epoch this run was authorized under. A later pause, archive or epoch stops the run before its first tool call. */
   readonly expectedEpoch: string | null;
@@ -143,8 +144,9 @@ export async function runTechnique(input: StudioRuntime, address: StudioAddress,
   const choice = await selectTechnique(checkedJob, job.registry, job.availability);
   if (choice.kind === "held") return { kind: "held", reason: choice.reason, missing: choice.missing, line: choice.line };
   const declared = choice.technique.implementation;
-  const implementation = job.implementations[choice.technique.id];
-  if (!declared || !Object.hasOwn(job.implementations, choice.technique.id) || !implementation ||
+  const implementations = job.implementations ?? loadStudioPack().code.techniques;
+  const implementation = implementations[choice.technique.id];
+  if (!declared || !Object.hasOwn(implementations, choice.technique.id) || !implementation ||
     implementation.module !== declared.module || implementation.export !== declared.export || !digestSchema.safeParse(implementation.digest).success) {
     throw new Error(`technique implementation not registered: ${choice.technique.id}`);
   }

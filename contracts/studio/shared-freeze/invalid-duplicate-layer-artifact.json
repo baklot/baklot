@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "productionId": "f1-e01",
+  "decisionId": "decision_1",
+  "frozenAt": "2026-01-01T00:00:00Z",
+  "layers": [
+    {
+      "layer": {
+        "kind": "project",
+        "projectId": "own"
+      },
+      "artifactId": "brand",
+      "type": "brand",
+      "revision": 1,
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "layer": {
+        "kind": "project",
+        "projectId": "own"
+      },
+      "artifactId": "brand",
+      "type": "brand",
+      "revision": 1,
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  ]
+}

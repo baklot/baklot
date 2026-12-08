@@ -88,7 +88,7 @@ async function visibleOf(rt: StudioRuntime, access: StudioAccess, scoped: <T>(re
   if (access.viewer.kind === "owner") return "all";
   if (access.viewer.role === "delegate") return new Set<StageId>(loadStudioStageRegistry().inPhaseOrder.map((stage) => stage.id));
   const grants = (accountId: string) => listAgentGrants({ db: rt.db }, accountId);
-  const options = { reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: await grants(access.address.accountId) }, hasPasskey: true, timeZone: "" };
+  const options = { reads: { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: await grants(access.address.accountId) }, hasPasskey: true, timeZone: "" };
   const frame = await scoped(() => readScopedStudioFrame(rt, access, options, grants));
   return new Set(frame.phases.flatMap((phase) => phase.stages.map((stage) => stage.id)));
 }

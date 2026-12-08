@@ -1,7 +1,10 @@
 import type { Page } from "playwright";
 import type { StudioHomeView, StudioProductionFrameView, StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { STUDIO_DEPENDENCY_GRAPH } from "../../../packages/pipeline/src/hosted/studio/dependency-graph.ts";
+import { packEvidence } from "../../../packages/pipeline/src/hosted/studio/pack-link.ts";
 
-const INSTRUMENTS = ["plan-preflight", "plan-preflight-new-checks", "canon-guard", "claim-integrity", "series-inheritance-digest"] as const;
+const packPlanInstruments = new Set(packEvidence!.nodes.filter(({ node }) => node.gate === "plan").map(({ node }) => node.instrument));
+const INSTRUMENTS = [...new Set(STUDIO_DEPENDENCY_GRAPH().evidence.filter((node) => node.gate === "plan" && packPlanInstruments.has(node.instrument)).map((node) => node.instrument))];
 const PLAN_INSTRUMENTS: ReadonlySet<string> = new Set(INSTRUMENTS);
 
 type ProofTool = StudioStageView["tools"][number];
@@ -58,7 +61,7 @@ export async function readPlanProof(page: Page, productionId: string): Promise<P
       if (skipped.length !== rows.length || skipped[0]?.detail.record.notRequiredFor !== form || skipped.some((row) => row.detail.record.notRequiredFor !== form || row.detail.record.check !== null || row.status !== "pending" || row.value !== "Not required for this form. Not counted as passed.")) throw new Error(`${instrument} has inconsistent skipped evidence`);
       return `${instrument} not required for ${form}`;
     }
-    if (rows.some((row) => row.status !== "passed" || typeof row.detail.record.check !== "string")) throw new Error(`${instrument} has a non-passing check`);
+    if (rows.some((row) => row.status !== "passed" || typeof row.detail.record.check !== "string")) throw new Error(`${instrument} has a non-passing check: ${JSON.stringify(rows)}`);
     return `${instrument} passed`;
   });
   return { revision: [...revisions][0]!, instruments: lines.join(", "), review };

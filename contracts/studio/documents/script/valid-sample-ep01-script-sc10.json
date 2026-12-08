@@ -1,0 +1,20 @@
+{
+  "lines": [
+    {
+      "beatId": "beat-1",
+      "id": "line-1",
+      "text": "The lamp is ready for the harbor."
+    }
+  ],
+  "scenes": [
+    {
+      "argumentPurpose": "Show the maker finishing a lantern.",
+      "beatIds": [
+        "beat-1"
+      ],
+      "heading": "Workshop before sunrise",
+      "id": "scene-1"
+    }
+  ],
+  "schemaVersion": 1
+}

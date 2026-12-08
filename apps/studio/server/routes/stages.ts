@@ -131,7 +131,7 @@ async function optionsOf(rt: StudioRuntime, accountId: string, timeZone: string,
     hasStudioPasskey(rt.db, personAccountId),
   ]);
   // An older account may have an unknown passkey state. Keep Accept enabled; the passkey step tells the person when the browser has none.
-  return { reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants }, hasPasskey: passkey !== false, timeZone };
+  return { reads: { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants }, hasPasskey: passkey !== false, timeZone };
 }
 
 function objectBody(ctx: StudioContext, allowed: readonly string[]): Record<string, unknown> {

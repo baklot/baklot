@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 import type { StudioGateRelease } from "../../../core/src/studio/gate-release.ts";
@@ -69,13 +70,13 @@ async function stale(port: StudioMeasurePort = measure) {
  const seeded = await seedF3(db, { clock, generatedTakeFrames: FLOW_TAKE_FRAMES, generatedMeasures: MEASURES });
  await lockIntent(db, seeded.release);
  await generate(db, runtimeOf(seeded.release, async (run) => run()), "SH02", "shot-still");
- const runtime: StudioAdvanceRuntime = { isProven: createIsProvenFromRegistry(loadControlsRegistry()), clock, leaseMs: 60_000, maxClockSkewMs: 1_000, release: seeded.release, measure: port };
+ const runtime: StudioAdvanceRuntime = { isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())), clock, leaseMs: 60_000, maxClockSkewMs: 1_000, release: seeded.release, measure: port };
  return { db, runtime, release: seeded.release };
 }
 
 /** The release a deploy that moved the pins of one gate's instruments leaves: the same release with those instruments' implementation digests changed. */
 function movedPins(base: StudioGateRelease, unitKind: string, gates: readonly string[], tag: string): StudioGateRelease {
- const names = new Set((STUDIO_DEPENDENCY_GRAPH.evidence as readonly StudioEvidenceNode[])
+ const names = new Set((STUDIO_DEPENDENCY_GRAPH().evidence as readonly StudioEvidenceNode[])
   .filter((node) => node.unitKind === unitKind && gates.includes(node.gate) && node.authority === "instrument").map((node) => node.instrument));
  return {
   ...base, instruments: Object.fromEntries(Object.entries(base.instruments).map(([id, entry]) =>
@@ -420,18 +421,19 @@ test("a refresh does not adopt a plan recompiled after its check was enqueued", 
 
 test("[R3-11] the action that blocks the others runs first even when it is later in the graph than the checks behind it, so no check behind it is attempted and refused", async () => {
  const { db, runtime, release } = await stale();
- const enqueued = await enqueueStudioGateAction(db, ADDRESS, { unit: { kind: "audio", id: "audio", params: {} }, gate: "technical", authority: "instrument", cost: "free" }, { ...OPTIONS, release });
+ await generate(db, runtimeOf(release, async (run) => run()), "SH03", "shot-still");
+ const enqueued = await enqueueStudioGateAction(db, ADDRESS, { unit: shotUnit("SH03"), gate: "still", authority: "instrument", cost: "free" }, { ...OPTIONS, release });
  await claimAction(db, enqueued.action.id, enqueued.production.revision);
- // The precondition that makes the sort live: the graph lists the still's check before the audio's, so a pass that took them in graph order would try the still first and be refused.
+ // The first still precedes the pending second still, so graph order would meet the blocker first.
  const owedOrder = (await owedStudioFreeChecks(db, ADDRESS, { ...runtime, clock: () => clock() + 10 * 60_000 })).map(idOf);
  expect(owedOrder.indexOf("shot/SH02/still")).toBeGreaterThanOrEqual(0);
- expect(owedOrder.indexOf("shot/SH02/still")).toBeLessThan(owedOrder.indexOf("audio/technical"));
+ expect(owedOrder.indexOf("shot/SH02/still")).toBeLessThan(owedOrder.indexOf("shot/SH03/still"));
  // The sweep ends as soon as one action has finished, so what it did first is all it did: the waits are not cleared by a second pass.
  let jumped = false;
  const lapsed = 10 * 60_000;
  const watching = watched(db, async () => { if ((await actionOf(db, enqueued.action.id))?.status === "succeeded") jumped = true; });
  const advance = await refreshStudioChecks(watching, ADDRESS, { ...runtime, clock: () => clock() + lapsed + (jumped ? 2_000 : 0), untilMs: clock() + lapsed + 1_000 });
- expect(await finishedUnits(db, advance)).toEqual(["audio/technical"]);
+ expect(await finishedUnits(db, advance)).toEqual(["shot/SH03/still"]);
  expect(advance.waiting).toEqual([]);
  expect(advance.deferred).toBe(true);
 }, 180_000);
@@ -452,7 +454,7 @@ test("[R3-4] a valid queued take is run, not withdrawn: the binding it was enque
  }
  await reviewStills(db, release, F3_SHOT_IDS, Object.fromEntries(F3_SHOT_IDS.map((shotId) => [shotId, "approve" as const])));
  await requireGenerated(db, world, "SH02", "take");
- const runtime: StudioAdvanceRuntime = { isProven: createIsProvenFromRegistry(loadControlsRegistry()), clock, leaseMs: 60_000, maxClockSkewMs: 1_000, release, measure: spy.port };
+ const runtime: StudioAdvanceRuntime = { isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())), clock, leaseMs: 60_000, maxClockSkewMs: 1_000, release, measure: spy.port };
  // SH02's still is approved, and the take's free technical check is queued under this very release: its binding reads the approved still, which a plain binding state cannot.
  const queued = await enqueueStudioGateAction(db, ADDRESS, { unit: shotUnit("SH02"), gate: "technical", authority: "instrument", cost: "free" }, { ...OPTIONS, release });
  const traced = tracing(db);

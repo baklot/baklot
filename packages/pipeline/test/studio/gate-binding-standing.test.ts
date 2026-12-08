@@ -15,24 +15,24 @@ const artifacts: StudioArtifactSnapshot[] = STUDIO_STARTER.documents.map((doc) =
  const content = starterEffectiveContent(doc.artifactId, doc.content);
  return { artifactId: doc.artifactId, type: doc.type, revision: 1, digest: studioDigest(content), content, inputDigest: null };
 });
-const state = buildStudioBindingState({ productionId, artifacts, policy, release: STUDIO_GATE_RELEASE });
+const state = buildStudioBindingState({ productionId, artifacts, policy, release: STUDIO_GATE_RELEASE() });
 /** The starter is a picture production; an absent restriction applies to both media. */
-const nodes = (STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[])
+const nodes = (STUDIO_DEPENDENCY_GRAPH().evidence as unknown as readonly StudioEvidenceNode[])
  .filter((node) => node.requiredForMedium === undefined || node.requiredForMedium.includes("picture"));
 const byText = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 
 test("every resolving starter intent gate retains all six legacy binding digests without armed media", () => {
- expect(Object.values(STUDIO_GATE_RELEASE.instruments).every((entry) => entry.armed === undefined)).toBe(true);
+ expect(Object.values(STUDIO_GATE_RELEASE().instruments).every((entry) => entry.armed === undefined)).toBe(true);
  for (const gate of ["plan", "board", "greenlight", "animatic", "screening"] as const satisfies readonly EngineGate[]) {
   const bound = studioGateBinding(state, INTENT_UNIT, gate);
   if (!bound.ok) throw new Error(`${gate}: ${bound.reasons.join("; ")}`);
   const matching = nodes.filter((node) => node.unitKind === "intent" && node.gate === gate);
   const nonhuman = matching.filter((node) => node.authority !== "human");
   const implementations = [...new Set(nonhuman.map((node) => node.instrument))].sort(byText)
-   .map((instrument) => ({ instrument, implementationDigest: STUDIO_GATE_RELEASE.instruments[instrument]!.implementationDigest }));
+   .map((instrument) => ({ instrument, implementationDigest: STUDIO_GATE_RELEASE().instruments[instrument]!.implementationDigest }));
   const controls = new Map<string, { instrument: string; medium: string; controlDigest: string | null }>();
   for (const node of nonhuman) for (const medium of node.media) {
-   controls.set(`${node.instrument}/${medium}`, { instrument: node.instrument, medium, controlDigest: STUDIO_GATE_RELEASE.instruments[node.instrument]!.controls[medium] ?? null });
+   controls.set(`${node.instrument}/${medium}`, { instrument: node.instrument, medium, controlDigest: STUDIO_GATE_RELEASE().instruments[node.instrument]!.controls[medium] ?? null });
   }
   const first = matching.map((node) => {
    const selector = node.inputs.find((item) => item.edge === "binds")?.selector;
@@ -56,9 +56,9 @@ test("an armed set changes the control slot without changing the other five bind
  const before = studioGateBinding(state, INTENT_UNIT, "plan");
  if (!before.ok) throw new Error(before.reasons.join("; "));
  const id = "plan-preflight";
- const entry = STUDIO_GATE_RELEASE.instruments[id]!;
+ const entry = STUDIO_GATE_RELEASE().instruments[id]!;
  const armed = { confirmation: { callId: `check-call-${studioDigest("call")}`, recordDigest: studioDigest("record") }, checks: ["schema"], judge: null };
- const release = { ...STUDIO_GATE_RELEASE, instruments: { ...STUDIO_GATE_RELEASE.instruments,
+ const release = { ...STUDIO_GATE_RELEASE(), instruments: { ...STUDIO_GATE_RELEASE().instruments,
   [id]: { ...entry, armed: { document: armed } } } };
  const after = studioGateBinding({ ...state, release }, INTENT_UNIT, "plan");
  if (!after.ok) throw new Error(after.reasons.join("; "));

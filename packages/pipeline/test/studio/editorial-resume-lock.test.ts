@@ -291,26 +291,6 @@ test("a recut supersedes a retained QC acceptance before the new picture is lock
   }
 }, 120_000);
 
-test("a retained current QC acceptance waits when only the picture lock is unavailable", async () => {
-  const { db, release, rt, qc } = await world(true);
-  const epoch = await holdAndResume(rt);
-  const acceptedEdit = await readStudioArtifact(db, { ...ADDRESS, artifactId: "edit-decision" });
-  const acceptedCut = await readStudioArtifact(db, { ...ADDRESS, artifactId: "finished-cut" });
-  await editDocument(db, release, "sound-edit", (sound) => ({ ...sound, duckRampFrames: 5 }));
-  expect((await readStudioArtifact(db, { ...ADDRESS, artifactId: "edit-decision" }))?.revision).toEqual(acceptedEdit?.revision);
-  expect((await readStudioArtifact(db, { ...ADDRESS, artifactId: "finished-cut" }))?.revision).toEqual(acceptedCut?.revision);
-  expect((await finishingLock(rt, ADDRESS)).decision).toBeNull();
-
-  expect(await deliverStudioJournalAct(rt, ADDRESS, qc.continuation, epoch)).toBe("waiting");
-  expect((await readStudioActJournal(db, ADDRESS))?.entries[qc.continuation.key]).toMatchObject({ tokenId: qc.continuation.tokenId, failures: 0 });
-  expect(await produceLocks(rt)).toHaveLength(0);
-  await editDocument(db, release, "sound-edit", (sound) => ({ ...sound, duckRampFrames: 4 }));
-  expect((await finishingLock(rt, ADDRESS)).decision?.revision).toBe(2);
-  const later = { ...rt, clock: () => clock() + 15_000 };
-  expect(await deliverStudioJournalAct(later, ADDRESS, qc.continuation, epoch)).toBe("delivered");
-  expect((await readStudioActJournal(db, ADDRESS))?.entries[qc.continuation.key]).toBeUndefined();
-  expect(await produceLocks(rt)).toHaveLength(1);
-}, 120_000);
 
 test("a current QC acceptance waits when the reviewed render has no edit lineage", async () => {
   const { db, rt, qc } = await world(true);

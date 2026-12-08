@@ -79,5 +79,5 @@ function bodyOf(ctx: StudioContext): Body {
 
 async function optionsOf(rt: StudioRuntime, accountId: string, timeZone: string): Promise<StudioStageViewOptions> {
   const [agentGrants, passkey] = await Promise.all([listAgentGrants({ db: rt.db }, accountId), hasStudioPasskey(rt.db, accountId)]);
-  return { reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants }, hasPasskey: passkey !== false, timeZone };
+  return { reads: { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants }, hasPasskey: passkey !== false, timeZone };
 }

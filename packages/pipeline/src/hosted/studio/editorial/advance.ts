@@ -124,7 +124,7 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
   await upgradeStudioCutPolicy(rt.db, address, epoch, rt.clock);
   const requestRt = { ...rt, media: rt.media, editorial: rt.editorial };
   const renders: Requested[] = [];
-  let view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  let view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   let state = view.state;
   let geometry = editorialPlanFacts(state);
   if (geometry === null) return { renderIds: [], started: false };
@@ -158,8 +158,8 @@ export async function advanceEditorial(rt: StudioRuntime, address: StudioAddress
   }
   const timeline = state.artifacts.get("timeline"), sound = state.artifacts.get("sound-edit");
   if (timeline && sound && studioArtifactCurrency(graphStateOf(state), "timeline").current && studioArtifactCurrency(graphStateOf(state), "sound-edit").current) {
-    await rederiveStudioEditDecision(rt.db, address, { expectedEpoch: epoch, release: rt.release ?? STUDIO_GATE_RELEASE, ...(rt.clock ? { clock: rt.clock } : {}), summary: await decisionSummary(rt, address, state) });
-    view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+    await rederiveStudioEditDecision(rt.db, address, { expectedEpoch: epoch, release: rt.release ?? STUDIO_GATE_RELEASE(), ...(rt.clock ? { clock: rt.clock } : {}), summary: await decisionSummary(rt, address, state) });
+    view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
     state = view.state;
     await recordAcceptedEditorialCalls(rt, address, epoch);
   }
@@ -236,7 +236,7 @@ export async function completeEditorialRender(rt: StudioRuntime, address: Studio
   }
   if (record.kind === "cut" && record.outcome !== null) {
     const output = record.outcome.outputs.find((item) => item.name === "program");
-    const view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+    const view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
     const decision = view.state.artifacts.get("edit-decision");
     let model: StudioCutModel | null;
     let version: number;

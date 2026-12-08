@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 /**
  * #283 at the transitions: a held gate that has never run does not stop work the owner already authorized, and every other outstanding
  * action still does. The decision functions are pinned by held-inert-gate.test.ts; these tests drive a held gate through the real
@@ -7,6 +8,7 @@
 import { randomUUID } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
+import type { StudioGateRelease } from "../../../core/src/studio/gate-release.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedActionPath, type Action, type Json, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { deliverStudioJournalAct } from "../../src/hosted/studio/act-journal.ts";
@@ -30,11 +32,11 @@ const PERSON = { kind: "person" as const, accountId: ACCOUNT };
 const START_MS = Date.UTC(2026, 10, 24, 9);
 const SKEW_MS = 1_000;
 const LEASE_MS = 60_000;
-const isProven = createIsProvenFromRegistry(loadControlsRegistry());
+const isProven = createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir()));
 let now = START_MS;
 const clock = () => now;
 const RUNTIME: StudioAdvanceRuntime = { isProven, clock, leaseMs: LEASE_MS, maxClockSkewMs: SKEW_MS };
-const OPTIONS = { release: STUDIO_GATE_RELEASE, clock, maxClockSkewMs: SKEW_MS };
+const OPTIONS = { release: STUDIO_GATE_RELEASE(), clock, maxClockSkewMs: SKEW_MS };
 
 /** A store that records every write, so a call that must change nothing can show it did. */
 function recording(db: StateDatabase, writes: string[]): StateDatabase {
@@ -174,7 +176,7 @@ describe("a controller commit (every lock) behind a held gate", () => {
 
 describe("generation behind a held gate", () => {
   /** The F3 production after its intent lock, with a held free gate an earlier hold left, and the owner's release of it. */
-  async function generationWorld(): Promise<{ db: StateDatabase; holdId: string; gate: Action; release: typeof STUDIO_GATE_RELEASE }> {
+  async function generationWorld(): Promise<{ db: StateDatabase; holdId: string; gate: Action; release: StudioGateRelease }> {
     const { db, release } = await seedWorld();
     await lockIntent(db, release);
     const gate: Action = {

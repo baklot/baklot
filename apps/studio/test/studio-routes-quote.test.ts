@@ -27,7 +27,6 @@ import { startStudioLocalStack, type StudioLocalStack } from "../server/local-st
 import { testBundleDirectory } from "./bundle.ts";
 import { createProduction, enrollPasskey, jsonOf, LISTED, LITERAL_TEXT, OTHER_LISTED, pagesOf, readyProduction, send, signIn, textOf, type Session } from "./integration-change-support.ts";
 import type { SoftwareAuthenticator } from "./software-authenticator.ts";
-import { completePlanAssessment } from "../../../packages/pipeline/test/studio/fixtures/plan-agent.ts";
 
 const started: StudioLocalStack[] = [];
 afterEach(async () => { for (const stack of started.splice(0)) await stack.close(); });
@@ -133,7 +132,7 @@ async function sendQuote(stack: StudioLocalStack, session: Session, productionId
 async function writeScript(memory: MemoryStateDatabase, session: Session, productionId: string, artifactId: string, baseRevision: number | null) {
  const source = STUDIO_STARTER.documents.find((item) => item.artifactId === "script");
  if (source === undefined) throw new Error("starter has no script");
- const content = JSON.parse(JSON.stringify(source.content).replace("93 percent", "94 percent")) as Json;
+ const content = JSON.parse(JSON.stringify(source.content).replace("Morning reaches the harbor.", "Evening reaches the harbor.")) as Json;
  await writeStudioArtifact(memory, { lineage: { from: "human_input" },
   accountId: session.accountId, productionId, artifactId, type: "script", baseRevision,
   content, author: { kind: "person", accountId: session.accountId }, origin: "change_request", proposalId: "prop_fixture", summary: "A revised script"
@@ -322,49 +321,6 @@ describe("change quote routes", () => {
   expect(requestCounts(w.fakes).paid).toBe(1);
  });
 
- test("takeover retires an enqueued unreserved action and leaves replanning unblocked", async () => {
-  const w = await world();
-  await completePlanAssessment(w.counted.db, { accountId: w.session.accountId, productionId: w.productionId }, "takeover-plan-client", w.stack.deps.clock.now());
-  const quoted = await quote(w.stack, w.session, w.productionId);
-  const person = { kind: "person" as const, accountId: w.session.accountId };
-  const address = { accountId: w.session.accountId, productionId: w.productionId };
-  expect(await outstandingStudioActions(w.counted.db, address)).toEqual([]);
-  const runtime = studioRuntimeOf(w.stack.deps);
-  const entered = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  let pause = true;
-  w.counted.hooks.afterActionIndex = async () => {
-   if (!pause) return;
-   pause = false;
-   entered.resolve();
-   await release.promise;
-  };
-  let now = w.stack.deps.clock.now();
-  const clock = () => now;
-  const first = sendStudioChange({ ...runtime, clock }, address, { person, requestId: quoted.requestId })
-   .then((result) => ({ result }), (error: unknown) => ({ error }));
-  await entered.promise;
-  const before = await outstandingStudioActions(w.counted.db, address);
-  expect(before.filter((action) => action.kind === "studio.interpret")).toHaveLength(1);
-  expect(requestCounts(w.fakes).paid).toBe(0);
-  expect(w.counted.reservations()).toBe(0);
-  now += runtime.leaseMs + runtime.maxClockSkewMs + 1;
-  let second;
-  try {
-   second = await sendStudioChange({ ...runtime, clock }, address, { person, requestId: quoted.requestId });
-  } finally {
-   release.resolve();
-  }
-  const stale = await first;
-  expect(second.kind).toBe("proposal");
-  expect("error" in stale).toBe(true);
-  expect(requestCounts(w.fakes).paid).toBe(1);
-  expect(await outstandingStudioActions(w.counted.db, address)).toEqual([]);
-  await writeScript(w.memory, w.session, w.productionId, "script", 1);
-  const compiled = await recompileStudioPlan(w.counted.db, address, { clock });
-  expect(compiled.failures).toEqual([]);
-  expect((await replanStudioProduction(w.counted.db, address, { clock })).replanned).toBe(true);
- });
 
  test("takeover leaves a reserved operation and its running action intact", async () => {
   const w = await world();

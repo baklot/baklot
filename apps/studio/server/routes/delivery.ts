@@ -92,7 +92,7 @@ function personOf(session: LiveSession): { readonly kind: "person"; readonly acc
 /** The stage's view as this person reads it now, which is what a `viewDigest` in a request names. */
 async function viewOf(rt: StudioRuntime, session: LiveSession, address: StudioAddress, stageId: "destinations" | "archive", timeZone: string) {
   const [agentGrants, passkey] = await Promise.all([listAgentGrants({ db: rt.db }, session.accountId), hasStudioPasskey(rt.db, session.accountId)]);
-  const options: StudioStageViewOptions = { reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants }, hasPasskey: passkey !== false, timeZone };
+  const options: StudioStageViewOptions = { reads: { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants }, hasPasskey: passkey !== false, timeZone };
   return readStudioStageView(rt, address, personOf(session), stageId, options);
 }
 
@@ -163,7 +163,7 @@ export function studioDeliveryRoutes(rt: StudioRuntime): StudioRouteModule {
           const requestedZone = body["tz"] ?? ctx.url.searchParams.get("tz") ?? "";
           const timeZone = typeof requestedZone === "string" && /^[A-Za-z0-9_+\-/]{1,64}$/.test(requestedZone) ? requestedZone : "";
           const [agentGrants, passkey] = await Promise.all([listAgentGrants({ db: rt.db }, session.accountId), hasStudioPasskey(rt.db, session.accountId)]);
-          const options: StudioStageViewOptions = { reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants }, hasPasskey: passkey !== false, timeZone };
+          const options: StudioStageViewOptions = { reads: { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants }, hasPasskey: passkey !== false, timeZone };
           const person = { kind: "person" as const, accountId: session.accountId };
           const stageId = body["stageId"];
           const view = await readStudioStageView(rt, address, person, stageId, options);
@@ -267,7 +267,7 @@ export function studioDeliveryRoutes(rt: StudioRuntime): StudioRouteModule {
         if (rt.media === undefined) throw new HttpError(404, "not_found");
         if (access.viewer.kind === "member") {
           const [agentGrants, passkey] = await Promise.all([listAgentGrants({ db: rt.db }, access.address.accountId), hasStudioPasskey(rt.db, access.person.accountId)]);
-          const options: StudioStageViewOptions = { reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants }, hasPasskey: passkey !== false, timeZone: "UTC" };
+          const options: StudioStageViewOptions = { reads: { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants }, hasPasskey: passkey !== false, timeZone: "UTC" };
           const frame = await readScopedStudioFrame(rt, access, scopedStudioTimelineOptions(rt, access, options), (accountId) => listAgentGrants({ db: rt.db }, accountId));
           if (!frame.phases.some((phase) => phase.stages.some((stage) => stage.id === "package"))) throw new HttpError(404, "not_found");
         }

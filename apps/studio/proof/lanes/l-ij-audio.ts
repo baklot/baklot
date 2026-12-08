@@ -372,7 +372,7 @@ async function runAudio(stack: LaneStack, afterLock?: AfterAudioLock): Promise<r
   const db = stack.local.deps.db;
   const root = `/api/studio/productions/${encodeURIComponent(productionId)}`;
   diagnoseStore = async () => {
-    const state = (await readStudioProductionView(db, address, STUDIO_GATE_RELEASE)).state;
+    const state = (await readStudioProductionView(db, address, STUDIO_GATE_RELEASE())).state;
     return ["recording-set", "timeline", "sound-edit", "edit-decision", "cut-proxy", "captions", "program-mix"].map((id) => {
       const held = state.artifacts.get(id);
       const currency = studioArtifactCurrency(graphStateOf(state), id);
@@ -402,10 +402,10 @@ async function runAudio(stack: LaneStack, afterLock?: AfterAudioLock): Promise<r
   });
   const compiled = await recompileStudioPlan(db, address);
   requireThat(compiled.failures.length === 0, `audio plan failed to compile: ${JSON.stringify(compiled.failures)}`);
-  const released = STUDIO_GATE_RELEASE.instruments["audio-plan-preflight"];
+  const released = STUDIO_GATE_RELEASE().instruments["audio-plan-preflight"];
   requireThat(released?.implementationDigest && released.controls.document, "the audio plan check has no released implementation and document controls");
   const rt = studioRuntimeOf(stack.local.deps);
-  const advance = await advanceStudio(db, address, { ...rt, release: STUDIO_GATE_RELEASE });
+  const advance = await advanceStudio(db, address, { ...rt, release: STUDIO_GATE_RELEASE() });
   lines.push(`audio plan compiled; audio-plan-preflight uses its released document controls; advancement: ${JSON.stringify(advance.waiting)}`);
   await configureFakes(stack, productionId);
   // Review eligibility is captured when the listening version opens.
@@ -619,7 +619,7 @@ async function runAudio(stack: LaneStack, afterLock?: AfterAudioLock): Promise<r
       let technical: string | undefined;
       for (let i = 0; i < 100 && technical !== "passed"; i++) {
         await nudgeStudioWork(work, address, { budgetMs: 60_000 });
-        const produced = await readStudioProductionView(db, address, STUDIO_GATE_RELEASE);
+        const produced = await readStudioProductionView(db, address, STUDIO_GATE_RELEASE());
         technical = produced.evaluation?.graph.stations.flatMap((station) => station.units).find((unit) => unit.id === "audio")?.gates.find((gate) => gate.id === "technical")?.status;
         if (technical !== "passed") await Bun.sleep(100);
       }
@@ -721,7 +721,7 @@ async function runAudio(stack: LaneStack, afterLock?: AfterAudioLock): Promise<r
         let technicalAgain: string | undefined;
         for (let i = 0; i < 200 && technicalAgain !== "passed"; i++) {
           await nudgeStudioWork(work, address, { budgetMs: 60_000 });
-          const produced = await readStudioProductionView(db, address, STUDIO_GATE_RELEASE);
+          const produced = await readStudioProductionView(db, address, STUDIO_GATE_RELEASE());
           technicalAgain = produced.evaluation?.graph.stations.flatMap((station) => station.units).find((unit) => unit.id === "audio")?.gates.find((gate) => gate.id === "technical")?.status;
           if (technicalAgain !== "passed") await Bun.sleep(250);
         }

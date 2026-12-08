@@ -34,7 +34,7 @@ import { studioInstrumentCost } from "./control-standing.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioEvidenceNodes, studioGateBinding } from "./graph.ts";
 import { STUDIO_PROPOSAL_DECISION_FORMAT, STUDIO_PROPOSAL_FORMAT } from "./kind.ts";
-import { runPlanPreflight } from "./instruments/plan-preflight.ts";
+import { loadStudioPack } from "./pack/load.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
 import { deliverStudioJournalAct } from "./act-journal.ts";
 import { prepareStudioActJournal, type StudioJournalAct } from "./act-journal-store.ts";
@@ -982,14 +982,14 @@ export async function studioStaleOf(db: StateDatabase, address: StudioAddress, b
    const legacyInstrument = item.authority === "instrument" && item.cost === undefined;
    if (legacyInstrument && studioEvidenceNodes(before).some((node) =>
     node.unitKind === INTENT_UNIT.kind && node.gate === record.gate && node.authority === "instrument"
-    && studioInstrumentCost({ node, state: before, unit: INTENT_UNIT, release: before.release, registry: STUDIO_INSTRUMENTS }) === "judged")) return false;
+    && studioInstrumentCost({ node, state: before, unit: INTENT_UNIT, release: before.release, registry: STUDIO_INSTRUMENTS() }) === "judged")) return false;
    const aggregate = legacyInstrument ? studioGateBinding(before, INTENT_UNIT, record.gate) : null;
    const useAggregate = aggregate !== null && aggregate.ok && sameBinding(item.binding, aggregate.binding);
    const groupOf = (state: StudioBindingState) => item.authority === "instrument" && item.cost !== undefined
     ? {
      cost: item.cost, instruments: studioEvidenceNodes(state)
       .filter((node) => node.unitKind === INTENT_UNIT.kind && node.gate === record.gate && node.authority === "instrument"
-       && studioInstrumentCost({ node, state, unit: INTENT_UNIT, release: state.release, registry: STUDIO_INSTRUMENTS }) === item.cost).map((node) => node.instrument)
+       && studioInstrumentCost({ node, state, unit: INTENT_UNIT, release: state.release, registry: STUDIO_INSTRUMENTS() }) === item.cost).map((node) => node.instrument)
     } : undefined;
    const was = studioGateBinding(before, INTENT_UNIT, record.gate, useAggregate ? undefined : item.authority, groupOf(before));
    const now = studioGateBinding(after, INTENT_UNIT, record.gate, useAggregate ? undefined : item.authority, groupOf(after));
@@ -1129,13 +1129,13 @@ export async function studioProposalPreview(
    const replacements = old === undefined ? [] : [{ ...old, revision: old.revision + 1, digest: studioDigest(content), content }];
    const after = studioAfterChange(before, replacements);
    stale = await studioStaleOf(rt.db, address, before, after);
-   if (after.plan.ok) preflight = runPlanPreflight(after.plan.plan, { isProven: rt.isProven });
+   if (after.plan.ok) preflight = loadStudioPack().code.hooks.planPreflight(after.plan.plan, { isProven: rt.isProven });
    else compileFailures = after.plan.failures.map((failure) => ({ ...failure }));
   }
  }
  if (applied !== null) {
   const currentState = await loadStudioBindingState(rt.db, address, input.release ?? rt.release ?? null);
-  if (currentState.plan.ok) preflight = runPlanPreflight(currentState.plan.plan, { isProven: rt.isProven });
+  if (currentState.plan.ok) preflight = loadStudioPack().code.hooks.planPreflight(currentState.plan.plan, { isProven: rt.isProven });
   else compileFailures = currentState.plan.failures.map((failure) => ({ ...failure }));
  }
  const inheritedItemsForTarget = base === null ? [] : await inheritedItems(rt.db, address, target.artifactId, base.revision.type);

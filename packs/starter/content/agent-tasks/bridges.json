@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "stage": "bridges",
+  "make": {
+    "role": "editor",
+    "returns": "document",
+    "targets": [
+      "transition/*",
+      "transition-intent/*",
+      "passage/*"
+    ],
+    "task": "Complete the transitions stage using its inputs and stated requirements.",
+    "maxOutputTokens": 2048,
+    "enabled": true,
+    "gate": false
+  },
+  "revise": null,
+  "reads": [
+    {
+      "role": "editor",
+      "medium": "text",
+      "task": "Review the transitions stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ],
+  "media": {
+    "audio": {
+      "make": {
+        "role": "editor",
+        "returns": "document",
+        "targets": [
+          "audio-relation/*"
+        ],
+        "task": "Complete the transitions stage using its inputs and stated requirements.",
+        "maxOutputTokens": 2048,
+        "enabled": true,
+        "gate": false
+      },
+      "revise": null,
+      "reads": [
+        {
+          "role": "editor",
+          "medium": "text",
+          "task": "Review the transitions stage against its inputs and requirements.",
+          "maxOutputTokens": 2048,
+          "enabled": true,
+          "gate": false
+        }
+      ]
+    }
+  }
+}

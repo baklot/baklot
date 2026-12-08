@@ -38,18 +38,20 @@ export const STUDIO_APP_DEPS_PARITY: { readonly [K in keyof StudioServerDeps]-?:
   db: BOTH,
   databaseIdentity: BOTH,
   testOnlySimulatedHoldWriterCutover: localOnly("test simulation, never deployment evidence (apps/studio/server/deps.ts:40-41); only a lane that passes it to the stack has it, and the deployed entry sets no such key (apps/studio/server/main.ts:82-103)"),
-  holdAttestationPublicKey: optional("set only by operator configuration: STUDIO_HOLD_ATTESTATION_PUBLIC_KEY is added only when the variable is non-empty (infra/studio/apphosting.tf:60), read at apps/studio/server/config.ts:209-218"),
+  holdWriterInventory: optional("supplied by local options or deployment configuration (apps/studio/server/local-stack.ts:238, apps/studio/server/main.ts:89)"),
+  holdAttestationSecretName: optional("supplied by local options or deployment configuration (apps/studio/server/local-stack.ts:239, apps/studio/server/config.ts:267)"),
+  holdAttestationPublicKey: optional("set only by operator configuration: STUDIO_HOLD_ATTESTATION_PUBLIC_KEY is optional in apps/studio/server/config.ts"),
   clock: BOTH,
   vendorFetch: BOTH,
   vaultMaster: BOTH,
   mail: BOTH,
-  proof: optional("set only with the operator proof account: operator_proof_enabled is false (infra/studio/settings.auto.tfvars:4) and proof_env is empty then (infra/studio/apphosting.tf:14-17)"),
+  proof: optional("set only with an operator proof account (apps/studio/server/config.ts:257)"),
   catalog: neither("neither sets one: the sweep and the loop take the compiled catalog when the runtime has none (packages/pipeline/src/hosted/studio/loop.ts:199-200)"),
   measure: neither("neither sets one: the runtime takes the media runtime's measure (apps/studio/server/app.ts:81)"),
   media: BOTH,
   checks: BOTH,
   editorial: BOTH,
-  delivery: localOnly("local-only until D6: the local stack supplies the master tool, signer and jobs (apps/studio/server/local-stack.ts:267) and the deployed delivery job lands in D6, which moves this row to both"),
+  delivery: optional("the local stack supplies delivery; the deployed entry supplies it when media and STUDIO_DELIVERY_JOB are configured (apps/studio/server/main.ts:140-147)"),
   sweeperEmail: BOTH,
   pricing: BOTH,
   workDispatcher: optional("deployed from STUDIO_WORK_JOB with STUDIO_RENDER_URL (apps/studio/server/main.ts:95-102); local only with `inProcessWork` or a `workDispatcher` option, because hosted agent work needs model keys (apps/studio/server/local-stack.ts:262,268,272)"),
@@ -108,13 +110,15 @@ export const STUDIO_LOCAL_OPTIONS: { readonly [K in keyof StudioLocalStackOption
   testOnlyDelivery: { deployed: null, reason: "hooks for in-memory delivery proofs (apps/studio/server/local-stack.ts:128-129)" },
   testOnlySimulatedHoldWriterCutover: { deployed: null, reason: "in-memory simulation, never deployment evidence (apps/studio/server/deps.ts:40-41)" },
   recordings: { deployed: null, reason: "a deployed studio's recording gate is closed and has no environment switch (apps/studio/server/local-stack.ts:133-136)" },
+  holdWriterInventory: { deployed: "STUDIO_HOLD_WRITER_INVENTORY", reason: "the local option and deployment configuration supply the writer inventory (apps/studio/server/local-stack.ts:238, apps/studio/server/config.ts:266)" },
+  holdAttestationSecretName: { deployed: "STUDIO_HOLD_ATTESTATION_SECRET_NAME", reason: "the local option and deployment configuration supply the attestation secret name (apps/studio/server/local-stack.ts:239, apps/studio/server/config.ts:267)" },
   holdAttestationPublicKey: { deployed: "STUDIO_HOLD_ATTESTATION_PUBLIC_KEY", reason: "apps/studio/server/config.ts:209-218" },
   accounts: { deployed: "STUDIO_ACCOUNTS", reason: "apps/studio/server/config.ts:240" },
   wireFakes: { deployed: null, reason: "in-process vendor fakes behind the guarded fetch; deployed uses the platform fetch (apps/studio/server/main.ts:88)" },
   routes: { deployed: null, reason: "test routes mounted after the production table; the deployed entry mounts the bundle's asset and shell routes only (apps/studio/server/main.ts:155)" },
   sourceRevision: { deployed: "STUDIO_SOURCE_REVISION", reason: "apps/studio/server/config.ts:149" },
   imageDigest: { deployed: "STUDIO_IMAGE_DIGEST", reason: "apps/studio/server/config.ts:377-382" },
-  rolloutId: { deployed: "STUDIO_ROLLOUT_ID", reason: "written into the build by apphosting-release.sh, not by Terraform (infra/studio/apphosting.tf:21-23); read at apps/studio/server/config.ts:385-390" },
+  rolloutId: { deployed: "STUDIO_ROLLOUT_ID", reason: "read by apps/studio/server/config.ts" },
   bundleDir: { deployed: "STUDIO_BUNDLE_DIR", reason: "apps/studio/server/main.ts:73; the image sets it" },
   vaultMaster: { deployed: "STUDIO_VAULT_MASTER_SECRET", reason: "read once from Secret Manager (apps/studio/server/main.ts:74-75)" },
   providerIo: { deployed: "STUDIO_MEDIA_FETCH_URL", reason: "built from the media settings and the broker URL (apps/studio/server/main.ts:106-139)" },
@@ -133,9 +137,9 @@ export const STUDIO_LOCAL_OPTIONS: { readonly [K in keyof StudioLocalStackOption
   testOnlyEditorialLaunchRefusals: { deployed: null, reason: "test-only: the local editorial launcher refuses this many starts, as a deployed launch that Cloud Run refused; no deployed process has such a switch (apps/studio/server/local-stack.ts:255-261)" },
 };
 
-/** The ports the studio-work job binds: the server dependencies startDeployedWork builds from its environment (apps/studio/server/work-main.ts:368-392). `delivery` joins after D6. */
+/** The server dependencies the configured studio-work job binds (apps/studio/server/work-main.ts:373-398). */
 export const STUDIO_JOB_PORTS: { readonly "studio-work": readonly (keyof StudioServerDeps)[] } = {
-  "studio-work": ["config", "db", "clock", "vendorFetch", "vaultMaster", "mail", "pricing", "workDispatcher", "renderUrl", "media", "editorial"],
+  "studio-work": ["config", "db", "clock", "vendorFetch", "vaultMaster", "mail", "pricing", "workDispatcher", "renderUrl", "media", "delivery", "editorial"],
 };
 
 /**
@@ -147,7 +151,7 @@ export const STUDIO_PROCESS_ENV_UNUSED: { readonly [P in StudioProcess]: Readonl
   "studio-work": {
     STUDIO_CHECKS_BUCKET: "the checks runtime is the app's: runDeployedWork builds its deps without a checks runtime (apps/studio/server/work-main.ts:368-392)",
     STUDIO_MEDIA_FETCH_URL: "paid provider I/O is the app's: no providerIo in the job's deps (apps/studio/server/work-main.ts:368-392)",
-    STUDIO_SWEEPER_EMAIL: "the sweep route is the app's: the job serves no requests (infra/studio/work-runner.tf:26-29 shares the app's map)",
+    STUDIO_SWEEPER_EMAIL: "the sweep route is the app's: the job serves no requests (apps/studio/server/work-main.ts:340-401)",
     STUDIO_ACCOUNTS: "the sign-in allowlist is the app's; the job serves no requests (apps/studio/server/config.ts:240)",
     STUDIO_TRUSTED_PROXIES: "response headers and client addresses are the app's; the job serves no requests (apps/studio/server/config.ts:241)",
     STUDIO_IMAGE_DIGEST: "the job's deps carry no databaseIdentity, so studioRuntimeOf builds no identity and never reads the image digest (apps/studio/server/app.ts:121-128)",
@@ -155,8 +159,8 @@ export const STUDIO_PROCESS_ENV_UNUSED: { readonly [P in StudioProcess]: Readonl
   },
   "studio-editorial": {},
   "studio-media": {
-    STUDIO_WORK_JOB: "the entry never reads it (apps/studio/server/media-job.ts:24-43; infra/studio/media.tf:182-185)",
-    STUDIO_MEDIA_JOB: "the entry never reads it (apps/studio/server/media-job.ts:24-43; infra/studio/media.tf:186-189)",
+    STUDIO_WORK_JOB: "the entry never reads it (apps/studio/server/media-job.ts:24-43)",
+    STUDIO_MEDIA_JOB: "the entry never reads it (apps/studio/server/media-job.ts:24-43)",
   },
   "studio-delivery": {},
 };
@@ -168,7 +172,7 @@ export const STUDIO_PROCESS_ENV_UNUSED: { readonly [P in StudioProcess]: Readonl
 export const STUDIO_INTENDED_DIFFERENCES: readonly { readonly id: string; readonly reason: string }[] = [
   { id: "launchers-in-process", reason: "local launchers run the job entries in process through the same entry functions where deployed processes use Cloud Run launchers (apps/studio/server/local-jobs.ts:131-178, apps/studio/server/main.ts:97-101)" },
   { id: "editorial-animatic-wake", reason: "the local editorial launcher wakes the animatic after its run (apps/studio/server/local-stack.ts:254) where deployed the sweep records it (apps/studio/server/runtime.ts:895)" },
-  { id: "delivery-immediate", reason: "the local delivery launcher delivers the journal token at once (apps/studio/server/local-stack.ts:267) where deployed the sweep delivers it (D6)" },
+  { id: "delivery-immediate", reason: "the local delivery launcher delivers the journal token at once (apps/studio/server/local-stack.ts:267) while deployed delivery uses the configured Cloud Run job (apps/studio/server/main.ts:143-147)" },
   { id: "accounts-page", reason: "the local accounts page reads allowlisted identities (apps/studio/server/local-stack.ts:72-79) where deployed lists studioAccounts (apps/studio/server/main.ts:172-189)" },
   { id: "editorial-review-notice", reason: "the editorial job's review notification refuses (apps/studio/server/editorial-job.ts:127) because normal editorial completion opens no review round (packages/pipeline/src/hosted/studio/editorial/advance.ts:223-290)" },
 ];
@@ -179,16 +183,9 @@ export const STUDIO_INTENDED_DIFFERENCES: readonly { readonly id: string; readon
  */
 export const STUDIO_LANE_SWEEP_BYPASS: Readonly<Record<string, string>> = {
   "apps/studio/proof/lanes/archive-resume.ts": "injects a bounded renderer and a no-renderer worker and restarts over one store, which the mounted route cannot take",
-  "apps/studio/proof/lanes/l-agents.ts": "settles hosted agent work under a chosen release with its own worker",
-  "apps/studio/proof/lanes/l-assets-2.ts": "settles what a finished still step billed, stepwise",
-  "apps/studio/proof/lanes/l-auth.ts": "wraps the provider work with scripted keys",
   "apps/studio/proof/lanes/l-deliv.ts": "drains the delivery fixture's continuation roots under the fixture's release",
   "apps/studio/proof/lanes/l-ij-audio.ts": "holds KIE music before send and supplies the lane's own result host",
   "apps/studio/proof/lanes/l-prov.ts": "steps provider work one production at a time and settles each step",
-  "apps/studio/proof/paid-routes.ts": "nudges one production's paid steps with the paid world's worker",
-  "apps/studio/proof/paid-shots.ts": "nudges one production's paid shots with the paid world's worker",
-  "apps/studio/proof/paid-world.ts": "builds the paid world's worker over its seeded release",
-  "apps/studio/proof/study-archive-resume.ts": "drives archive and resume of a study request over one store with its own worker",
 };
 
 /** What one request listener built: the dependencies it serves with, the studio runtime over them, and the sweep runtime it mounts (null with no sweeper identity). */

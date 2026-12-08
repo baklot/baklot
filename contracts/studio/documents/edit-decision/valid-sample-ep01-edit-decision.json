@@ -1,0 +1,55 @@
+{
+  "captionTimingSource": {
+    "digest": "sha256:47afc87dbf6f46c7099a908c38e85a34dfe677bfb3536d2f8ebc3096575a3edc",
+    "source": "narration_cues"
+  },
+  "duckRampFrames": 1,
+  "intentionalSilences": [],
+  "placements": [
+    {
+      "digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "duckTo": 0.5,
+      "durationInFrames": 72,
+      "fadeInFrames": 0,
+      "fadeOutFrames": 0,
+      "kind": "voice",
+      "sourceInFrame": 0,
+      "startFrame": 0,
+      "volume": 1
+    }
+  ],
+  "schemaVersion": 2,
+  "takes": [
+    {
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "inFrame": 0,
+      "outFrame": 72
+    },
+    {
+      "digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "inFrame": 0,
+      "outFrame": 72
+    },
+    {
+      "digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "inFrame": 0,
+      "outFrame": 72
+    }
+  ],
+  "transitions": [
+    {
+      "audioRelation": "none",
+      "frames": 0,
+      "from": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "method": "cut",
+      "to": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    },
+    {
+      "audioRelation": "none",
+      "frames": 0,
+      "from": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "method": "cut",
+      "to": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    }
+  ]
+}

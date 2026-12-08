@@ -21,7 +21,7 @@ import { releaseDrained, releaseIncarnation, studioReleaseKey } from "./live-fac
  * It refuses (exit 2) unless the store records an incarnation of this checkout's release key and the drained record names that incarnation: before that, the old
  * release can still be writing, so a listing would describe a store that is still changing. For each account's production index it reads the production record
  * first. It skips imported productions and completed or cancelled ones. A record that is missing or cannot be read prints `unreadable` and makes the listing
- * incomplete (exit 2): a production it could not read is never counted as clean. Then, under STUDIO_GATE_RELEASE, it takes each live free binding of each unit
+ * incomplete (exit 2): a production it could not read is never counted as clean. Then, under STUDIO_GATE_RELEASE(), it takes each live free binding of each unit
  * (the binding the release gives the gate now), reads the evidence recorded on it, and joins an `env_blocked` verdict to the `result.detail` of its action.
  *
  *   moved <account> <production> <unit> <gate> <actionId> <recordedAt>        the detail starts with binding_moved
@@ -50,7 +50,7 @@ export interface StaleVerdictView {
 export interface StaleVerdictsOptions {
   /** The release key this checkout generates. Defaults to the one the deploy passes the verifier (studioReleaseKey). */
   readonly releaseKey?: string;
-  /** Reads one production's view under STUDIO_GATE_RELEASE. Defaults to the controller's own read. */
+  /** Reads one production's view under STUDIO_GATE_RELEASE(). Defaults to the controller's own read. */
   readonly view?: (db: StateDatabase, address: StudioAddress) => Promise<StaleVerdictView>;
 }
 
@@ -77,7 +77,7 @@ function reasonOf(error: unknown): string {
 
 export async function listStaleVerdicts(db: StateDatabase, accounts: readonly string[], options: StaleVerdictsOptions = {}): Promise<StaleVerdicts> {
   const releaseKey = options.releaseKey ?? studioReleaseKey();
-  const readView = options.view ?? ((store: StateDatabase, address: StudioAddress) => readStudioProductionView(store, address, STUDIO_GATE_RELEASE));
+  const readView = options.view ?? ((store: StateDatabase, address: StudioAddress) => readStudioProductionView(store, address, STUDIO_GATE_RELEASE()));
   let incarnation: { readonly releaseKey: string; readonly id: string } | null;
   let drained: { readonly incarnation: string } | null;
   try {

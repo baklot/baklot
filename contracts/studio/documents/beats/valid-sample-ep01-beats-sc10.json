@@ -1,0 +1,10 @@
+{
+  "beats": [
+    {
+      "id": "beat-1",
+      "order": 1,
+      "purpose": "Introduce the lamp-maker and the repaired lantern."
+    }
+  ],
+  "schemaVersion": 1
+}

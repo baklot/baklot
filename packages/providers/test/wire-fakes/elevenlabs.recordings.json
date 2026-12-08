@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "vendor": "elevenlabs",
+  "values": [
+    {
+      "id": "tts.voiceId",
+      "value": "fake-voice",
+      "class": "index",
+      "source": {
+        "path": "packages/providers/test/wire-fakes/elevenlabs.synthetic.json",
+        "pointer": "/values/item0"
+      }
+    },
+    {
+      "id": "tts.model",
+      "value": "fake-model",
+      "class": "index",
+      "source": {
+        "path": "packages/providers/test/wire-fakes/elevenlabs.synthetic.json",
+        "pointer": "/values/item1"
+      }
+    },
+    {
+      "id": "tts.text",
+      "value": "A fictional test line.",
+      "class": "index",
+      "source": {
+        "path": "packages/providers/test/wire-fakes/elevenlabs.synthetic.json",
+        "pointer": "/values/item2"
+      }
+    },
+    {
+      "id": "tts.settings",
+      "value": {
+        "stability": 0.5,
+        "similarityBoost": 0.5,
+        "style": 0
+      },
+      "class": "index",
+      "source": {
+        "path": "packages/providers/test/wire-fakes/elevenlabs.synthetic.json",
+        "pointer": "/values/item3"
+      }
+    }
+  ],
+  "unproven": [
+    "Synthetic fixture; not vendor data."
+  ]
+}

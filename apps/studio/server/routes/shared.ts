@@ -135,7 +135,7 @@ function delegateLibraryScope(rt: StudioRuntime, ctx: StudioContext, access: Stu
  let options: Promise<StudioStageViewOptions> | undefined;
  let grants: Promise<StudioStageViewOptions["reads"]["agentGrants"]> | undefined;
  const readOptions = async (): Promise<StudioStageViewOptions> => ({
-  reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] },
+  reads: { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] },
   hasPasskey: (await hasStudioPasskey(rt.db, access.person.accountId)) !== false,
   timeZone: TIME_ZONE.test(requested) ? requested : "UTC",
  });
@@ -193,7 +193,7 @@ export function studioSharedRoutes(rt: StudioRuntime): StudioRouteModule {
      const grants = await listAgentGrants({ db: rt.db }, session.accountId);
      const passkey = await hasStudioPasskey(rt.db, session.accountId);
      const requested = ctx.url.searchParams.get("tz") ?? "";
-     const home = await readStudioHomeView(rt, session.accountId, owner(session.accountId), { reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: grants }, hasPasskey: passkey !== false, timeZone: TIME_ZONE.test(requested) ? requested : "UTC" });
+     const home = await readStudioHomeView(rt, session.accountId, owner(session.accountId), { reads: { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: grants }, hasPasskey: passkey !== false, timeZone: TIME_ZONE.test(requested) ? requested : "UTC" });
      const view = await readStudioProjectView(rt, session.accountId, owner(session.accountId), ctx.params.projectId ?? "", home);
      await sharedResponseSnapshot(rt, ctx, session, [...view.shared, ...view.inherited]);
      ctx.json(200, projectScreenView(view));

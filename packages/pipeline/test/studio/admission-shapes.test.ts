@@ -19,7 +19,10 @@ const catalog = loadProviderCatalog();
 function entry(provider: string, model: string): CatalogEntry {
  const found = catalog.entry(provider, model);
  if (!found) throw new Error(`catalog missing ${provider}/${model}`);
- return found;
+ const source = { kind: "provider_api" as const, observedAt: "2026-01-01T00:00:00Z", title: "Synthetic test facts" };
+ const id = model.includes("suno") || model.includes("chirp") ? (model.includes("mini") ? "synthetic-mini" : "suno-v6") : "kling-3.0";
+ const max = model === "kling-3.0/video" ? 15 : 30;
+ return { ...found, identity: { value: { id, name: id }, source }, limits: { ...found.limits, durationSeconds: { value: { min: 1, max }, source } } };
 }
 
 async function scenario(entries: readonly CatalogEntry[], draft: StudioGenerationRequest | StudioMediaRequest, pin?: ModelRef | { readonly identity: string }) {
@@ -59,7 +62,7 @@ async function scenario(entries: readonly CatalogEntry[], draft: StudioGeneratio
 const take: StudioGenerationRequest = { schemaVersion: 1, operationClass: "shot-video", shotId: "shot", provider: "kie", model: "kling-3.0/video", prompt: "A moving light", steering: [], width: 1280, height: 720, aspect: "16:9", fps: 24, frames: 480, durationSeconds: 20, audioMode: "none", startFrame: { artifactId: "still", digest: `sha256:${"a".repeat(64)}` }, seed: null };
 const music: StudioMediaRequest = { schemaVersion: 1, operationClass: "score", provider: "kie", model: "suno/v6", kind: "music", brief: "Strings", title: "Scene", durationSeconds: 10.5, instrumental: true };
 
-test("shot admission skips a cheaper KIE take outside its documented duration", async () => {
+test("shot admission skips a cheaper take outside its synthetic duration limit", async () => {
  const s = await scenario([entry("kie", "kling-3.0/video"), entry("oxen", "wan-v3-0-video")], take);
  const chosen = await admitStudioRequest(s.input);
  expect({ provider: chosen.chosen.provider, model: chosen.chosen.model }).toEqual({ provider: "oxen", model: "wan-v3-0-video" });

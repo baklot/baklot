@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "stage": "animatic",
+  "make": null,
+  "revise": null,
+  "reads": [
+    {
+      "role": "editor",
+      "medium": "text",
+      "task": "Review the animatic stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}

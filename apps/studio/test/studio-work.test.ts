@@ -30,7 +30,7 @@ import { hostedActionPath, hostedProductionPath, type Action, type Production } 
 import { hostedOperationAdmissionPath, hostedOperationId, hostedOperationPath, type ProviderOperation } from "../../../packages/pipeline/src/hosted/operation-state.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, prepareActionOperationMembership, prepareOperationIndexAppend, prepareOperationIndexTransition, type ActionOperationIndex } from "../../../packages/pipeline/src/hosted/operation-index.ts";
 import { StateConflict, type StateDatabase, type StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
-import { createOxenWireFake, OXEN_FAKE_KEY } from "../../../packages/providers/test/wire-fakes/oxen.ts";
+import { createOxenPackWireFake, OXEN_FAKE_KEY } from "../../../packages/providers/test/wire-fakes/oxen.ts";
 import { refreshStudioReleases } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import type { StudioOxenReconcileState, StudioWorkStep } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import { studioProviderFailurePath } from "../../../packages/pipeline/src/hosted/studio/settlement.ts";
@@ -115,11 +115,11 @@ async function withMemoryMedia(deps: StudioServerDeps) {
 
 async function oxenWorld() {
  const w = await world();
- const fake = createOxenWireFake({ apiKey: OXEN_FAKE_KEY });
+ const fake = createOxenPackWireFake({ apiKey: OXEN_FAKE_KEY });
  await studioVault(w.deps).save({ accountId: address.accountId }, "oxen", OXEN_FAKE_KEY);
  const operation: ProviderOperation = {
   ...w.operation, id: `operation-${"c".repeat(64)}`, provider: "oxen", endpointId: "oxen.video",
-  operationClass: "shot-video", model: "kling-video-v4-0-image-to-video", state: "reserved",
+  operationClass: "shot-video", model: "wan-v3-0-video", state: "reserved",
   providerJobId: null, acknowledgementDigest: null, dispatchNonce: null, transportDigest: "original-transport",
   indexOrdinal: 0, dispatchConsumed: false,
  };

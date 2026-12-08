@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { studioLiveHeadPath, withStudioLiveFeed } from "../../src/hosted/studio/live-feed.ts";
 import { resumedHold } from "./fixtures/hold.ts";
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
@@ -972,7 +973,7 @@ describe("release refresh", () => {
   // The real executor of the engine, so a record that is not a studio production is refused exactly as it is when deployed.
   const refreshChecks: StubRefreshChecks = async (db, a, options) => {
    if (a.productionId === "p-live") return;
-   await refreshStudioChecks(db, a, { isProven: createIsProvenFromRegistry(loadControlsRegistry()), leaseMs: 60_000, maxClockSkewMs: 0, clock: h.clock, expectedEpoch: options.expectedEpoch, untilMs: options.untilMs });
+   await refreshStudioChecks(db, a, { isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())), leaseMs: 60_000, maxClockSkewMs: 0, clock: h.clock, expectedEpoch: options.expectedEpoch, untilMs: options.untilMs });
   };
   const rt = h.runtime({ refreshChecks, async accountsPage(after) { return after === null ? ["a"] : []; }, async productions() { return ["p-import", "p-live", "p-missing"]; } });
   expect(await refreshStudioReleases(rt, { untilMs: INITIAL + 20_000 })).toEqual({ state: "partial", refreshed: 1, failed: 1 });

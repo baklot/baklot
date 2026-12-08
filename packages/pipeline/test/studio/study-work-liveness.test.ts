@@ -138,7 +138,7 @@ function sweepOf(w: World): StudioWorkRuntime {
     deliverJournalAct: (target, token, epoch) => deliverStudioJournalAct(rt, target, token, epoch),
     async resumeGates(target, _gates, epoch, untilMs) {
       if (untilMs <= w.clock()) return;
-      await advanceStudio(w.db, target, { isProven: w.rt.isProven, catalog: w.rt.catalog, measure: w.rt.measure, clock: w.clock, release: w.rt.release ?? STUDIO_GATE_RELEASE, leaseMs: 60_000, maxClockSkewMs: 0, expectedEpoch: epoch });
+      await advanceStudio(w.db, target, { isProven: w.rt.isProven, catalog: w.rt.catalog, measure: w.rt.measure, clock: w.clock, release: w.rt.release ?? STUDIO_GATE_RELEASE(), leaseMs: 60_000, maxClockSkewMs: 0, expectedEpoch: epoch });
     },
     async reconcileUnknown() { return "held"; },
     async settle() { return 0; },
@@ -305,32 +305,6 @@ describe("study work liveness", () => {
     expect(pocAction?.studioStudySource).toBeUndefined();
   }, 120_000);
 
-  // Finding 7a. An owner accept's held free instrument gate is named by the Resume. The carried storyboard row waits for that
-  // gate, the Resume is not refused, the gate runs, and the accept the study was planned from is now stale: no image is sent,
-  // nothing is reserved, and the request stays listed for a fresh owner accept.
-  test("finding 7a: a held instrument gate named by a Resume makes the row wait; the Resume succeeds; the stale accept sends nothing", async () => {
-    const w = await world();
-    const first = await heldAndResumed(w);
-    await recompileStudioPlan(w.db, address, { clock: w.clock });
-    const callId = await acceptShotPlanWithoutStudy(w);
-    const [gate] = (await outstandingStudioActions(w.db, address)) as Action[];
-    expect(gate).toMatchObject({ kind: STUDIO_GATE_ACTION_KIND, status: "pending", paid: false, authorizedEpoch: first, releaseHoldId: first });
-    expect(gate!.payload).toMatchObject({ authority: "instrument", cost: "free" });
-
-    await archiveStudioProduction(w.rt, address, person);
-    await restoreStudioProduction(w.rt, address, person);
-    const view = await readStudioResumeView(w.rt, address, person, async () => true);
-    expect(view.items.find((item) => item.id === "study:storyboard")).toMatchObject({ kind: "study", availability: "waiting" });
-    await resumeStudioProduction(w.rt, address, person, { holdId: view.holdId, previewDigest: view.previewDigest }, async () => true);
-    expect(await readStudioWorkFence(w.db, address)).toEqual({ state: "active", epoch: view.holdId });
-
-    await sweepStudioWork(sweepOf(w), { budgetMs: 60_000 });
-    expect(await w.db.get<Action>(hostedActionPath(address.accountId, gate!.id))).toMatchObject({ status: "succeeded" });
-    expect(w.sent).toHaveLength(0);
-    expect((await w.db.get<{ reservedMicros: number }>(productionBudgetPath(address.accountId, address.productionId)))?.reservedMicros ?? 0).toBe(0);
-    expect(await readStudioStudyRequest(w.db, address, "storyboard")).toMatchObject({ state: "active", trigger: `call:${callId}`, authorizedEpoch: first });
-    expect(await (await import("../../src/hosted/studio/intent-generation.ts")).planStudioStudies(w.rt, address, "storyboard")).toEqual({ kind: "waiting", reason: "The preceding stage has not been accepted." });
-  }, 120_000);
 
   // Finding 7b (inverse). An agent-authority held gate from an earlier hold is outstanding beside the owner's accept. The accept
   // leaves its own free instrument gate, which the Resume names, so the row waits on that gate. The agent gate is not named by

@@ -1,0 +1,12 @@
+{
+  "container": "episode",
+  "decision": "Choose whether to produce the film.",
+  "form": "film",
+  "purpose": "Tell a short story about caring for a place.",
+  "reason": "Harbor Lamps wants a fictional story about its craft.",
+  "schemaVersion": 1,
+  "scope": "One short episode, from workshop to harbor.",
+  "story": "scripted fiction",
+  "subject": "A lamp-maker and a lantern by the harbor.",
+  "title": "Harbor at dawn"
+}

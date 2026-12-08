@@ -60,7 +60,7 @@ export interface StudioCheckReadQuote {
 /** Resolve only registry-owned reads. Role reads have no executor in this release. */
 function readDefinition(instrument: string, medium: ControlMedium, registry: StudioInstrumentRegistry): { read: StudioJudgedRead; station: CreativeStation } {
  const entry = registry[instrument];
- const node = STUDIO_DEPENDENCY_GRAPH.evidence.find(item => item.instrument === instrument && item.authority === "instrument" && item.media.some(value => value === medium));
+ const node = STUDIO_DEPENDENCY_GRAPH().evidence.find(item => item.instrument === instrument && item.authority === "instrument" && item.media.some(value => value === medium));
  const station = creativeStationSchema.safeParse(node?.station);
  const read = entry?.kind === "media" ? entry.reads?.[medium] : undefined;
  if (!station.success || read === undefined || !studioJudgedReadValid(read)) throw new StudioAdmissionHeld("route_unavailable", "A person is the check here. This read has no supported executor.");
@@ -80,7 +80,7 @@ export async function quoteStudioCheckRead(options: StudioCheckQuoteOptions): Pr
  if (production.status !== "active") throw new StudioCheckRefused("not_found");
  const work = await readStudioWorkFence(db, address);
  if (work.state !== "active") throw new StudioCheckRefused("not_found");
- const registry = options.registry ?? STUDIO_INSTRUMENTS;
+ const registry = options.registry ?? STUDIO_INSTRUMENTS();
  const entry = registry[instrument];
  const { read } = readDefinition(instrument, medium, registry);
  if (entry?.kind !== "media" || candidate.manifest.controls.length === 0 || new Set(candidate.manifest.controls.map(control => control.id)).size !== candidate.manifest.controls.length || candidate.manifest.controls.some(control => !entry.judged.includes(control.check) || control.reason === "could_not_run")) throw new StudioCheckRefused("run_not_met");
@@ -185,7 +185,7 @@ async function runStudioCheckRead(options: StudioCheckRunOptions, judge: StudioC
  if (view.viewDigest !== viewDigest) throw new StudioCheckRefused("view_changed");
  if (studioCheckFilesMissing(view.candidate)) throw new StudioCheckRefused("files_missing");
  const candidate = view.candidate;
- const { read } = readDefinition(instrument, medium, options.registry ?? STUDIO_INSTRUMENTS);
+ const { read } = readDefinition(instrument, medium, options.registry ?? STUDIO_INSTRUMENTS());
  const production = await db.get<Production>(hostedProductionPath(actor.accountId, productionId));
  if (!production || production.status !== "active") throw new StudioCheckRefused("not_found");
  const work = await assertStudioWorkActive(db, address);
@@ -379,7 +379,7 @@ export async function runStudioCheckSet(options: StudioCheckRunOptions): Promise
  if (view.viewDigest !== viewDigest) throw new StudioCheckRefused("view_changed");
  const { candidate } = view;
  if (studioCheckFilesMissing(candidate)) throw new StudioCheckRefused("files_missing");
- const entry = (options.registry ?? STUDIO_INSTRUMENTS)[instrument];
+ const entry = (options.registry ?? STUDIO_INSTRUMENTS())[instrument];
  if (candidate.manifest.kind !== "measurement" || entry?.kind !== "media") throw new StudioCheckRefused("not_found");
  const controls = candidate.manifest.controls;
  const mechanical = controls.filter(control => !entry.judged.includes(control.check));

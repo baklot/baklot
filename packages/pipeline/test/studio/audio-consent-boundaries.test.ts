@@ -425,7 +425,7 @@ describe("recording consent at worker boundaries", () => {
      });
     });
    }
-   const options = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] } };
+   const options = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] } };
    const readPeople = () => readStudioStageView(picture.rt, picture.address, picture.person, "people", options);
    const fences: ((reader: Pick<StateDatabase, "get">) => Promise<void>)[] = [];
    const allowed = await readStudioStageView(picture.rt, picture.address, picture.person, "people", options, undefined, (fence) => fences.push(fence));

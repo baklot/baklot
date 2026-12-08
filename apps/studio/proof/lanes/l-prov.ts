@@ -10,6 +10,7 @@ import { defaultClassRoutingRecords } from "../../../../packages/core/src/defaul
 import { OPERATION_CLASSES } from "../../../../packages/core/src/operation-classes.ts";
 import type { AffiliateLink } from "../../../../packages/core/src/affiliate-links.ts";
 import { PROVIDER_CATEGORIES } from "../../../../packages/core/src/provider-records.ts";
+import { loadStudioPack } from "../../../../packages/pipeline/src/hosted/studio/pack/load.ts";
 import { selectProvider, type SelectionInput, type SelectionQuote } from "../../../../packages/core/src/provider-selection.ts";
 import { studioRouteFor } from "../../../../packages/core/src/provider-endpoints.ts";
 import type { ModelRef } from "../../../../packages/core/src/provider-vocabulary.ts";
@@ -47,7 +48,7 @@ import { createFalWireFake, type FalWireFake } from "../../../../packages/provid
 import { createGeminiWireFake, GEMINI_FAKE_API_KEY, type GeminiWireFake } from "../../../../packages/providers/test/wire-fakes/gemini.ts";
 import { createKieWireFake, type KieWireFake } from "../../../../packages/providers/test/wire-fakes/kie.ts";
 import type { RecordedRequest } from "../../../../packages/providers/test/wire-fakes/kit.ts";
-import { createOxenWireFake, OXEN_FAKE_KEY, type OxenWireFake } from "../../../../packages/providers/test/wire-fakes/oxen.ts";
+import { createOxenPackWireFake, OXEN_FAKE_KEY, type OxenWireFake } from "../../../../packages/providers/test/wire-fakes/oxen.ts";
 import { syntheticPng } from "../../../../packages/providers/test/wire-fakes/png.ts";
 import { STUDIO_FAKE_HOSTS } from "../../../../packages/providers/test/wire-fakes/studio-hosts.ts";
 import { studioRuntimeOf } from "../../server/app.ts";
@@ -110,7 +111,7 @@ export async function createProviderLaneFakes(): Promise<ProviderLaneFakes> {
   let audioMode = false;
   // The KIE result is the lane's own five-second mp4: the fake's default bytes are not decodable video, and the store measures them.
   const kie = createKieWireFake({ apiKey: KIE_KEY, outputBytes: video });
-  const oxen = createOxenWireFake({ apiKey: OXEN_FAKE_KEY });
+  const oxen = createOxenPackWireFake({ apiKey: OXEN_FAKE_KEY });
   const elevenLabs = createElevenLabsWireFake();
   const gemini = createGeminiWireFake({ answer: () => ({ status: "proposed", operations: [], expectedEffects: [], confidence: "high" }) });
   let billingReads = 0;
@@ -478,7 +479,7 @@ export async function run(initial: LaneStack): Promise<readonly string[]> {
   await visit(page, `${origin}/account/keys`, "providers");
   const providers = await view<StudioProvidersView>(page, "/api/studio/account/providers?category=video");
   const labels = await page.locator('nav.rail-links[aria-label="Categories"] a').allTextContents();
-  requireThat(JSON.stringify(labels) === JSON.stringify(PROVIDER_CATEGORIES.map((item) => item.label)) && labels.length === 6, "provider categories differ from the displayed registry");
+  requireThat(JSON.stringify(labels) === JSON.stringify(loadStudioPack().code.providerData.categories.map((item) => item.label)) && labels.length === 6, "provider categories differ from the displayed registry");
   const names = await page.locator(".provider-row").evaluateAll((rows) => rows.map((row) => row.getAttribute("data-provider")));
   requireThat(JSON.stringify(names) === JSON.stringify(providers.providers.map((item) => item.id)) && ["kie", "atlasCloud", "oxen"].every((item) => names.includes(item)), "video provider rows do not match the server");
   for (const category of PROVIDER_CATEGORIES) {
@@ -488,7 +489,7 @@ export async function run(initial: LaneStack): Promise<readonly string[]> {
     const displayed = await page.locator(".provider-row").evaluateAll((items) => items.map((item) => ({
       id: item.getAttribute("data-provider"), name: item.querySelector("h3 a")?.textContent,
     })));
-    requireThat(current.category.id === category.id && displayed.length > 0 && JSON.stringify(displayed) === JSON.stringify(current.providers.map((item) => ({ id: item.id, name: item.name }))), `${category.label} provider rows differ from the server`);
+    requireThat(current.category.id === category.id && displayed.length > 0 && JSON.stringify(displayed) === JSON.stringify(current.providers.map((item) => ({ id: item.id, name: item.name }))), `${category.id} provider rows differ from the server`);
   }
   lines.push(`providers: ${labels.join(", ")}; video lists KIE, Atlas Cloud and Oxen.ai`);
 

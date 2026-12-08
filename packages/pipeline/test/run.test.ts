@@ -3,20 +3,23 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { loadPipeline } from "../src/load.ts";
+import { createSyntheticFactory } from "../../core/test/synthetic-factory.ts";
 import { createRun, createUnit, currentStation, lockStation, readRun, recordBeat, recordGate } from "../src/run.ts";
 import type { PipelineSpec } from "../src/schema.ts";
 
 let dir: string;
 let pipeline: PipelineSpec;
-const factory = path.resolve(import.meta.dir, "../../../factories/film");
+let cleanupFactory: () => void;
 
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "backlot-run-test-"));
-  const loaded = loadPipeline(factory);
+  const factory = createSyntheticFactory();
+  cleanupFactory = factory.cleanup;
+  const loaded = loadPipeline(factory.path);
   if (!loaded.ok) throw new Error(JSON.stringify(loaded.problems));
   pipeline = loaded.spec;
 });
-afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
+afterEach(() => { fs.rmSync(dir, { recursive: true, force: true }); cleanupFactory(); });
 
 function finishActiveStation(): void {
   const state = readRun(dir);

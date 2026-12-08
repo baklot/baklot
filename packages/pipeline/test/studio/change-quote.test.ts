@@ -691,7 +691,7 @@ async function quotedWireWorld(label: string, fakes = fakesWith(), options: Para
  });
  const quoted = await quoteStudioChange(rt, address, {
   person: owner, stageId: "pages", artifactId: "script", baseRevision: 1,
-  text: 'Replace "Energy storage" with "Battery storage"',
+  text: 'Replace "Morning reaches the harbor" with "Morning arrives at the harbor"',
  });
  if (quoted.kind !== "quoted") throw new Error("expected a quote");
  return { db, fakes, owner, address, clock, requestId: quoted.requestId, expire: () => { now += 600_000; } };

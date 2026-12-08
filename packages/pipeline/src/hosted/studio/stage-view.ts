@@ -1,3 +1,4 @@
+import { loadStudioPack } from "./pack/load.ts";
 import { studioStudyAwaitingPrice, studioStudyHeldPrice } from "./study-price.ts";
 import { studioAnimaticAwaitingPrice, studioAnimaticHeldPrice } from "./animatic-price.ts";
 import { studioPriceConfirmations } from "./decision-price.ts";
@@ -7,7 +8,7 @@ import { statusReasonCodeSchema, type ArtifactRef, type ControlMedium, type Crea
 import { STUDIO_LOUDNESS_STANDARDS } from "../../../../core/src/studio/loudness-standards.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import { studioGuaranteeIdSchema } from "../../../../core/src/studio/guarantees.ts";
-import { PROVIDER_RECORDS } from "../../../../core/src/provider-records.ts";
+
 import { validateBrief, type Brief } from "../../../../core/src/studio/documents/brief.ts";
 import { validateMasterSpec } from "../../../../core/src/studio/documents/master-spec.ts";
 import { validateRecordingSet } from "../../../../core/src/studio/documents/recording-set.ts";
@@ -678,7 +679,7 @@ function stageEngine(stage: StudioStageDefinition, production: StudioProductionV
           mediaOf: (item) => studioSubjectMedia({ state: production.state, unit: unit.unit, node: item }),
         })));
       const decision = stage.decision !== null && stage.decision.gate === gate.id
-        && STUDIO_DEPENDENCY_GRAPH.decisions.some((node) => node.stage === stage.decision?.humanStage
+        && STUDIO_DEPENDENCY_GRAPH().decisions.some((node) => node.stage === stage.decision?.humanStage
           && node.gate === gate.id && (node.subject === "production" ? unit.unit.kind === "intent" || unit.unit.kind === "cut" || unit.unit.kind === "deliver" : unit.unit.kind === "shot"));
       if (!belongs && !decision) continue;
       if (gate.status === "failed" && gate.reason === "Human review rejected") continue;
@@ -1725,7 +1726,7 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
         represented.add(`${evidence.unitId}\u0000${evidence.gate}\u0000${raw.instrument}`);
         const node = owners.find((item) => (scope === undefined ? item.station : studioEvidenceStation(projection.registry, item.station, scope)) === stage.definition.id) ?? (owners.length === 1 ? owners[0] : undefined);
         const measured = measurementOf(raw.measured);
-        const instrument = STUDIO_INSTRUMENTS[raw.instrument] ?? (measured === null && raw.decides !== false ? undefined : CHECK_WORDS[raw.instrument]);
+        const instrument = STUDIO_INSTRUMENTS()[raw.instrument] ?? (measured === null && raw.decides !== false ? undefined : CHECK_WORDS[raw.instrument]);
         const instrumentId = raw.instrument;
         const checkId = raw.check;
         const medium = node === undefined ? null : raw.medium === undefined ? (node.media.length === 1 ? node.media[0]! : null)
@@ -1772,7 +1773,7 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
         }
         if (!possible.some((node) => node.instrument === raw.instrument && (selectedNode(stage.definition, node, scope) || studioInstrumentOnStage(stage.definition, node, stationOf)))) continue;
         represented.add(`${evidence.unitId}\u0000${evidence.gate}\u0000${raw.instrument}`);
-        const instrument = STUDIO_INSTRUMENTS[raw.instrument] as { readonly name?: string } | undefined;
+        const instrument = STUDIO_INSTRUMENTS()[raw.instrument] as { readonly name?: string } | undefined;
         const name = instrument?.name ?? label(raw.instrument);
         tools.push({
           lead: name, tool: name, status: "pending", value: "Not required for this form. Not counted as passed.",
@@ -1847,19 +1848,19 @@ async function evidenceOf(db: StateDatabase, address: StudioAddress, person: Stu
         || !(selectedNode(stage.definition, node, scope) || studioInstrumentOnStage(stage.definition, node, stationOf)) || represented.has(`${unit.unit.id}\u0000${node.gate}\u0000${node.instrument}`)) continue;
       const binding = unit.bindings[node.gate];
       if (binding === undefined) continue;
-      const instrument = STUDIO_INSTRUMENTS[node.instrument] as { readonly name?: string } | undefined;
+      const instrument = STUDIO_INSTRUMENTS()[node.instrument] as { readonly name?: string } | undefined;
       const label = instrument?.name ?? node.instrument.replace(/[-_]/g, " ").replace(/^./, (letter) => letter.toUpperCase());
-      const judged = studioInstrumentCost({ node, state: projection.production.state, unit: unit.unit, release: reads.release, registry: STUDIO_INSTRUMENTS }) === "judged";
+      const judged = studioInstrumentCost({ node, state: projection.production.state, unit: unit.unit, release: reads.release, registry: STUDIO_INSTRUMENTS() }) === "judged";
       const staleJudged = judged && projection.production.run.evidence.some((item) => item.unitId === unit.unit.id
         && item.gate === node.gate && item.authority === "instrument" && (item.cost === "judged" || item.cost === undefined));
       const unconfirmed = instrument !== undefined && node.media.length === 1
         && reads.release.instruments[node.instrument]?.controls[node.media[0]!] === undefined;
       const waiting = unconfirmed ? `Waiting to run. ${node.decides === "required" ? STUDIO_HELD_CHECK : UNCONFIRMED_CHECK}` : "Waiting to run.";
       if (stationOf(node.station) !== stage.definition.id && !selectedNode(stage.definition, node, scope) && instrument !== undefined) {
-        for (const [check, stages] of Object.entries(STUDIO_INSTRUMENTS[node.instrument]?.stages ?? {})) {
+        for (const [check, stages] of Object.entries(STUDIO_INSTRUMENTS()[node.instrument]?.stages ?? {})) {
           if (!stages.some((id) => stationOf(id) === stage.definition.id)) continue;
           tools.push({
-            lead: STUDIO_INSTRUMENTS[node.instrument]?.labels[check] ?? check, value: staleJudged ? "Out of date. This check needs to run again." : waiting, tool: label, status: "pending",
+            lead: STUDIO_INSTRUMENTS()[node.instrument]?.labels[check] ?? check, value: staleJudged ? "Out of date. This check needs to run again." : waiting, tool: label, status: "pending",
             detail: {
               command: null, input: (stage.binding?.artifacts ?? []).map((item) => `${item.artifactId} revision ${item.revision}`),
               sha256: binding.inputDigest, values: null, ran: null, ranWhen: null, note: null,
@@ -1964,7 +1965,7 @@ async function versionsOf(db: StateDatabase, address: StudioAddress, person: Stu
 
 /** The names an owner sees on a generation: the provider record's name and the catalog entry's name, each falling back to its id. */
 export function generationNames(provider: string, model: string): { readonly providerName: string; readonly modelName: string } {
-  const record = Object.hasOwn(PROVIDER_RECORDS, provider) ? PROVIDER_RECORDS[provider] : undefined;
+  const record = Object.hasOwn(loadStudioPack().code.providerData.records, provider) ? loadStudioPack().code.providerData.records[provider] : undefined;
   return { providerName: record?.name ?? provider, modelName: loadProviderCatalog().entry(provider, model)?.name ?? model };
 }
 

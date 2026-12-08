@@ -176,7 +176,7 @@ export async function ownedMedia(tx: StateTransaction, address: StudioAddress, r
 export const makeStudioTransformTake: StudioEscalationTransform = async (rt, address, request) => {
   if (rt.tools === undefined || rt.media === undefined) throw new StateConflict("The transform tool is unavailable.");
   const fence = await studioCommitFence(rt.db, address);
-  const view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   if (!sameStudioCommitFence(fence, await studioCommitFence(rt.db, address))) throw new StateConflict("The shot changed while it was read.");
   const state = view.state;
   const planned = planOf(state);

@@ -57,7 +57,7 @@ test.each([
    return { ...scene, heading: "Private recording-derived heading" };
   }) };
   const scriptRevision = await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: [{ artifactId: written.artifactId, revision: written.revision, digest: written.digest }] }, ...w.address, artifactId: "script", type: "script", baseRevision: script.pointer.revision, content, author: w.person, origin: "human_edit", summary: SUMMARY, inputs: [{ artifactId: written.artifactId, revision: written.revision, digest: written.digest }], inputDigest: written.digest }, { clock: AUDIO_CLOCK });
-  const options = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] } };
+  const options = { hasPasskey: false, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] } };
   const call = await readStudioStageCallView(w.rt, w.address, w.person, "shot-plan", options);
   await w.db.transaction(async (tx) => {
    tx.create(studioStageNotePath(w.address, "shot-plan", "note_recording"), {

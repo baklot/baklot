@@ -12,7 +12,6 @@ export * from "./gcs-store.ts";
 export * from "./lease.ts";
 export * from "./status-projection.ts";
 export * from "./secrets.ts";
-export * from "./previz.ts";
 export * from "./measures.ts";
 export * from "./gate-controls.ts";
 export * from "./migrations.ts";

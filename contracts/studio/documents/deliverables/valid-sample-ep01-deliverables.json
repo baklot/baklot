@@ -1,0 +1,14 @@
+{
+  "outputs": {
+    "master/16x9": {
+      "aspect": "16:9",
+      "fps": 24,
+      "kind": "picture",
+      "resolution": {
+        "height": 1080,
+        "width": 1920
+      }
+    }
+  },
+  "schemaVersion": 1
+}

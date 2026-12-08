@@ -60,8 +60,8 @@ async function deliver(world: AudioLockedWorld): Promise<readonly string[]> {
   const lines: string[] = [];
   const { page } = stack.session;
   const db = stack.local.deps.db;
-  const rt = { ...studioRuntimeOf(stack.local.deps), release: STUDIO_GATE_RELEASE };
-  const stateOf = async (): Promise<StudioBindingState> => (await readStudioProductionView(db, address, STUDIO_GATE_RELEASE)).state;
+  const rt = { ...studioRuntimeOf(stack.local.deps), release: STUDIO_GATE_RELEASE() };
+  const stateOf = async (): Promise<StudioBindingState> => (await readStudioProductionView(db, address, STUDIO_GATE_RELEASE())).state;
 
   // The first question: the audio form produces what masters need.
   const before = await stateOf();
@@ -113,8 +113,8 @@ async function deliver(world: AudioLockedWorld): Promise<readonly string[]> {
 
   // The package check decides without an arming for the document medium; it must pass here, unarmed.
   requireThat(packed.outputs.gate?.result === "pass", `the package check did not pass: ${JSON.stringify(packed.outputs.gate)}`);
-  requireThat(studioPackageCheckPassed(await readStudioProductionView(db, address, STUDIO_GATE_RELEASE)), "the live production view does not read the package check as passed");
-  requireThat(STUDIO_GATE_RELEASE.instruments["package-inspection"]?.armed?.document === undefined, "package-inspection is armed for the document medium; the proof is of the unarmed check");
+  requireThat(studioPackageCheckPassed(await readStudioProductionView(db, address, STUDIO_GATE_RELEASE())), "the live production view does not read the package check as passed");
+  requireThat(STUDIO_GATE_RELEASE().instruments["package-inspection"]?.armed?.document === undefined, "package-inspection is armed for the document medium; the proof is of the unarmed check");
   lines.push("package check: passed, and package-inspection is unarmed for the document medium");
 
   // The handoff's review copy, as a person waits for it, then Handoff and Release.

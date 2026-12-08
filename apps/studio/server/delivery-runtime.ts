@@ -37,5 +37,5 @@ export function studioDeliveryJobRuntimeOf(input: {
   const jobs = localMediaJobs({ db: input.db, maxClockSkewMs: STUDIO_MAX_CLOCK_SKEW_MS, media: { store: input.store, tool } }, undefined, input.track);
   const media = { store: input.store, tool, jobs, measure, notify: async () => undefined };
   const delivery = { signer: null, jobs: { start: async () => false }, tool: studioMasterToolOf(media) };
-  return { ...studioWorkerRuntimeOf({ db: input.db, clock: input.clock, media, measure, delivery }), release: input.release ?? STUDIO_GATE_RELEASE };
+  return { ...studioWorkerRuntimeOf({ db: input.db, clock: input.clock, media, measure, delivery }), release: input.release ?? STUDIO_GATE_RELEASE() };
 }

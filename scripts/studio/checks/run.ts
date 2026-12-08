@@ -30,7 +30,7 @@ export async function runControlSets(sets: readonly CheckSet[], dir: string, inj
  for (const set of sets) {
   const { manifest } = set;
   const label = `${manifest.instrument}.${manifest.medium}`;
-  const entry = STUDIO_INSTRUMENTS[manifest.instrument];
+  const entry = STUDIO_INSTRUMENTS()[manifest.instrument];
   if (manifest.kind === "read" || entry?.kind !== "media") {
    lines.push(`${label}: read requires its confirmed model; not run`);
    continue;

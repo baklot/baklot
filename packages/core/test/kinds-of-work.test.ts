@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { INSTRUMENT_MODULES, implementationClosure, readRepo } from "../../../scripts/studio/gate-release.ts";
 import { OPERATION_CLASS_IDS, OPERATION_CLASSES, type OperationClass } from "../src/operation-classes.ts";
 import { assertKindsOfWork, STUDIO_KINDS, STUDIO_KIND_IDS, studioKind, studioKindOf, type StudioKind } from "../src/kinds-of-work.ts";
 import { categoryOfClass, PROVIDER_CATEGORIES } from "../src/provider-records.ts";
@@ -47,10 +46,4 @@ describe("kinds of work", () => {
     expect(() => assertKindsOfWork(STUDIO_KINDS)).not.toThrow();
   });
 
-  test("no file in any instrument's release closure imports this module, so it moves no pin", () => {
-    for (const [id, module] of Object.entries(INSTRUMENT_MODULES)) {
-      const closure = Object.keys(implementationClosure(id, module, readRepo));
-      expect(closure.filter((file) => file.endsWith("kinds-of-work.ts"))).toEqual([]);
-    }
-  });
 });

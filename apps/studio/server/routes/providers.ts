@@ -1,4 +1,5 @@
-import { PROVIDER_CATEGORIES, PROVIDER_RECORDS, type StudioCategoryId } from "../../../../packages/core/src/provider-records.ts";
+import { loadStudioPack } from "../../../../packages/pipeline/src/hosted/studio/pack/load.ts";
+import { PROVIDER_CATEGORIES, type StudioCategoryId } from "../../../../packages/core/src/provider-records.ts";
 import type { Json } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioActivity } from "../../../../packages/pipeline/src/hosted/studio/activity.ts";
 import type { StudioPerson } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
@@ -102,7 +103,7 @@ export function providerRoutes(deps: StudioServerDeps): StudioRouteModule {
    method: "GET", path: "/api/studio/account/providers/:provider", bearerRefusalStatus: 401,
    handle: async (ctx) => {
     const person = await owner(ctx);
-    if (!Object.hasOwn(PROVIDER_RECORDS, ctx.params.provider ?? "")) throw new HttpError(404, "not_found");
+    if (!Object.hasOwn(loadStudioPack().code.providerData.records, ctx.params.provider ?? "")) throw new HttpError(404, "not_found");
     const view = await studioProviderPageView(deps.db, person.accountId, ctx.params.provider ?? "", { now: deps.clock.now(), timeZone: timeZoneOf(ctx), quotes: studioReferenceQuotes(deps, person.accountId), holdOf: studioRouteHoldOf, ...(deps.providerAffiliates === undefined ? {} : { affiliates: deps.providerAffiliates }) });
     if (view === null) throw new HttpError(404, "not_found");
     ctx.json(200, view);
@@ -112,7 +113,7 @@ export function providerRoutes(deps: StudioServerDeps): StudioRouteModule {
    method: "GET", path: "/api/studio/account/providers/:provider/models/:model", bearerRefusalStatus: 401,
    handle: async (ctx) => {
     const person = await owner(ctx);
-    if (!Object.hasOwn(PROVIDER_RECORDS, ctx.params.provider ?? "")) throw new HttpError(404, "not_found");
+    if (!Object.hasOwn(loadStudioPack().code.providerData.records, ctx.params.provider ?? "")) throw new HttpError(404, "not_found");
     const view = await studioModelPageView(deps.db, person.accountId, ctx.params.provider ?? "", ctx.params.model ?? "", { now: deps.clock.now(), timeZone: timeZoneOf(ctx), quotes: studioReferenceQuotes(deps, person.accountId), holdOf: studioRouteHoldOf });
     if (view === null) throw new HttpError(404, "not_found");
     ctx.json(200, view);

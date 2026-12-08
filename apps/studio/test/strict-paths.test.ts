@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { generateKeyPairSync, randomBytes, type KeyObject } from "node:crypto";
 import { studioDecisionPricePath } from "../../../packages/pipeline/src/hosted/studio/decision-price.ts";
-import { operatorPasskeyOf, operatorProofRequest } from "../proof/operator-client.ts";
+import { operatorPasskeyOf, operatorProofRequest } from "./operator-signing.ts";
 import { type OperatorPasskey } from "../server/operator-proof.ts";
 import { loadSession } from "../server/session.ts";
 import type { StudioLocalStack } from "../server/local-stack.ts";

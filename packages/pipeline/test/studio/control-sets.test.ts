@@ -122,8 +122,8 @@ describe("check confirmation records", () => {
  });
  test("running release loads matching accepted call and rejects mismatches, including legacy counts", async () => {
   const s = setup(); await run(s); const p = await prepare(s); const call = await record(s, p.challengeId);
-  const release = { graphSha256: STUDIO_DEPENDENCY_GRAPH_SHA256, instruments: { [instrument]: { implementationDigest: "sha256:" + "a".repeat(64), controls: { image: call.manifestDigest }, armed: { image: { checks: call.checks, judge: null, confirmation: { callId: call.callId, recordDigest: call.recordDigest } } } } } } as unknown as StudioGateRelease;
-  const node = STUDIO_DEPENDENCY_GRAPH.evidence.find(n => n.instrument === instrument && n.media.includes(medium)); if (!node) throw new Error("missing node");
+  const release = { graphSha256: STUDIO_DEPENDENCY_GRAPH_SHA256(), instruments: { [instrument]: { implementationDigest: "sha256:" + "a".repeat(64), controls: { image: call.manifestDigest }, armed: { image: { checks: call.checks, judge: null, confirmation: { callId: call.callId, recordDigest: call.recordDigest } } } } } } as unknown as StudioGateRelease;
+  const node = STUDIO_DEPENDENCY_GRAPH().evidence.find(n => n.instrument === instrument && n.media.includes(medium)); if (!node) throw new Error("missing node");
   const calls = await loadStudioCheckCalls(s.db, release); expect(calls.size).toBe(1);
   expect(studioCheckArming({ node, medium, release, confirmed: calls })).not.toBeNull();
   const releaseB = { ...release, instruments: { ...release.instruments, [instrument]: { ...release.instruments[instrument]!, controls: { image: `sha256:${"b".repeat(64)}` } } } };
@@ -137,8 +137,8 @@ describe("check confirmation records", () => {
  test("a release stops arming an exported Accept when its run changes or no longer matches", async () => {
   for (const change of ["newer-passing", "newer-failing", "tampered-run", "missing-run", "missing-head", "wrong-head-digest", "missing-call-head", "wrong-call-head"] as const) {
    const s = setup(); const original = await run(s); const p = await prepare(s); const call = await record(s, p.challengeId);
-   const release = { graphSha256: STUDIO_DEPENDENCY_GRAPH_SHA256, instruments: { [instrument]: { implementationDigest: studioDigest("implementation"), controls: { image: call.manifestDigest }, armed: { image: { checks: call.checks, judge: null, confirmation: { callId: call.callId, recordDigest: call.recordDigest } } } } } } as unknown as StudioGateRelease;
-   const found = STUDIO_DEPENDENCY_GRAPH.evidence.find(item => item.instrument === instrument && item.media.includes(medium));
+   const release = { graphSha256: STUDIO_DEPENDENCY_GRAPH_SHA256(), instruments: { [instrument]: { implementationDigest: studioDigest("implementation"), controls: { image: call.manifestDigest }, armed: { image: { checks: call.checks, judge: null, confirmation: { callId: call.callId, recordDigest: call.recordDigest } } } } } } as unknown as StudioGateRelease;
+   const found = STUDIO_DEPENDENCY_GRAPH().evidence.find(item => item.instrument === instrument && item.media.includes(medium));
    if (!found) throw new Error("missing node");
    const node = { ...found, decides: "required" as const };
    const arming = async () => readStudioCheckArming(s.db, { node, medium, release });
@@ -167,8 +167,8 @@ describe("check confirmation records", () => {
   const s = setup(); await run(s); const accepted = await record(s, (await prepare(s)).challengeId);
   const armed = { checks: accepted.checks, judge: null, confirmation: { callId: accepted.callId, recordDigest: accepted.recordDigest } };
   const entry = { implementationDigest: studioDigest("implementation"), controls: { image: accepted.manifestDigest }, armed: { image: armed } };
-  const release = { graphSha256: STUDIO_DEPENDENCY_GRAPH_SHA256, instruments: { [instrument]: entry } } as unknown as StudioGateRelease;
-  const found = STUDIO_DEPENDENCY_GRAPH.evidence.find(item => item.instrument === instrument && item.media.includes(medium));
+  const release = { graphSha256: STUDIO_DEPENDENCY_GRAPH_SHA256(), instruments: { [instrument]: entry } } as unknown as StudioGateRelease;
+  const found = STUDIO_DEPENDENCY_GRAPH().evidence.find(item => item.instrument === instrument && item.media.includes(medium));
   if (!found) throw new Error("missing node");
   const node = { ...found, decides: "required" as const };
   expect(await readStudioCheckArming(s.db, { node, medium, release })).not.toBeNull();

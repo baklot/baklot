@@ -1,0 +1,164 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/gate-release.schema.json",
+  "title": "Gate release value",
+  "description": "The gate digests of one engine release (C2 decision L18). A process binds the release it runs: it is never stored per production (L20), so a release that changes a gate's code or controls stales only that gate's evidence. Each graph instrument has an implementation digest, or null when this release does not implement it, one control digest per control medium, and, for each medium a confirmed set arms, that set's confirmation, the checks it arms and the model a read decides on.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "graphSha256",
+    "instruments"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "graphSha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "description": "The bare hex sha256 of the dependency graph this release was built against. It must equal STUDIO_DEPENDENCY_GRAPH_SHA256. The schema cannot read the graph, so the pipeline fixture test checks equality."
+    },
+    "instruments": {
+      "type": "object",
+      "minProperties": 1,
+      "description": "Keyed by graph instrument id. Every non-human instrument in the graph has an entry.",
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9-]*$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "implementationDigest",
+          "controls"
+        ],
+        "properties": {
+          "implementationDigest": {
+            "anyOf": [
+              {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "controls": {
+            "type": "object",
+            "description": "One control digest per control medium. The binding reads only the media its instrument judges, so any further media are carried and never read.",
+            "propertyNames": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/controlMedium"
+            },
+            "additionalProperties": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+            }
+          },
+          "armed": {
+            "type": "object",
+            "minProperties": 1,
+            "description": "The media this release arms by a confirmed set (L-G sections 6 and 7). An armed medium also has its control digest in controls. The deployed studio arms a medium only while the confirmation's call record is in its own store and binds this digest. Absent: no set of this instrument is armed by a confirmation.",
+            "propertyNames": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/controlMedium" },
+            "additionalProperties": { "$ref": "https://backlot.local/contracts/studio/gate-release.schema.json#/$defs/arming" }
+          }
+        },
+        "allOf": [
+          {
+            "if": { "type": "object", "required": ["armed"], "properties": { "armed": { "type": "object", "properties": { "cel_animation": {} }, "required": ["cel_animation"] } } },
+            "then": {
+              "type": "object",
+              "additionalProperties": true,
+              "description": "This conditional requires a control digest for an armed cel_animation medium.",
+              "properties": { "controls": { "type": "object", "additionalProperties": true, "description": "Other control media remain allowed.", "properties": { "cel_animation": {} }, "required": ["cel_animation"] } }
+            }
+          },
+          {
+            "if": { "type": "object", "required": ["armed"], "properties": { "armed": { "type": "object", "properties": { "photoreal": {} }, "required": ["photoreal"] } } },
+            "then": {
+              "type": "object",
+              "additionalProperties": true,
+              "description": "This conditional requires a control digest for an armed photoreal medium.",
+              "properties": { "controls": { "type": "object", "additionalProperties": true, "description": "Other control media remain allowed.", "properties": { "photoreal": {} }, "required": ["photoreal"] } }
+            }
+          },
+          {
+            "if": { "type": "object", "required": ["armed"], "properties": { "armed": { "type": "object", "properties": { "image": {} }, "required": ["image"] } } },
+            "then": {
+              "type": "object",
+              "additionalProperties": true,
+              "description": "This conditional requires a control digest for an armed image medium.",
+              "properties": { "controls": { "type": "object", "additionalProperties": true, "description": "Other control media remain allowed.", "properties": { "image": {} }, "required": ["image"] } }
+            }
+          },
+          {
+            "if": { "type": "object", "required": ["armed"], "properties": { "armed": { "type": "object", "properties": { "audio": {} }, "required": ["audio"] } } },
+            "then": {
+              "type": "object",
+              "additionalProperties": true,
+              "description": "This conditional requires a control digest for an armed audio medium.",
+              "properties": { "controls": { "type": "object", "additionalProperties": true, "description": "Other control media remain allowed.", "properties": { "audio": {} }, "required": ["audio"] } }
+            }
+          },
+          {
+            "if": { "type": "object", "required": ["armed"], "properties": { "armed": { "type": "object", "properties": { "document": {} }, "required": ["document"] } } },
+            "then": {
+              "type": "object",
+              "additionalProperties": true,
+              "description": "This conditional requires a control digest for an armed document medium.",
+              "properties": { "controls": { "type": "object", "additionalProperties": true, "description": "Other control media remain allowed.", "properties": { "document": {} }, "required": ["document"] } }
+            }
+          }
+        ]
+      }
+    }
+  },
+  "$defs": {
+    "checkId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*$",
+      "description": "A check an instrument reports: a key of its registry entry's labels."
+    },
+    "callId": {
+      "type": "string",
+      "pattern": "^check-call-sha256:[a-f0-9]{64}$",
+      "description": "The id of a check call record: check-call- and the studioDigest of the call's challenge id."
+    },
+    "confirmationRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["callId", "recordDigest"],
+      "description": "The call record Jason's passkey wrote when he accepted the set, by id, and the digest that record binds.",
+      "properties": {
+        "callId": { "$ref": "https://backlot.local/contracts/studio/gate-release.schema.json#/$defs/callId" },
+        "recordDigest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" }
+      }
+    },
+    "judge": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["model", "identity", "instructionsDigest"],
+      "description": "The model a read decides on: the catalog offer the examples were read on, its catalog identity or null, and the instructions digest.",
+      "properties": {
+        "model": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/modelRef" },
+        "identity": {
+          "anyOf": [
+            { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+            { "type": "null" }
+          ]
+        },
+        "instructionsDigest": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest" }
+      }
+    },
+    "arming": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["confirmation", "checks", "judge"],
+      "description": "One armed set. Checks are sorted and unique, or empty for a read. A judge is null when the set arms no model step.",
+      "properties": {
+        "confirmation": { "$ref": "https://backlot.local/contracts/studio/gate-release.schema.json#/$defs/confirmationRef" },
+        "checks": { "type": "array", "uniqueItems": true, "items": { "$ref": "https://backlot.local/contracts/studio/gate-release.schema.json#/$defs/checkId" } },
+        "judge": { "anyOf": [{ "$ref": "https://backlot.local/contracts/studio/gate-release.schema.json#/$defs/judge" }, { "type": "null" }] }
+      }
+    }
+  }
+}

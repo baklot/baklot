@@ -4,6 +4,7 @@ import { SpendRefused, paidFetch, withHostedExecution, withHostedSpendAuthority,
 import { bindLoopbackFetch } from "../../core/test/loopback-fetch.ts";
 import { countTextInput, prepareTextRequest, sendTextRequest, TEXT_OUTPUT_CAP, type TextInterpretationRequest } from "../src/text-interpretation.ts";
 import { lookupTextModelFacts, type TextModelFacts } from "../src/text-model-facts.ts";
+import { loadStudioPack } from "../../pipeline/src/hosted/studio/pack/load.ts";
 import { createGeminiWireFake, GEMINI_FAKE_API_KEY } from "./wire-fakes/gemini.ts";
 import { createOpenAIWireFake, OPENAI_FAKE_API_KEY } from "./wire-fakes/openai.ts";
 import { installGlobalFetch } from "./wire-fakes/kit.ts";
@@ -12,9 +13,10 @@ import { literalReplaceAnswer } from "./wire-fakes/text-scenarios.ts";
 const sha256Hex = (bytes: string): string => createHash("sha256").update(bytes).digest("hex");
 
 function facts(provider: "openai" | "gemini", model: string): TextModelFacts {
-  const result = lookupTextModelFacts(provider, model);
+  const result = lookupTextModelFacts("openai", "gpt-5.4-mini-2026-03-17", loadStudioPack().code.providerData.text);
   if (!result.ok) throw new Error(result.reason);
-  return result.facts;
+  // Synthetic facts exercise transport formatting independently of the house catalog.
+  return { ...result.facts, provider, model, apiFamily: provider === "openai" ? "responses" : "generate-content" };
 }
 
 const OPENAI_MODEL = "gpt-5.4-mini-2026-03-17";

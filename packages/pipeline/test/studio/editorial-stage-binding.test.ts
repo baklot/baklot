@@ -50,7 +50,7 @@ describe("stage primary binding", () => {
   });
   test("Final checks selects assembly rows without ignoring instrument or gate filters", () => {
     const qc = loadStudioStageRegistry().byId.qc;
-    const nodes = STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.unitKind === "cut" && node.gate === "assembly") as unknown as readonly StudioEvidenceNode[];
+    const nodes = STUDIO_DEPENDENCY_GRAPH().evidence.filter((node) => node.unitKind === "cut" && node.gate === "assembly") as unknown as readonly StudioEvidenceNode[];
     expect(studioCheckOnStage(qc, nodes, "assembly", "loudness-measured", "integrated")).toBe(true);
     expect(studioCheckOnStage(qc, nodes, "assembly", "caption-timing-vs-narration-cues", "timing")).toBe(true);
     const one = { ...qc, evidence: { selectors: [{ gate: "assembly" as const, authority: "instrument" as const, instrument: "loudness-measured" }] } };

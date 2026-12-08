@@ -77,13 +77,18 @@ export class StudioProductionLibraryKindRefused extends Error {
   }
 }
 
-const nodes: Readonly<Record<string, StudioArtifactTypeNode>> = STUDIO_DEPENDENCY_GRAPH.artifactTypes;
-const mediaTypes = artifactTypeSchema.options.filter((type) => nodes[type]?.form === "media");
-const mediaIdPatterns = new Map(mediaTypes.map((type) => [type, nodes[type]!.idPatterns.map((pattern) =>
-  new RegExp(`^${pattern.split(/(\{[^}]+\})/).map((part) =>
-    /^\{[^}]+\}$/.test(part) ? "[^/]+" : part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("")}$`))]));
-
+let mediaIdPatterns: Map<ArtifactType, RegExp[]> | undefined;
+function mediaTypes(): ArtifactType[] {
+  const nodes: Readonly<Record<string, StudioArtifactTypeNode>> = STUDIO_DEPENDENCY_GRAPH().artifactTypes;
+  return artifactTypeSchema.options.filter((item) => nodes[item]?.form === "media");
+}
 function matchesMediaIdentity(type: ArtifactType, artifactId: string): boolean {
+  if (mediaIdPatterns === undefined) {
+    const nodes: Readonly<Record<string, StudioArtifactTypeNode>> = STUDIO_DEPENDENCY_GRAPH().artifactTypes;
+    mediaIdPatterns = new Map(mediaTypes().map((item) => [item, nodes[item]!.idPatterns.map((pattern) =>
+      new RegExp(`^${pattern.split(/(\{[^}]+\})/).map((part) =>
+        /^\{[^}]+\}$/.test(part) ? "[^/]+" : part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("")}$`))]));
+  }
   return mediaIdPatterns.get(type)?.some((pattern) => pattern.test(artifactId)) ?? false;
 }
 
@@ -182,7 +187,7 @@ export async function readStudioProductionLibraryMedia(
   const { artifactId, revision, digest } = ref.data;
   const { accountId, productionId } = address;
   const pointer = await rt.db.get<StudioPointer>(studioArtifactPointerPath(accountId, productionId, artifactId));
-  if (pointer === null || !mediaTypes.includes(pointer.type)) return null;
+  if (pointer === null || !mediaTypes().includes(pointer.type)) return null;
   const record = await readStudioArtifact(rt.db, { ...address, artifactId, revision });
   if (record === null) return null;
   if (pointer.artifactId !== artifactId || record.pointer.artifactId !== artifactId || record.pointer.type !== pointer.type
@@ -235,7 +240,7 @@ export async function readStudioProductionLibrary(rt: StudioRuntime, address: St
   scopeStage?: StudioLibraryStageScope): Promise<StudioProductionLibraryRead> {
   const selected = STUDIO_PRODUCTION_LIBRARY_KINDS.find((entry) => entry.id === (kind ?? "all"));
   if (selected === undefined) throw new StudioProductionLibraryKindRefused();
-  const types: readonly ArtifactType[] = selected.id === "all" ? mediaTypes : selected.types;
+  const types: readonly ArtifactType[] = selected.id === "all" ? mediaTypes() : selected.types;
   const { snapshots, basis } = await discoverLibrary(rt.db, address, types);
   const consentSnapshot = await captureStudioAudioConsent(rt.db, address);
   if (snapshots.length > 0 && rt.media === undefined) throw new StateConflict("production library media store unavailable");

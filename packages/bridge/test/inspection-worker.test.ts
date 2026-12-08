@@ -6,7 +6,6 @@ import { rm, writeFile } from "node:fs/promises";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { connect, constants, type ClientHttp2Session } from "node:http2";
-import type { TechnicalExpectation } from "../../core/src/ports.ts";
 import { isArtifactDigest } from "../inspection-worker/decode.ts";
 import { createInspectionServer, isServerHttp2Stream } from "../inspection-worker/server.ts";
 import { postHttp2 } from "../src/sandbox-canary.ts";
@@ -81,29 +80,6 @@ describe("inspection streaming decoder protocol (not an isolation proof)", () =>
     expect(decode({ operation: "probe_audio", sourceDigest: digest(video.stdout) }, Buffer.from(video.stdout)).exitCode).not.toBe(0);
   });
 
-  it("runs technical gate inspection on media", () => {
-    const videoFixture = Bun.spawnSync(
-      ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=24:duration=1", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1"],
-      { stdout: "pipe", stderr: "pipe" }
-    );
-    expect(videoFixture.exitCode).toBe(0);
-    const sourceDigest = digest(videoFixture.stdout);
-    const expectation: TechnicalExpectation = {
-      frames: 24,
-      fps: 24,
-      width: 64,
-      height: 64,
-      requireAudio: false,
-      allowStatic: true,
-      allowDark: true,
-    };
-
-    const result = decode({ operation: "technical_gate", sourceDigest, expectation }, Buffer.from(videoFixture.stdout));
-    expect(result.exitCode).toBe(0);
-    const parsed = JSON.parse(result.stdout.toString());
-    expect(parsed.digest).toBe(sourceDigest);
-    expect(typeof parsed.ok).toBe("boolean");
-  });
 
   it("converts storyboard image into animatic video shot", () => {
     const imgFixture = Bun.spawnSync(

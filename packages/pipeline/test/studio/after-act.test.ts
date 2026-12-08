@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { describe, expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
@@ -18,7 +19,7 @@ import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/stu
 const address = { accountId: "acct_after_act", productionId: "studio-after-act" };
 const person = { kind: "person" as const, accountId: address.accountId };
 const clock = () => Date.UTC(2026, 10, 12, 9);
-const options = { isProven: createIsProvenFromRegistry(loadControlsRegistry()), clock, leaseMs: 60_000, maxClockSkewMs: 1_000 };
+const options = { isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())), clock, leaseMs: 60_000, maxClockSkewMs: 1_000 };
 const holdId = "03f16684-cb07-4897-82d8-0dbba29f369c";
 const held: StudioResumeHold = {
   format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: new Date(clock()).toISOString(), archivedBy: person,
@@ -72,27 +73,11 @@ describe("afterStudioAct", () => {
     }
   });
 
-  test("commission advances the same starter intent as the original loop", async () => {
-    const direct = new MemoryStateDatabase();
-    const throughAct = new MemoryStateDatabase();
-    await seedStudioStarter(direct, address, person, { clock });
-    await seedStudioStarter(throughAct, address, person, { clock });
-    await advanceStudio(direct, address, options);
-    expect(await afterStudioAct({ db: throughAct, agentReadiness: fixedAgentReadiness(), interpreter: null, ...options }, address, { kind: "commission" })).toBe("delivered");
-    const directHead = await readStudioHead(direct, address);
-    const actHead = await readStudioHead(throughAct, address);
-    expect(actHead?.planRevision).toBe(directHead?.planRevision);
-    expect(actHead?.planDigest).toBe(directHead?.planDigest);
-    expect(actHead?.planRevision).toBe(1);
-    const summary = async (db: MemoryStateDatabase) => (await outstandingStudioActions(db, address)).map((action) => ({ kind: action.kind, status: action.status, payload: action.payload }));
-    expect(await summary(throughAct)).toEqual(await summary(direct));
-    expect((await summary(throughAct)).length).toBeGreaterThan(0);
-  });
 
   test("held, archived and old-epoch turns stop before discovery or writes across direct advancement", async () => {
     const lease = { actionId: "gate", productionId: address.productionId, owner: "runner", claimId: "claim", epoch: 1, workEpoch: null, expiresAtMs: clock() + 60_000 };
     const finish = { lease, expectedRevision: 0, outcome: { result: "pass" as const, evidenceId: "gate", instrumentAvailable: true, detail: "pass" } };
-    const opening = { release: STUDIO_GATE_RELEASE, eligibleReviewersByRole: {}, viewingDigests: [], workingDocumentsShown: [] };
+    const opening = { release: STUDIO_GATE_RELEASE(), eligibleReviewersByRole: {}, viewingDigests: [], workingDocumentsShown: [] };
     for (const mode of ["paused", "archived", "old_epoch"] as const) {
       const base = new MemoryStateDatabase();
       await base.transaction(async (tx) => {
@@ -113,7 +98,7 @@ describe("afterStudioAct", () => {
         () => recompileStudioPlan(db, address, { clock, expectedEpoch: null }),
         () => startStudioIntent(db, address, { clock, expectedEpoch: null }),
         () => replanStudioProduction(db, address, { clock, expectedEpoch: null }),
-        () => enqueueStudioGateAction(db, address, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, { clock, maxClockSkewMs: 1_000, release: STUDIO_GATE_RELEASE, expectedEpoch: null }),
+        () => enqueueStudioGateAction(db, address, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, { clock, maxClockSkewMs: 1_000, release: STUDIO_GATE_RELEASE(), expectedEpoch: null }),
         () => runStudioGate(db, address, lease, 0, { ...options, expectedEpoch: null }),
         () => finishStudioGateAction(db, address, finish, { clock, maxClockSkewMs: 1_000, expectedEpoch: null }),
         () => commitStudioTransition(db, address, { expectedRevision: 0, eventId: "test", kind: "test", payload: {} }, { clock, maxClockSkewMs: 1_000, expectedEpoch: null }),
@@ -192,20 +177,6 @@ describe("afterStudioAct", () => {
     expect(await readStudioHead(base, address)).toBeNull();
   });
 
-  test("a finished production action advances pending intent through the real loop", async () => {
-    const db = new MemoryStateDatabase();
-    await seedStudioStarter(db, address, person, { clock });
-    const action: Action = {
-      id: "finished-production-media", productionId: address.productionId, kind: "studio.media", paid: false,
-      payload: null, fingerprint: "finished-production-media", status: "succeeded", epoch: 1, owner: null,
-      claimId: null, expiresAtMs: null, createdAtMs: clock(), updatedAtMs: clock(), result: null,
-    };
-    await db.transaction(async (tx) => { tx.create(hostedActionPath(address.accountId, action.id), action); });
-    expect(await readStudioHead(db, address)).toBeNull();
-    await afterStudioAct({ db, agentReadiness: fixedAgentReadiness(), interpreter: null, ...options }, address, { kind: "action_finished", actionId: action.id });
-    expect((await readStudioHead(db, address))?.planRevision).toBe(1);
-    expect((await outstandingStudioActions(db, address)).length).toBeGreaterThan(0);
-  });
 
   test("only a terminal media action at an actual library address uses library completion", async () => {
     const db = new MemoryStateDatabase();

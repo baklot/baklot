@@ -51,7 +51,7 @@ export async function replayStudioLipSyncPrice(rt: StudioRuntime, address: Studi
   const actions = await studioSerializingAmong(rt.db, address, await outstandingStudioActions(rt.db, address), epoch);
   if (actions.some((action) => action.spendBudgetId === budgetId)) return;
   if (actions.length > 0) throw new StudioProductionWaiting();
-  const read = await readStudioProductionRead(rt, address, { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] });
+  const read = await readStudioProductionRead(rt, address, { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] });
   const needs = await readStudioLipSyncNeeds(rt, address, read);
   const actionId = await stepStudioLipSync({ rt, address, read, epoch, priceRecovery: { budgetId }, hold: () => undefined }, needs);
   if (actionId !== null) return;
@@ -61,7 +61,7 @@ export async function replayStudioLipSyncPrice(rt: StudioRuntime, address: Studi
 
 export async function studioLipSyncAwaitingPrice(rt: StudioRuntime, address: StudioAddress): Promise<LipWait | null> {
   if (!rt.media || !studioLipSyncOpen(rt)) return null;
-  const read = await readStudioProductionRead(rt, address, { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] });
+  const read = await readStudioProductionRead(rt, address, { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] });
   if (read.view.state.medium === "audio") return null;
   const needs = await readStudioLipSyncNeeds(rt, address, read);
   const workFence = await readStudioWorkFence(rt.db, address);

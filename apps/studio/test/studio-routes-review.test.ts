@@ -44,7 +44,7 @@ const OUTSIDER = "acct_review_outsider";
 const EMAIL = (accountId: string) => `${accountId}@example.test`;
 const PERSON = { kind: "person" as const, accountId: OWNER };
 const NOW = Date.UTC(2026, 10, 16, 12);
-const options: StudioStageViewOptions = { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: false, timeZone: "UTC" };
+const options: StudioStageViewOptions = { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: false, timeZone: "UTC" };
 
 async function request(port: number, method: "GET" | "POST", path: string, session?: SignedIn, body?: unknown,
   headers: Record<string, string> = {}): Promise<LoopbackResponse> {

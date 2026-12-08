@@ -1,3 +1,4 @@
+import { loadStudioPack } from "../../../packages/pipeline/src/hosted/studio/pack/load.ts";
 /**
  * The studio's hosted change interpreter (Phase D, IN3; decisions L76 to L82). The pipeline interpreter is built over a text
  * port, which this module supplies from the providers' transports (IN2), the saved keys in the vault at the credential
@@ -52,12 +53,12 @@ export function studioTextPortOf(deps: StudioServerDeps): StudioTextPort {
  return {
   factsOf(provider, model) {
    if (!isTextProvider(provider)) return null;
-   const found = lookupTextModelFacts(provider, model);
+   const found = lookupTextModelFacts(provider, model, loadStudioPack().code.providerData.text);
    return found.ok ? found.facts : null;
   },
   prepare(model, request: InterpretationWireRequest) {
    if (!isTextProvider(model.provider)) throw new Error(`no text transport for ${model.provider}`);
-   const found = lookupTextModelFacts(model.provider, model.model);
+   const found = lookupTextModelFacts(model.provider, model.model, loadStudioPack().code.providerData.text);
    if (!found.ok) throw new Error(found.reason);
    return callOf(prepareTextRequest(found.facts, request));
   },

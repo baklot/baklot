@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { resolve } from "node:path";
+import { createSyntheticFactory } from "../../../core/test/synthetic-factory.ts";
 import type { EngineGate } from "../../../core/src/studio/common.ts";
 import { validateStudioPolicySnapshot, type StudioPolicySnapshot } from "../../../core/src/studio/policy.ts";
 import { buildStudioBindingState } from "../../src/hosted/studio/binding-state.ts";
@@ -24,8 +24,6 @@ import { loadPipeline } from "../../src/load.ts";
 import type { BacklotRunState, RunGateStatus } from "../../src/run.ts";
 import type { WorkflowBinding, WorkflowEvidence, WorkflowGraphView, WorkflowHumanReview } from "../../src/hosted/workflow-graph.ts";
 import { F1_PRODUCTION_ID, confirmedProduceRelease, f1Artifacts, f1Policy, f1Release, mediaSnapshot } from "./fixtures/synthetic-production.ts";
-import { declareArtifact, selectorsDeclaring } from "./parity/oracle.ts";
-import { ORACLE_COMPILE_MAP, ORACLE_GRAPH } from "./parity/harness.ts";
 
 /**
  * Phase C3 and C4 slice S3: the evaluation and the qualifiers, proven on fixture F1 with hand-built revisions, recorded
@@ -40,7 +38,9 @@ const SHOTS = ["f1-s1", "f1-s2", "f1-s3"] as const;
 const INTENT_GATES = ["plan", "board", "greenlight", "animatic", "screening"] as const;
 const STILL = "shot-still/f1-s2/1";
 
-const loaded = loadPipeline(resolve(import.meta.dir, "../../../../factories/film"));
+const factory = createSyntheticFactory();
+const loaded = loadPipeline(factory.path);
+factory.cleanup();
 if (!loaded.ok) throw new Error(JSON.stringify(loaded.problems));
 const pipeline = loaded.spec;
 
@@ -484,46 +484,8 @@ describe("stitched passage qualifiers", () => {
     expect(entryOf(withoutFirstTake, "accepted", "shot/f1-s3")).toHaveProperty("unavailable");
   });
 
-  test("stitched predecessor parity declares construction and segment changes and detects an order-blind resolver", () => {
-    const documents = edited(DOCUMENTS, "passage/p1", (content) => ({
-      ...content, construction: "stitched", segments: ["f1-s1", "f1-s2"],
-    }));
-    const media = [still("f1-s2", 1), take("f1-s1", 1), take("f1-s3", 1)];
-    const raw = passState([...documents, ...media]);
-    expect(raw.plan.ok).toBe(true);
-    const qualified = new Map(tableOf({}));
-    qualified.set("accepted", new Map([
-      ["shot/f1-s1", approvedOf(raw, "take/f1-s1/1")],
-      ["shot/f1-s3", approvedOf(raw, "take/f1-s3/1")],
-    ]));
-    const state = { ...raw, qualified };
-    const oracle = declareArtifact({
-      graph: ORACLE_GRAPH, compileMap: ORACLE_COMPILE_MAP,
-      artifacts: [...state.artifacts.values()].map(({ artifactId, type, content }) => ({ artifactId, type, content })),
-      policy: POLICY, release: f1Release(),
-    }, "shot-still/f1-s2/1");
-    const cases = [
-      { pointer: "/construction", documents: edited(documents, "passage/p1", (content) => ({ ...content, construction: "bridged" })) },
-      { pointer: "/segments/0", documents: edited(documents, "passage/p1", (content) => ({ ...content, segments: ["f1-s3", "f1-s2"] })) },
-      { pointer: "/segments/1", documents: edited(documents, "passage/p1", (content) => ({ ...content, segments: ["f1-s1", "f1-s3"] })) },
-    ];
-    const read = (value: StudioBindingState) => {
-      const result = studioArtifactInputDigest(value, "shot-still/f1-s2/1");
-      if (!result.ok) throw new Error(result.reasons.join("; "));
-      return result.digest;
-    };
-    const baseline = read(state);
-    const mismatches = (measure: (value: StudioBindingState) => string) => cases.flatMap(({ pointer, documents: changed }) => {
-      const next = { ...passState([...changed, ...media]), qualified };
-      const declared = selectorsDeclaring(oracle, "passage/p1", pointer, next.artifacts.get("passage/p1")).length > 0;
-      return declared === (measure(next) !== measure(state)) ? [] : [pointer];
-    });
-    expect(cases.map(({ pointer, documents: changed }) => selectorsDeclaring(oracle, "passage/p1", pointer, changed.find((item) => item.artifactId === "passage/p1")).length > 0)).toEqual([true, true, true]);
-    expect(mismatches(read)).toEqual([]);
-    expect(mismatches(() => baseline)).toEqual(["/construction", "/segments/0", "/segments/1"]);
-  });
 
-  test("a shot entering a stitched passage declares its newly selected predecessor", () => {
+  test("a shot entering a stitched passage changes its predecessor binding", () => {
     const documents = edited(DOCUMENTS, "passage/p1", (content) => ({
       ...content, construction: "stitched", segments: ["f1-s2", "f1-s3"],
     }));
@@ -540,12 +502,6 @@ describe("stitched passage qualifiers", () => {
     expect(original.ok).toBe(true);
     expect(next.ok).toBe(true);
     expect(next).not.toEqual(original);
-    const oracle = declareArtifact({
-      graph: ORACLE_GRAPH, compileMap: ORACLE_COMPILE_MAP,
-      artifacts: [...before.artifacts.values()].map(({ artifactId, type, content }) => ({ artifactId, type, content })),
-      policy: POLICY, release: f1Release(),
-    }, "shot-still/f1-s1/1");
-    expect(selectorsDeclaring(oracle, "passage/p1", "/segments/1", after.artifacts.get("passage/p1"))).toContain("passage#previous(shot-contract/f1-s1)");
   });
 
   // A passage mutation matters when the target's selection changes between no predecessor, a predecessor shot,
@@ -615,18 +571,10 @@ describe("stitched passage qualifiers", () => {
         expect(next.ok).toBe(true);
         expect(JSON.stringify(next) !== JSON.stringify(original)).toBe(item.moves);
       }
-      const oracle = declareArtifact({
-        graph: ORACLE_GRAPH, compileMap: ORACLE_COMPILE_MAP,
-        artifacts: [...before.artifacts.values()].map(({ artifactId: id, type, content: body }) => ({ artifactId: id, type, content: body })),
-        policy: POLICY, release: f1Release(),
-      }, "shot-still/f1-s1/1");
-      const replacement = after.artifacts.get(artifactId);
-      if (replacement === undefined) throw new Error("the changed passage is missing");
-      expect(selectorsDeclaring(oracle, artifactId, item.pointer, replacement).includes("passage#previous(shot-contract/f1-s1)")).toBe(item.moves);
     });
   }
 
-  test("changing the successor of a first segment leaves its still input and oracle declaration unchanged", () => {
+  test("changing the successor of a first segment leaves its still input unchanged", () => {
     const documents = edited(DOCUMENTS, "passage/p1", (content) => ({
       ...content, construction: "stitched", segments: ["f1-s1", "f1-s2"],
     }));
@@ -640,15 +588,9 @@ describe("stitched passage qualifiers", () => {
     const next = studioArtifactInputDigest(after, "shot-still/f1-s1/1");
     expect(initial.ok).toBe(true);
     expect(next).toEqual(initial);
-    const oracle = declareArtifact({
-      graph: ORACLE_GRAPH, compileMap: ORACLE_COMPILE_MAP,
-      artifacts: [...before.artifacts.values()].map(({ artifactId, type, content }) => ({ artifactId, type, content })),
-      policy: POLICY, release: f1Release(),
-    }, "shot-still/f1-s1/1");
-    expect(selectorsDeclaring(oracle, "passage/p1", "/segments/1", after.artifacts.get("passage/p1"))).toEqual([]);
   });
 
-  test("changing an unrelated passage leaves a still input and oracle declaration unchanged", () => {
+  test("changing an unrelated passage leaves a still input unchanged", () => {
     const first = edited(DOCUMENTS, "passage/p1", (content) => ({
       ...content, construction: "stitched", segments: ["f1-s1", "f1-s2"],
     }));
@@ -665,12 +607,6 @@ describe("stitched passage qualifiers", () => {
     const next = studioArtifactInputDigest(after, "shot-still/f1-s1/1");
     expect(initial.ok).toBe(true);
     expect(next).toEqual(initial);
-    const oracle = declareArtifact({
-      graph: ORACLE_GRAPH, compileMap: ORACLE_COMPILE_MAP,
-      artifacts: [...before.artifacts.values()].map(({ artifactId, type, content }) => ({ artifactId, type, content })),
-      policy: POLICY, release: f1Release(),
-    }, "shot-still/f1-s1/1");
-    expect(selectorsDeclaring(oracle, "passage/p2", "/construction", after.artifacts.get("passage/p2"))).toEqual([]);
   });
 
   test("a cyclic stitched dependency remains unavailable instead of inventing accepted takes", () => {

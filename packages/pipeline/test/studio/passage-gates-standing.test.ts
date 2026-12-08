@@ -10,7 +10,7 @@ import { evaluateWorkflowGate, type WorkflowBinding, type WorkflowEvidence, type
  * on them; with no controls it is unarmed and the passage holds, saying a person is the check. An unarmed required gate never satisfies a
  * resolution, however the records on it read.
  */
-const NODES = (STUDIO_DEPENDENCY_GRAPH.evidence as readonly StudioEvidenceNode[]).filter((node) => node.instrument === "passage-join-instruments");
+const NODES = (STUDIO_DEPENDENCY_GRAPH().evidence as readonly StudioEvidenceNode[]).filter((node) => node.instrument === "passage-join-instruments");
 const standing = (release: StudioGateRelease | null) => ({ nodes: NODES, release, confirmed: new Map(), catalog: [], mediaOf: () => ["photoreal" as const] });
 const withoutControls = (release: StudioGateRelease): StudioGateRelease => ({
   ...release, instruments: { ...release.instruments, "passage-join-instruments": { ...release.instruments["passage-join-instruments"]!, controls: {} } },
@@ -19,9 +19,9 @@ const withoutControls = (release: StudioGateRelease): StudioGateRelease => ({
 describe("the passage's measuring check", () => {
   test("is required: a tool check that decides on its committed controls, and holds without them", () => {
     expect(NODES.map((node) => [node.gate, node.authority, node.decides])).toEqual([["technical", "instrument", "required"]]);
-    expect(studioAuthorityUnarmed(standing(STUDIO_GATE_RELEASE))).toBe(false);
-    expect(studioAuthorityDecides(standing(STUDIO_GATE_RELEASE))).toBe(true);
-    expect(studioAuthorityUnarmed(standing(withoutControls(STUDIO_GATE_RELEASE)))).toBe(true);
+    expect(studioAuthorityUnarmed(standing(STUDIO_GATE_RELEASE()))).toBe(false);
+    expect(studioAuthorityDecides(standing(STUDIO_GATE_RELEASE()))).toBe(true);
+    expect(studioAuthorityUnarmed(standing(withoutControls(STUDIO_GATE_RELEASE())))).toBe(true);
     expect(studioAuthorityUnarmed(standing(null))).toBe(true);
   });
 });

@@ -1,0 +1,1173 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/documents/shot-contract.schema.json",
+  "title": "Shot contract (phase 6, shot-plan station 21)",
+  "description": "One shot's contract, authored at shot-plan. Shot-scope prohibitions live here (SD2). The still source is performance.source.kind (03 section 4.1, SD5). Every generated shot starts from its approved still (03 section 4.3, decision 0015). Derived copies such as stillSource and audioMode are checked by the plan mirror (SD4), not stored here.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "id",
+    "sceneId",
+    "ordinal",
+    "narrativePurpose",
+    "prompt",
+    "targetFrames",
+    "handleFrames",
+    "requiredVisible",
+    "prohibitions",
+    "canonKeys",
+    "requiredDepartments",
+    "waivedDepartments",
+    "permittedSubstitutions",
+    "performance",
+    "requirements"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "id": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+    },
+    "sceneId": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+    },
+    "ordinal": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+    },
+    "narrativePurpose": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "prompt": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "targetFrames": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger"
+    },
+    "handleFrames": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger"
+    },
+    "requiredVisible": {
+      "type": "array",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+      }
+    },
+    "prohibitions": {
+      "type": "array",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/prohibition"
+      }
+    },
+    "canonKeys": {
+      "type": "array",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/canonKey"
+      }
+    },
+    "requiredDepartments": {
+      "type": "array",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+      }
+    },
+    "waivedDepartments": {
+      "type": "array",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/documents/shot-contract.schema.json#/$defs/waivedDepartment"
+      }
+    },
+    "permittedSubstitutions": {
+      "type": "array",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/documents/shot-contract.schema.json#/$defs/contractSubstitution"
+      }
+    },
+    "performance": {
+      "$ref": "https://backlot.local/contracts/studio/documents/shot-contract.schema.json#/$defs/performance"
+    },
+    "requirements": {
+      "$ref": "https://backlot.local/contracts/studio/documents/shot-contract.schema.json#/$defs/requirements"
+    },
+    "referenceImages": {
+      "type": "array",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+      }
+    },
+    "elements": {
+      "type": "array",
+      "items": {
+        "$ref": "https://backlot.local/contracts/production-plan-v2.schema.json#/$defs/boundElement"
+      }
+    },
+    "measures": {
+      "$ref": "https://backlot.local/contracts/production-plan-v2.schema.json#/$defs/shotMeasures"
+    },
+    "previz": {
+      "$ref": "https://backlot.local/contracts/production-plan-v2.schema.json#/$defs/shotPreviz"
+    },
+    "repairPrompt": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "visualStatus": {
+      "$ref": "https://backlot.local/contracts/studio/documents/shot-contract.schema.json#/$defs/visualStatus"
+    },
+    "renderRationale": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "audienceInference": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "subjectAction": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "cameraMotion": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "sound": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "referenceRequirements": {
+      "type": "array",
+      "items": {
+        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+      }
+    },
+    "continuity": {
+      "$ref": "https://backlot.local/contracts/studio/documents/shot-contract.schema.json#/$defs/continuity"
+    },
+    "grammarRequest": {
+      "$ref": "https://backlot.local/contracts/studio/documents/shot-contract.schema.json#/$defs/grammarRequest"
+    },
+    "visualStudy": {
+      "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+    },
+    "narration": {
+      "$ref": "https://backlot.local/contracts/studio/documents/shot-contract.schema.json#/$defs/narrationRange"
+    },
+    "clientMark": {
+      "$ref": "https://backlot.local/contracts/studio/documents/shot-contract.schema.json#/$defs/clientMark"
+    }
+  },
+  "allOf": [
+    {
+      "description": "A generated shot starts from its approved still, so its start frame is required (03 section 4.3; decision 0015).",
+      "if": {
+        "type": "object",
+        "required": [
+          "performance"
+        ],
+        "properties": {
+          "performance": {
+            "type": "object",
+            "required": [
+              "source"
+            ],
+            "properties": {
+              "source": {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "generated"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "generated: start frame required",
+        "properties": {
+          "requirements": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "generated: start frame required",
+            "properties": {
+              "startFrame": {
+                "const": "required"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "A composite shot has no performers, no audio and no start frame (SD5).",
+      "if": {
+        "type": "object",
+        "required": [
+          "performance"
+        ],
+        "properties": {
+          "performance": {
+            "type": "object",
+            "required": [
+              "source"
+            ],
+            "properties": {
+              "source": {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "composite"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "composite",
+        "properties": {
+          "performance": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "composite",
+            "properties": {
+              "characters": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "composite",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "none"
+                  }
+                }
+              },
+              "audio": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "composite",
+                "required": [
+                  "mode"
+                ],
+                "properties": {
+                  "mode": {
+                    "const": "none"
+                  }
+                }
+              }
+            }
+          },
+          "requirements": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "composite",
+            "properties": {
+              "startFrame": {
+                "const": "none"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "A ui_capture shot has no performers and no audio (plan v2 table, production-plan-v2.ts:527-528).",
+      "if": {
+        "type": "object",
+        "required": [
+          "performance"
+        ],
+        "properties": {
+          "performance": {
+            "type": "object",
+            "required": [
+              "source"
+            ],
+            "properties": {
+              "source": {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "ui_capture"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "ui_capture",
+        "properties": {
+          "performance": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "ui_capture",
+            "properties": {
+              "characters": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "ui_capture",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "none"
+                  }
+                }
+              },
+              "audio": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "ui_capture",
+                "required": [
+                  "mode"
+                ],
+                "properties": {
+                  "mode": {
+                    "const": "none"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "A generated shot with performers takes joint or conditioned audio (production-plan-v2.ts:526).",
+      "if": {
+        "type": "object",
+        "required": [
+          "performance"
+        ],
+        "properties": {
+          "performance": {
+            "type": "object",
+            "required": [
+              "source",
+              "characters"
+            ],
+            "properties": {
+              "source": {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "generated"
+                  }
+                }
+              },
+              "characters": {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "present"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "generated with performers",
+        "properties": {
+          "performance": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "generated with performers",
+            "properties": {
+              "audio": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "generated with performers",
+                "required": [
+                  "mode"
+                ],
+                "properties": {
+                  "mode": {
+                    "enum": [
+                      "native_joint",
+                      "audio_conditioned_performance"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "A generated shot without performers takes joint audio or none (production-plan-v2.ts:526).",
+      "if": {
+        "type": "object",
+        "required": [
+          "performance"
+        ],
+        "properties": {
+          "performance": {
+            "type": "object",
+            "required": [
+              "source",
+              "characters"
+            ],
+            "properties": {
+              "source": {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "generated"
+                  }
+                }
+              },
+              "characters": {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "none"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "generated without performers",
+        "properties": {
+          "performance": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "generated without performers",
+            "properties": {
+              "audio": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "generated without performers",
+                "required": [
+                  "mode"
+                ],
+                "properties": {
+                  "mode": {
+                    "enum": [
+                      "native_joint",
+                      "none"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "A source_excerpt shot with performers takes retained or corrected audio (production-plan-v2.ts:529).",
+      "if": {
+        "type": "object",
+        "required": [
+          "performance"
+        ],
+        "properties": {
+          "performance": {
+            "type": "object",
+            "required": [
+              "source",
+              "characters"
+            ],
+            "properties": {
+              "source": {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "source_excerpt"
+                  }
+                }
+              },
+              "characters": {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "present"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "source_excerpt with performers",
+        "properties": {
+          "performance": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "source_excerpt with performers",
+            "properties": {
+              "audio": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "source_excerpt with performers",
+                "required": [
+                  "mode"
+                ],
+                "properties": {
+                  "mode": {
+                    "enum": [
+                      "retained_source",
+                      "corrected_dub"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "A source_excerpt shot without performers takes retained or no audio (production-plan-v2.ts:529).",
+      "if": {
+        "type": "object",
+        "required": [
+          "performance"
+        ],
+        "properties": {
+          "performance": {
+            "type": "object",
+            "required": [
+              "source",
+              "characters"
+            ],
+            "properties": {
+              "source": {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "source_excerpt"
+                  }
+                }
+              },
+              "characters": {
+                "type": "object",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "none"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "source_excerpt without performers",
+        "properties": {
+          "performance": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "source_excerpt without performers",
+            "properties": {
+              "audio": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "source_excerpt without performers",
+                "required": [
+                  "mode"
+                ],
+                "properties": {
+                  "mode": {
+                    "enum": [
+                      "retained_source",
+                      "none"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "description": "A client mark is placed on a generated still, so clientMark is allowed only when the performance source is generated.",
+      "if": {
+        "type": "object",
+        "required": [
+          "clientMark"
+        ],
+        "properties": {
+          "clientMark": {
+            "type": "object"
+          }
+        }
+      },
+      "then": {
+        "type": "object",
+        "additionalProperties": true,
+        "description": "clientMark: generated source only",
+        "required": [
+          "performance"
+        ],
+        "properties": {
+          "performance": {
+            "type": "object",
+            "additionalProperties": true,
+            "description": "clientMark: generated source only",
+            "required": [
+              "source"
+            ],
+            "properties": {
+              "source": {
+                "type": "object",
+                "additionalProperties": true,
+                "description": "clientMark: generated source only",
+                "required": [
+                  "kind"
+                ],
+                "properties": {
+                  "kind": {
+                    "const": "generated"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "clientMark": {
+      "type": "object",
+      "description": "The client's brand mark the shot shows, and where. The mark is placed by measurement after the still is generated, never drawn by a model. corners are the four corners of the mark's footprint in picture pixels at the plan resolution. The field stays in the contract and is not compiled into the plan.",
+      "additionalProperties": false,
+      "required": [
+        "markId",
+        "corners"
+      ],
+      "properties": {
+        "markId": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+        },
+        "corners": {
+          "type": "array",
+          "minItems": 4,
+          "maxItems": 4,
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": "number"
+            }
+          }
+        }
+      }
+    },
+    "visualStatus": {
+      "type": "string",
+      "enum": [
+        "illustrative reconstruction",
+        "hypothetical future",
+        "deterministic diagram",
+        "archival record"
+      ],
+      "description": "The essay-film visual statuses (packages/cli/src/essay-film/schema.ts:17-22)."
+    },
+    "waivedDepartment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "department",
+        "reason"
+      ],
+      "properties": {
+        "department": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+        },
+        "reason": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+        }
+      }
+    },
+    "contractSubstitution": {
+      "description": "Plan v2's substitution shapes for the three kinds a contract may permit (SD1). same_family and alternate_model are not permitted in a contract.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "note"
+          ],
+          "properties": {
+            "kind": {
+              "const": "still_frame"
+            },
+            "note": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "licensedSource"
+          ],
+          "properties": {
+            "kind": {
+              "const": "stock"
+            },
+            "licensedSource": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "human_escalation"
+            }
+          }
+        }
+      ]
+    },
+    "performanceSource": {
+      "description": "The still source (03 section 4.1). composite is added by SD5; the other three are plan v2's shapes.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "generated"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "composite"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "artifactDigest",
+            "captureReceiptDigest"
+          ],
+          "properties": {
+            "kind": {
+              "const": "ui_capture"
+            },
+            "artifactDigest": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+            },
+            "captureReceiptDigest": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "artifactDigest",
+            "evidenceDigest"
+          ],
+          "properties": {
+            "kind": {
+              "const": "source_excerpt"
+            },
+            "artifactDigest": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+            },
+            "evidenceDigest": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+            }
+          }
+        }
+      ]
+    },
+    "subject": {
+      "description": "Plan v2's subject without rights digests (SD5).",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "characterId"
+          ],
+          "properties": {
+            "kind": {
+              "const": "fictional"
+            },
+            "characterId": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "characterId",
+            "personId"
+          ],
+          "properties": {
+            "kind": {
+              "const": "known_person"
+            },
+            "characterId": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            "personId": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            }
+          }
+        }
+      ],
+      "x-finding": {
+        "ref": "docs/plans/studio-application/phase-b/DISPATCH.md section 3.8 SD5",
+        "status": "closed_by_schema",
+        "note": "known_person carries no rights digests in v3; rights evidence lives in the rights ledger (02 section 3.4)."
+      }
+    },
+    "audio": {
+      "description": "Plan v2's audio modes (the five values of common audioMode), with the v3 subject (SD5).",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode"
+          ],
+          "properties": {
+            "mode": {
+              "const": "none"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "sceneIntent",
+            "dialogue"
+          ],
+          "properties": {
+            "mode": {
+              "const": "native_joint"
+            },
+            "sceneIntent": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            "dialogue": {
+              "type": "array",
+              "items": {
+                "$ref": "https://backlot.local/contracts/production-plan-v2.schema.json#/$defs/dialogueLine"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "dialogue"
+          ],
+          "properties": {
+            "mode": {
+              "const": "retained_source"
+            },
+            "dialogue": {
+              "type": "array",
+              "items": {
+                "$ref": "https://backlot.local/contracts/production-plan-v2.schema.json#/$defs/dialogueLine"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "sceneIntent",
+            "dialogue",
+            "replacementAudioDigest",
+            "qualificationDigest"
+          ],
+          "properties": {
+            "mode": {
+              "const": "corrected_dub"
+            },
+            "sceneIntent": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            "dialogue": {
+              "type": "array",
+              "items": {
+                "$ref": "https://backlot.local/contracts/production-plan-v2.schema.json#/$defs/dialogueLine"
+              }
+            },
+            "replacementAudioDigest": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+            },
+            "qualificationDigest": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "mode",
+            "sceneIntent",
+            "dialogue",
+            "subject",
+            "inputAudioDigest",
+            "qualificationDigest"
+          ],
+          "properties": {
+            "mode": {
+              "const": "audio_conditioned_performance"
+            },
+            "sceneIntent": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            "dialogue": {
+              "type": "array",
+              "items": {
+                "$ref": "https://backlot.local/contracts/production-plan-v2.schema.json#/$defs/dialogueLine"
+              }
+            },
+            "subject": {
+              "$ref": "https://backlot.local/contracts/studio/documents/shot-contract.schema.json#/$defs/subject"
+            },
+            "inputAudioDigest": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+            },
+            "qualificationDigest": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest"
+            }
+          }
+        }
+      ]
+    },
+    "performance": {
+      "description": "SD5's shape: plan v2's performance with composite added to source. Plan v3 references this definition.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source",
+        "characters",
+        "audio"
+      ],
+      "properties": {
+        "source": {
+          "$ref": "https://backlot.local/contracts/studio/documents/shot-contract.schema.json#/$defs/performanceSource"
+        },
+        "characters": {
+          "$ref": "https://backlot.local/contracts/production-plan-v2.schema.json#/$defs/characters"
+        },
+        "audio": {
+          "$ref": "https://backlot.local/contracts/studio/documents/shot-contract.schema.json#/$defs/audio"
+        }
+      }
+    },
+    "requirements": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "capabilities",
+        "startFrame"
+      ],
+      "properties": {
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/requirementCapability"
+          },
+          "uniqueItems": true
+        },
+        "startFrame": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/startFrameRequirement",
+          "x-finding": {
+            "ref": "docs/plans/studio-application/03-station-map.md section 4.1",
+            "status": "open",
+            "note": "The spec gives no start frame for source_excerpt and ui_capture shots; the schema admits both values."
+          }
+        }
+      }
+    },
+    "continuity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "withinShot"
+      ],
+      "properties": {
+        "withinShot": {
+          "type": "array",
+          "items": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          }
+        },
+        "fromPrevious": {
+          "type": "array",
+          "items": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          }
+        },
+        "toNext": {
+          "type": "array",
+          "items": {
+            "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+          }
+        }
+      }
+    },
+    "grammarRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "shotType"
+      ],
+      "properties": {
+        "shotType": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+          "description": "A ShotType id from the shotgrammar catalog (packages/shotgrammar/src/catalog.ts, SHOT_TYPES)."
+        },
+        "beat": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+        },
+        "scene": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+        }
+      }
+    },
+    "narrationRange": {
+      "type": "object",
+      "description": "The shot's narration range, anchored on beats (Q2 A). The compile places each narrator line on the shot whose start is that line's beat. start is never programEnd and end is never programStart.",
+      "additionalProperties": false,
+      "required": ["start", "end"],
+      "properties": {
+        "start": {
+          "allOf": [
+            { "$ref": "https://backlot.local/contracts/studio/documents/shot-contract.schema.json#/$defs/narrationBoundary" },
+            { "not": { "const": "programEnd" } }
+          ]
+        },
+        "end": {
+          "allOf": [
+            { "$ref": "https://backlot.local/contracts/studio/documents/shot-contract.schema.json#/$defs/narrationBoundary" },
+            { "not": { "const": "programStart" } }
+          ]
+        }
+      }
+    },
+    "narrationBoundary": {
+      "description": "A program edge, or a beat anchor with an offset in milliseconds. Boundaries never carry absolute frames.",
+      "oneOf": [
+        { "const": "programStart" },
+        { "const": "programEnd" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["beatId", "anchor", "offsetMs"],
+          "properties": {
+            "beatId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId" },
+            "anchor": { "enum": ["start", "end"] },
+            "offsetMs": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" }
+          }
+        }
+      ]
+    }
+  },
+  "x-finding": [
+    {
+      "ref": "docs/plans/studio-application/phase-b/DISPATCH.md section 3.8 SD8",
+      "status": "open",
+      "note": "overlays has no settled studio home, so the converter drops it."
+    },
+    {
+      "ref": "docs/plans/studio-application/phase-b/DISPATCH.md section 3.8 SD8",
+      "status": "closed_by_schema",
+      "note": "Closed by the narration range (Q2 A): each shot contract carries narration start and end anchored on beats, which the converter copies from shots.json."
+    }
+  ]
+}

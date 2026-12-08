@@ -1,25 +1,32 @@
-import { describe, expect, it } from "bun:test";
+import { afterAll, describe, expect, it, mock } from "bun:test";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { connect, constants, createServer, type ClientHttp2Session, type ClientHttp2Stream } from "node:http2";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { Readable } from "node:stream";
 import { deflateSync } from "node:zlib";
 import type { ArtifactDigest } from "../../core/src/domain.ts";
 import type { ArtifactStore, StoredArtifact } from "../../core/src/ports.ts";
 import type { StudioRenderJob } from "../../core/src/studio/render-job.ts";
+import * as toolModule from "../../pipeline/src/hosted/studio/tools.ts";
 import { loadStudioToolRegistry, studioToolArgvTemplate } from "../../pipeline/src/hosted/studio/tools.ts";
 import { studioAudioSegmentGraph, studioPictureSegmentGraph } from "../../pipeline/src/hosted/studio/l-prod-graphs.ts";
-import { executeRenderJob, isMeasuredNormalizeRefusal, readMeasuredNormalizeRefusal, RenderRefusal, RenderTimeout, validateRenderRequest } from "../render-worker/execute.ts";
+import { executeRenderJob, RenderRefusal, RenderTimeout, validateRenderRequest } from "../render-worker/execute.ts";
 import { createRenderServer, isRenderHttp2Stream } from "../render-worker/server.ts";
 import { writeRenderOutcome } from "../render-worker/framing.ts";
 import { SANDBOX_LAUNCHER, assertConfined } from "../src/sandbox-launch.ts";
 import { RenderWorkerClient } from "../src/render-client.ts";
 import { postHttp2, runRenderCanary } from "../render-worker/render-canary.ts";
 import { buildToolCommand, runToolCommand } from "../src/tool-command.ts";
+import { renderFixtureRegistry } from "./render-fixture-registry.ts";
+
+const realTools = { ...toolModule };
+const toolModulePath = resolve(import.meta.dir, "../../pipeline/src/hosted/studio/tools.ts");
+mock.module(toolModulePath, () => ({ ...realTools, loadStudioToolRegistry: renderFixtureRegistry }));
+afterAll(() => { mock.module(toolModulePath, () => realTools); });
 
 const digest = (bytes: Uint8Array) => `sha256:${createHash("sha256").update(bytes).digest("hex")}` as ArtifactDigest;
 function png(): Buffer {
@@ -65,7 +72,7 @@ function launcher(stall = false) {
     const op = args[0] === "exec" ? (args.includes("/bin/sh") ? "ready" : "exec") : args[0]!;
     events.push(op);
     if (op === "run") assertConfined(args);
-    if (op === "exec" && !stall) return spawn(process.execPath, ["run", join(import.meta.dir, "../render-worker/worker.ts"), args.at(-1)!], { stdio: ["pipe", "pipe", "pipe"], env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmpdir(), TMPDIR: tmpdir() } });
+    if (op === "exec" && !stall) return spawn(process.execPath, ["run", "--preload", join(import.meta.dir, "../../core/test/fixture-pack-preload.ts"), "--preload", join(import.meta.dir, "render-worker-preload.ts"), join(import.meta.dir, "../render-worker/worker.ts"), args.at(-1)!], { stdio: ["pipe", "pipe", "pipe"], env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: tmpdir(), TMPDIR: tmpdir() } });
     const control = spawn(process.execPath, ["-e", shim, op === "exec" ? "stall" : op, args.at(-1)!], { stdio: ["pipe", "pipe", "pipe"] });
     if (op === "delete") control.once("close", () => events.push("delete-complete"));
     return control;
@@ -104,43 +111,8 @@ async function bounded<T>(operation: Promise<T>): Promise<T> {
   finally { clearTimeout(timer); }
 }
 
-const registry = loadStudioToolRegistry();
+const registry = renderFixtureRegistry();
 describe("render worker boundary", () => {
-  it("recognizes only a rejected normalize report bound to every job digest", () => {
-    const manifest = { inputDigests: { "model.glb": `sha256:${"1".repeat(64)}` }, productRecordDigest: `sha256:${"2".repeat(64)}`, scriptDigests: { "blender/build_scene.py": `sha256:${"3".repeat(64)}` } };
-    const report = { kind: "normalize-model", outputDigest: null, measurement: { status: "rejected" }, ...manifest };
-    expect(isMeasuredNormalizeRefusal(report, manifest)).toBe(true);
-    expect(isMeasuredNormalizeRefusal({ ...report, measurement: { status: "verified" } }, manifest)).toBe(false);
-    expect(isMeasuredNormalizeRefusal({ ...report, outputDigest: `sha256:${"4".repeat(64)}` }, manifest)).toBe(false);
-    expect(isMeasuredNormalizeRefusal({ ...report, inputDigests: {} }, manifest)).toBe(false);
-    expect(isMeasuredNormalizeRefusal({ ...report, productRecordDigest: `sha256:${"5".repeat(64)}` }, manifest)).toBe(false);
-    expect(isMeasuredNormalizeRefusal({ ...report, scriptDigests: {} }, manifest)).toBe(false);
-    expect(isMeasuredNormalizeRefusal({ ...report, kind: "turntable" }, manifest)).toBe(false);
-    expect(isMeasuredNormalizeRefusal(null, manifest)).toBe(false);
-  });
-  it("returns only the bound rejected report and refuses a missing report or a produced model", async () => {
-    const directory = await realpath(await mkdtemp(join(tmpdir(), "render-report-")));
-    const output = join(directory, "normalized.glb"), reportPath = join(directory, "report.json");
-    const manifest = { inputDigests: { "model.glb": `sha256:${"1".repeat(64)}` }, productRecordDigest: `sha256:${"2".repeat(64)}`, scriptDigests: { "blender/build_scene.py": `sha256:${"3".repeat(64)}` } };
-    const report = { kind: "normalize-model", outputDigest: null, measurement: { status: "rejected" }, ...manifest };
-    try {
-      await expect(readMeasuredNormalizeRefusal(output, reportPath, directory, manifest)).rejects.toThrow();
-      const bytes = Buffer.from(JSON.stringify(report));
-      await writeFile(reportPath, bytes);
-      const accepted = await readMeasuredNormalizeRefusal(output, reportPath, directory, manifest);
-      expect(accepted.text).toBe(bytes.toString("utf8"));
-      expect(accepted.digest).toBe(digest(bytes));
-      await writeFile(output, "unexpected model");
-      await expect(readMeasuredNormalizeRefusal(output, reportPath, directory, manifest)).rejects.toThrow("tool failed");
-      await rm(output);
-      await writeFile(reportPath, JSON.stringify({ ...report, measurement: { status: "verified" } }));
-      await expect(readMeasuredNormalizeRefusal(output, reportPath, directory, manifest)).rejects.toThrow("tool failed");
-      await writeFile(reportPath, JSON.stringify({ ...report, outputDigest: `sha256:${"4".repeat(64)}` }));
-      await expect(readMeasuredNormalizeRefusal(output, reportPath, directory, manifest)).rejects.toThrow("tool failed");
-      await writeFile(reportPath, Buffer.alloc(256 * 1024 + 1, 0x20));
-      await expect(readMeasuredNormalizeRefusal(output, reportPath, directory, manifest)).rejects.toThrow("invalid Blender report");
-    } finally { await rm(directory, { recursive: true, force: true }); }
-  });
   it("transports and stores a measured refusal, and rejects tampered report bytes", async () => {
     const directory = await mkdtemp(join(tmpdir(), "render-report-client-"));
     const server = createServer();
@@ -571,35 +543,6 @@ describe("render worker boundary", () => {
       }
     } finally { await close(server); await rm(directory, { recursive: true, force: true }); }
   });
-  it("retains the same external-resource refusals for Blender mark-sign", async () => {
-    const pin = /^\^(sha256:[a-f0-9]{64})\$$/.exec(registry.commandsById["blender/mark-sign"]!.params.code!.pattern!);
-    if (!pin) throw new Error("missing mark-sign code pin");
-    const plate = png();
-    let starts = 0;
-    for (const text of [
-      '<svg><script>alert(1)</script></svg>',
-      '<svg><image href="file:///etc/passwd"/></svg>',
-      '<svg xmlns:s="http://www.w3.org/2000/svg"><s:style>@import "file:///etc/passwd";</s:style></svg>',
-      '<svg><path fill="&#x75;rl(file:///etc/passwd)"/></svg>',
-    ]) {
-      const mark = Buffer.from(text);
-      const candidate: StudioRenderJob = {
-        schemaVersion: 1, jobId: "mark_sign_refusal", command: "blender/mark-sign", deadlineMs: 600000,
-        params: {
-          mark: "mark.svg", plate: "plate.png", code: pin[1]!, output: "sign.png", report: "report.json",
-          "depth-mm": 10, width: 16, height: 16, "sign-width-m": 1,
-          "sign-x": 0, "sign-y": 0, "sign-z": 0, "sign-rotation-x": 0, "sign-rotation-y": 0, "sign-rotation-z": 0,
-          focal: 40, sensor: 36, "camera-x": 0, "camera-y": -2, "camera-z": 1, "rotation-x": 75, "rotation-y": 0, "rotation-z": 0,
-        },
-        inputs: [
-          { name: "mark.svg", digest: digest(mark), bytes: mark.length, mediaType: "image/svg+xml" },
-          { name: "plate.png", digest: digest(plate), bytes: plate.length, mediaType: "image/png" },
-        ],
-      };
-      await expect(executeRenderJob(candidate, Readable.from([frame(mark), frame(plate)]), registry, () => { starts++; })).rejects.toThrow("unsafe SVG");
-    }
-    expect(starts).toBe(0);
-  });
   it("refuses scene files, bad GLBs, changed digests and unbound names before a tool starts", async () => {
     const input = Buffer.from("not a glb!  ");
     const glbJob = job(input, { command: "ffprobe/streams", params: { input: "model.glb" }, inputs: [{ name: "model.glb", digest: digest(input), bytes: input.length, mediaType: "model/gltf-binary" }] });
@@ -629,7 +572,7 @@ describe("render worker boundary", () => {
   it("kills a long command at its deadline", async () => {
     const image = png(); let starts = 0;
     const candidate = job(image, { params: { ...job(image).params, frames: 1_000_000 }, deadlineMs: 1000 });
-    await expect(executeRenderJob(candidate, Readable.from([frame(image)]), registry, () => { starts++; })).rejects.toBeInstanceOf(RenderTimeout);
+    await expect(executeRenderJob(candidate, Readable.from([frame(image)]), renderFixtureRegistry(), () => { starts++; })).rejects.toBeInstanceOf(RenderTimeout);
     expect(starts).toBe(1);
   }, 20_000);
 

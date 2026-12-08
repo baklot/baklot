@@ -1,0 +1,17 @@
+{
+  "entries": [
+    {
+      "claim": "A lantern is placed at a harbor.",
+      "classification": "hypothetical_illustration",
+      "id": "source-1",
+      "location": "Fictional story outline",
+      "revisionOrDigest": "sample-1",
+      "sourceAccess": "not_applicable",
+      "supportingPassage": "The maker carries a lantern to the water.",
+      "useLimit": "Fictional illustration only."
+    }
+  ],
+  "schemaVersion": 1,
+  "scope": "series",
+  "seriesId": "f1-series"
+}

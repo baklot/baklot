@@ -35,8 +35,8 @@ export function buildStudioBindingState(input: {
   readonly layers?: StudioBindingState["layers"];
 }): StudioBindingState {
   const release = input.release ?? null;
-  if (release !== null && release.graphSha256 !== STUDIO_DEPENDENCY_GRAPH_SHA256) {
-    throw new StateValueIntegrityError(`release names graph ${release.graphSha256}, not ${STUDIO_DEPENDENCY_GRAPH_SHA256}`);
+  if (release !== null && release.graphSha256 !== STUDIO_DEPENDENCY_GRAPH_SHA256()) {
+    throw new StateValueIntegrityError(`release names graph ${release.graphSha256}, not ${STUDIO_DEPENDENCY_GRAPH_SHA256()}`);
   }
   const artifacts = new Map<string, StudioArtifactSnapshot>();
   for (const artifact of input.artifacts) {

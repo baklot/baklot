@@ -86,7 +86,7 @@ export async function finishingReviewSource(rt: StudioRuntime, address: StudioAd
   const editRef = record.inputs.find((item) => item.artifactId === "edit-decision");
   const editVersion = editRef?.revision ?? edit?.revision.revision ?? 1;
   const model = edit ? await cutModelOfVersion(rt.db, address, editVersion)
-    : await colorReelModel(rt, address, (await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE)).state);
+    : await colorReelModel(rt, address, (await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE())).state);
   if (!model) return null;
   // A sound-only mix has no preview video: its program is the mixed WAV itself.
   const soundOnly = model.medium === "audio";

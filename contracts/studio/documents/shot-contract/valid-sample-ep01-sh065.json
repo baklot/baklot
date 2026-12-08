@@ -1,0 +1,36 @@
+{
+  "canonKeys": [
+    "prop:lantern"
+  ],
+  "handleFrames": 0,
+  "id": "sh065",
+  "narrativePurpose": "Move the lantern toward the water.",
+  "ordinal": 1,
+  "performance": {
+    "audio": {
+      "mode": "none"
+    },
+    "characters": {
+      "kind": "none"
+    },
+    "source": {
+      "kind": "generated"
+    }
+  },
+  "permittedSubstitutions": [],
+  "prohibitions": [],
+  "prompt": "A brass lantern beside a harbor path in early morning light.",
+  "requiredDepartments": [],
+  "requiredVisible": [
+    "brass lantern",
+    "harbor path"
+  ],
+  "requirements": {
+    "capabilities": [],
+    "startFrame": "required"
+  },
+  "sceneId": "scene-1",
+  "schemaVersion": 1,
+  "targetFrames": 72,
+  "waivedDepartments": []
+}

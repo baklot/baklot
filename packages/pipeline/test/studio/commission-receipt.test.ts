@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { describe, expect, test } from "bun:test";
 import { generateKeyPairSync } from "node:crypto";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
@@ -19,8 +20,9 @@ const REVISION = "a".repeat(40);
 const OPERATOR = generateKeyPairSync("ed25519", { publicKeyEncoding: { type: "spki", format: "pem" }, privateKeyEncoding: { type: "pkcs8", format: "pem" } });
 const IMAGE = `sha256:${"e".repeat(64)}`;
 const ROLLOUT = `c${REVISION.slice(0, 12)}-9000000001-1`;
-const IDENTITY: StudioStoreIdentity = { database: studioDatabaseIdentity("studio-test", "studio"), sourceRevision: REVISION, imageDigest: IMAGE, rolloutId: ROLLOUT, attestationPublicKey: OPERATOR.publicKey.trim() };
-const isProven = createIsProvenFromRegistry(loadControlsRegistry());
+const HOLD_WRITERS = { protocol: "studio-hold-protocol-v1", writers: ["test-writer"] } as const;
+const IDENTITY: StudioStoreIdentity = { database: studioDatabaseIdentity("studio-test", "studio"), sourceRevision: REVISION, imageDigest: IMAGE, rolloutId: ROLLOUT, attestationPublicKey: OPERATOR.publicKey.trim(), holdWriterInventory: HOLD_WRITERS };
+const isProven = createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir()));
 const FORMS = [
   { form: "film", medium: "picture", story: "scripted fiction" },
   { form: "commercial", medium: "picture", story: "factual essay" },
@@ -181,9 +183,12 @@ describe("a new production's readiness receipt", () => {
       tx.set(STUDIO_WRITER_ATTESTATION_PATH, buildStudioWriterAttestation({
         database: IDENTITY.database, drain: { deployRunId: "9000000001", revision: REVISION, image: IMAGE, rollout: ROLLOUT },
         inventory: { runId: "9000000002", digest: `sha256:${"c".repeat(64)}`, productions: 1 },
+        holdWriterInventory: HOLD_WRITERS,
         writtenBy: "github-actions:test", at: new Date(CLOCK).toISOString(),
       }, OPERATOR.privateKey));
     });
+    const { holdWriterInventory: _inventory, ...withoutInventory } = IDENTITY;
+    await expect(archiveStudioProduction(runtime(db, withoutInventory), address, OWNER)).rejects.toMatchObject({ code: "not_ready" });
     expect(await archiveStudioProduction(runtime(db), address, OWNER)).toEqual({ changed: true });
     expect(await restoreStudioProduction(runtime(db), address, OWNER)).toEqual({ changed: true });
   });

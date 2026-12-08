@@ -3,7 +3,7 @@ import { runProofAgent } from "../proof/agent.ts";
 import { consentOverJsonRoute } from "../proof/consent.ts";
 import type { StudioLocalStack } from "../server/local-stack.ts";
 import { loopbackFetch, sessionChannel } from "./agent-support.ts";
-import { LITERAL_TEXT, readyProduction, requestChange, send, textOf, type Session } from "./integration-change-support.ts";
+import { LITERAL_NEW, LITERAL_TEXT, readyProduction, requestChange, send, textOf, type Session } from "./integration-change-support.ts";
 import type { SoftwareAuthenticator } from "./software-authenticator.ts";
 import type { StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import type { LoopbackResponse } from "./support.ts";
@@ -23,8 +23,8 @@ export interface PreparedShown {
 /** A SHA-256 digest that no view has, so a prepare with it is a stale viewing. */
 export const STALE_VIEW_DIGEST = `sha256:${"0".repeat(64)}`;
 
-/** The second change the binding-moved test makes: a literal replace of the figure the first change wrote. */
-export const SECOND_TEXT = 'Replace "95 percent" with "96 percent"';
+/** A second literal change against the text written by the first. */
+export const SECOND_TEXT = `Replace "${LITERAL_NEW}" with "Night reaches the harbor."`;
 
 /** Creates the production, requests and accepts the change, and has the proof agent assess the plan. Returns the id. */
 export async function acceptedProduction(stack: StudioLocalStack, session: Session, auth: SoftwareAuthenticator, createToken: string): Promise<string> {

@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "instrument": "board-index",
+  "medium": "image",
+  "controls": [
+    {
+      "id": "sample-pass",
+      "label": "A sample record passes",
+      "expect": "pass",
+      "input": {
+        "productionId": "f1-e01",
+        "shots": [],
+        "studies": []
+      },
+      "provenance": {
+        "class": "synthetic",
+        "sources": [
+          "contracts/studio/document-controls.schema.json"
+        ]
+      }
+    }
+  ]
+}

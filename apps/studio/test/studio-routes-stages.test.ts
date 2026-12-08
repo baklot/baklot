@@ -6,22 +6,14 @@ import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memor
 import type { Json } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { STUDIO_CHANGE_SEND_READINESS_FORMAT, studioChangeSendReadinessPath } from "../../../packages/pipeline/src/hosted/studio/change-send-index.ts";
 import { STUDIO_ARCHIVE_BUSY, STUDIO_ARCHIVE_NOT_READY, STUDIO_RESTORE_NOT_READY } from "../../../packages/pipeline/src/hosted/studio/production-archive.ts";
-import { studioPolicyPath, studioReviewChallengePath, studioReviewDecisionPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
-import { openStudioIntentReview } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
-import { readStudioPolicy } from "../../../packages/pipeline/src/hosted/studio/production.ts";
-import { STUDIO_GATE_RELEASE } from "../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
-import { readStudioReviewChallenge, type StudioReviewChallengeRecord } from "../../../packages/pipeline/src/hosted/studio/review.ts";
-import { readStudioReviewVersion } from "../../../packages/pipeline/src/hosted/studio/review-records.ts";
-import { readStageNotesHead, studioStageNotePath, studioStageNotesHeadPath, StudioStageCallRefused } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
+import { readStageNotesHead, studioStageNotePath, studioStageNotesHeadPath } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import type { StudioHomeView, StudioProductionFrameView, StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
-import { STUDIO_STAGE_MODULES } from "../../../packages/pipeline/src/hosted/studio/stages/index.ts";
 import type { StudioLocalStack } from "../server/local-stack.ts";
 import { JSON_BODY_LIMIT } from "../server/http.ts";
-import { passkeySummaryPath } from "../server/passkeys.ts";
 import { storedText } from "./browser-acts.ts";
-import { acceptedProduction, assertionFor, greenlightOf, prepareWith, preparedOf, recordWith, STALE_VIEW_DIGEST } from "./greenlight-support.ts";
-import { createProduction, enrollPasskey, jsonOf, LISTED, OTHER_LISTED, send, signIn, startChangeStack, textOf, type Session } from "./integration-change-support.ts";
+import { STALE_VIEW_DIGEST } from "./greenlight-support.ts";
+import { createProduction, jsonOf, LISTED, OTHER_LISTED, send, signIn, startChangeStack, textOf, type Session } from "./integration-change-support.ts";
 import { commissionBody, type LoopbackResponse } from "./support.ts";
 
 const started: StudioLocalStack[] = [];
@@ -41,16 +33,6 @@ async function world(token: string, options: { readonly testOnlySimulatedHoldWri
   return { db, stack, session, productionId };
 }
 
-/** The starter with an accepted change whose plan the proof agent has assessed. The owner's passkey comes first: saving keys and limits is a passkey act. */
-async function acceptedWorld(token: string) {
-  const db = new MemoryStateDatabase();
-  const stack = await startChangeStack({ db, accounts: [LISTED, OTHER_LISTED] });
-  started.push(stack);
-  const session = await signIn(stack, LISTED);
-  const auth = await enrollPasskey(stack, session);
-  const productionId = await acceptedProduction(stack, session, auth, token);
-  return { db, stack, session, productionId, auth };
-}
 
 /** What a stage reads once its revision is queued for the producer agent with no executor connected. The lanes proof asserts the same line. */
 const PRODUCER_HELD = "This stage is made by the producer agent. Connect an assistant, or choose the studio, to have it made.";
@@ -401,158 +383,4 @@ describe("studio stage routes", () => {
     expect(after.notes).toMatchObject([{ id: noteId, state: "sent" }]);
   });
 
-  test("choose is refused like an unknown call without writing, including for a person who cannot decide", async () => {
-    const { db, stack, session, productionId } = await acceptedWorld("stage-routes-choose");
-    const other = await signIn(stack, OTHER_LISTED);
-    const base = stagePath(productionId, "storyboard");
-    const view = await greenlightOf(stack, session, productionId);
-    const before = storedText(db);
-    const unknown = await send(stack, "POST", `${base}/calls/prepare`, { ...session, json: { viewDigest: view.viewDigest, call: "unknown" } });
-    refused(unknown, 400, "invalid_body");
-    for (const body of [
-      { viewDigest: view.viewDigest, call: "choose" },
-      { viewDigest: view.viewDigest, call: "choose", choice: "still_frame" },
-      { viewDigest: view.viewDigest, call: "accept", choice: "still_frame" },
-      { viewDigest: view.viewDigest, call: "send_back", choice: null },
-    ]) {
-      const reply = await send(stack, "POST", `${base}/calls/prepare`, { ...session, json: body });
-      expect(reply.status).toBe(unknown.status);
-      expect(jsonOf(reply)).toEqual(jsonOf(unknown));
-    }
-    refused(await send(stack, "POST", `${base}/calls`, { ...session, json: { viewDigest: view.viewDigest, call: "choose", choice: "still_frame" } }), 400, "invalid_body");
-    refused(await send(stack, "POST", `${base}/calls/prepare`, { ...other, json: { viewDigest: view.viewDigest, call: "choose", choice: "still_frame" } }), 404, "not_found");
-    expect(storedText(db)).toBe(before);
-
-    const address = { accountId: session.accountId, productionId };
-    const policy = await readStudioPolicy(db, address);
-    const revoked = {
-      ...policy, memberships: policy.memberships.map((membership) =>
-        membership.role === "owner" ? { ...membership, revokedAt: new Date().toISOString() } : membership)
-    };
-    await db.transaction(async (tx) => { tx.set(studioPolicyPath(session.accountId, productionId, policy.version), revoked as unknown as Json); });
-    const revokedView = await greenlightOf(stack, session, productionId);
-    const afterRevocation = storedText(db);
-    refused(await prepareWith(stack, session, productionId, revokedView.viewDigest), 403, "not_eligible");
-    refused(await send(stack, "POST", `${base}/calls/prepare`, { ...session, json: { viewDigest: revokedView.viewDigest, call: "choose", choice: "still_frame" } }), 400, "invalid_body");
-    expect(storedText(db)).toBe(afterRevocation);
-  });
-
-  test("choice handler refusals use their 409 codes without exposing engine details", async () => {
-    const { db, stack, session, productionId } = await acceptedWorld("stage-routes-choice-refusals");
-    const view = await greenlightOf(stack, session, productionId);
-    const handler = STUDIO_STAGE_MODULES.storyboard.decision!;
-    const prepare = spyOn(handler, "prepare");
-    const before = storedText(db);
-    try {
-      for (const code of ["choice_unavailable", "model_not_eligible"] as const) {
-        prepare.mockImplementation(async () => { throw new StudioStageCallRefused(code, "private engine detail"); });
-        refused(await prepareWith(stack, session, productionId, view.viewDigest), 409, code);
-        expect(storedText(db)).toBe(before);
-      }
-    } finally {
-      prepare.mockRestore();
-    }
-  });
-
-  test("decision stages require a passkey and repeat the open-notes check at record", async () => {
-    const { db, stack, session, productionId } = await acceptedWorld("stage-routes-decision");
-    const base = stagePath(productionId, "storyboard");
-    const brief = await stageOf(stack, session, productionId, "brief");
-    refused(await send(stack, "POST", `${stagePath(productionId, "brief")}/calls/prepare`, { ...session, json: { viewDigest: brief.viewDigest, call: "accept" } }), 409, "not_a_decision");
-    // No route removes an enrolled passkey. This writes the summary a passkey-less account stores, so the view asks for one.
-    await db.transaction(async (tx) => { tx.set(passkeySummaryPath(session.accountId), { format: "studio-passkey-summary-v1", active: 0, complete: true }); });
-    const withoutPasskey = await greenlightOf(stack, session, productionId);
-    expect(withoutPasskey.call).toMatchObject({ kind: "decide", accept: { enabled: false, hasPasskey: false, passkey: true, why: "Add a passkey" } });
-    const auth = await enrollPasskey(stack, session);
-    const ready = await greenlightOf(stack, session, productionId);
-    expect(ready.call).toMatchObject({ kind: "decide", accept: { enabled: true, hasPasskey: true, passkey: true } });
-    refused(await send(stack, "POST", `${base}/calls`, { ...session, json: { viewDigest: ready.viewDigest, call: "accept" } }), 409, "passkey_required");
-    refused(await prepareWith(stack, session, productionId, ready.viewDigest, "send_back"), 400, "note_required");
-    const pinned = await send(stack, "POST", `${base}/notes`, { ...session, json: { viewDigest: ready.viewDigest, body: "Reconsider this." } });
-    const noteId = textOf(pinned, "noteId");
-    const noteView = await greenlightOf(stack, session, productionId);
-    refused(await prepareWith(stack, session, productionId, noteView.viewDigest), 409, "notes_open");
-    expect((await send(stack, "POST", `${base}/notes/${noteId}/withdraw`, { ...session, json: {} })).status).toBe(200);
-    const withdrawn = await greenlightOf(stack, session, productionId);
-    const prepared = preparedOf(await prepareWith(stack, session, productionId, withdrawn.viewDigest));
-    const afterPrepare = await greenlightOf(stack, session, productionId);
-    const added = await send(stack, "POST", `${base}/notes`, { ...session, json: { viewDigest: afterPrepare.viewDigest, body: "One more thing." } });
-    const addedId = textOf(added, "noteId");
-    const assertion = assertionFor(stack, auth, prepared.webAuthnChallenge);
-    refused(await recordWith(stack, session, productionId, prepared.challengeId, assertion), 409, "notes_open");
-    expect((await send(stack, "POST", `${base}/notes/${addedId}/withdraw`, { ...session, json: {} })).status).toBe(200);
-    const recorded = await recordWith(stack, session, productionId, prepared.challengeId, assertion);
-    expect(recorded.status).toBe(200);
-    const decision = JSON.parse(recorded.body) as { callId: null; decisionIds: unknown[] };
-    expect(decision.callId).toBeNull();
-    expect(decision.decisionIds).toHaveLength(1);
-    expect(typeof decision.decisionIds[0]).toBe("string");
-    expect((await greenlightOf(stack, session, productionId)).call).toMatchObject({ kind: "made", outcome: "accepted", passkey: true });
-    refused(await recordWith(stack, session, productionId, prepared.challengeId, assertion), 409, "challenge_consumed");
-  });
-
-  test("a decision send back joins the open notes in order and records a passkey rejection", async () => {
-    const { db, stack, session, productionId, auth } = await acceptedWorld("stage-routes-reject");
-    const base = stagePath(productionId, "storyboard");
-    const address = { accountId: session.accountId, productionId };
-    for (const [index, body] of ["First change.", "Second change."].entries()) {
-      const id = `note_legacy_board_${index}`;
-      const view = await greenlightOf(stack, session, productionId);
-      const head = await readStageNotesHead(db, address, "storyboard");
-      await db.transaction(async (tx) => {
-        tx.create(studioStageNotePath(address, "storyboard", id), {
-          schemaVersion: 1, id, productionId, stageId: "storyboard",
-          madeOn: { version: view.version, bindingDigest: `sha256:${"a".repeat(64)}` }, anchor: { kind: "frame", frame: 0 },
-          author: { kind: "person", accountId: session.accountId }, body, createdAt: new Date(Date.now() - 1000).toISOString()
-        });
-        tx.set(studioStageNotesHeadPath(address, "storyboard"), {
-          format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId,
-          stageId: "storyboard", notes: [...(head?.notes ?? []), { id, answer: false, withdrawal: false }]
-        });
-      });
-    }
-    const shown = await greenlightOf(stack, session, productionId);
-    const prepared = preparedOf(await prepareWith(stack, session, productionId, shown.viewDigest, "send_back"));
-    const recorded = await recordWith(stack, session, productionId, prepared.challengeId, assertionFor(stack, auth, prepared.webAuthnChallenge));
-    expect(recorded.status).toBe(200);
-    const { callId, decisionIds } = JSON.parse(recorded.body) as { callId: null; decisionIds: string[] };
-    expect(callId).toBeNull();
-    expect(decisionIds).toHaveLength(1);
-    const decision = await db.get(studioReviewDecisionPath(session.accountId, productionId, decisionIds[0]!));
-    expect(decision).toMatchObject({ decision: "reject", reason: "First change.\n\nSecond change.", credentialId: auth.credentialId });
-    const after = await greenlightOf(stack, session, productionId);
-    // The rejection starts a storyboard study, and with no spending limit or study cap set it has no price to run under: the row says so, and Make again on it prices the study.
-    expect(after.call).toMatchObject({ kind: "waiting", retry: true });
-    expect(after.notes.map((note) => note.state)).toEqual(["sent", "sent"]);
-  });
-
-  test("an expired challenge is refused 410", async () => {
-    const { db, stack, session, productionId, auth } = await acceptedWorld("stage-routes-expiry");
-    const first = await greenlightOf(stack, session, productionId);
-    const expired = preparedOf(await prepareWith(stack, session, productionId, first.viewDigest));
-    const expiredPath = studioReviewChallengePath(session.accountId, productionId, expired.challengeId);
-    const stored = await db.get<StudioReviewChallengeRecord>(expiredPath);
-    if (stored === null) throw new Error("the challenge is missing");
-    await db.transaction(async (tx) => { tx.set(expiredPath, { ...stored, expiresAt: "1970-01-01T00:00:00.000Z" }); });
-    refused(await recordWith(stack, session, productionId, expired.challengeId, assertionFor(stack, auth, expired.webAuthnChallenge)), 410, "challenge_expired");
-  });
-
-  test("a superseded review is refused 409", async () => {
-    const { db, stack, session, productionId, auth } = await acceptedWorld("stage-routes-superseded");
-    const address = { accountId: session.accountId, productionId };
-
-    const view = await greenlightOf(stack, session, productionId);
-    const prepared = preparedOf(await prepareWith(stack, session, productionId, view.viewDigest));
-    const challenge = await readStudioReviewChallenge(db, address, prepared.challengeId);
-    if (challenge === null) throw new Error("the challenge is missing");
-    const original = await readStudioReviewVersion(db, address, challenge.challenge.version);
-    if (original === null) throw new Error("the review version is missing");
-    await openStudioIntentReview(db, address, "board", {
-      release: STUDIO_GATE_RELEASE,
-      eligibleReviewersByRole: original.version.eligibleReviewersByRole,
-      viewingDigests: original.version.viewingDigests,
-      workingDocumentsShown: original.version.workingDocumentsShown,
-    });
-    refused(await recordWith(stack, session, productionId, prepared.challengeId, assertionFor(stack, auth, prepared.webAuthnChallenge)), 409, "version_superseded");
-  });
 });

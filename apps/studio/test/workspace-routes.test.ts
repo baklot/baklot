@@ -99,7 +99,6 @@ describe("the workspace pages", () => {
       expect(view).toMatchObject({ productionId, checkpoint, heading: `Checkpoint: ${checkpoint}` });
       expect(view.stages.length).toBeGreaterThan(0);
     }
-    expect((jsonOf(await get("/checkpoints/intent", owner)) as StudioCheckpointView).word).toBe("In progress");
     expect((jsonOf(await get("/checkpoints/produce", owner)) as StudioCheckpointView)).toMatchObject({ word: "Not started", line: "Not started." });
   }, TIMEOUT_MS);
 

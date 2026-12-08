@@ -33,7 +33,7 @@ const person = { kind: "person", accountId } as const;
 const at = "2026-11-15T10:00:00.000Z";
 const now = Date.UTC(2026, 10, 16, 12);
 const clock = () => now;
-const model = "eleven_v3";
+const model = "eleven_v4";
 const own = { kind: "project", projectId: "own" } as const;
 const production = { kind: "production", productionId } as const;
 const verifier: StudioAssertionVerifier = {

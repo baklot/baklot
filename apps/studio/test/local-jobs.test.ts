@@ -1,8 +1,11 @@
 import { describe, expect, spyOn, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import { createCloudRunJobDispatcher } from "../../../packages/bridge/src/cloud-run-job.ts";
 import type { StudioAgentLaunchPermit } from "../../../packages/pipeline/src/hosted/studio/agent-ports.ts";
 import { readDeployedJobConfig } from "../server/config.ts";
+import { STUDIO_APP_DEPS_PARITY, STUDIO_INTENDED_DIFFERENCES, STUDIO_JOB_PORTS, STUDIO_LOCAL_OPTIONS, STUDIO_PROCESS_ENV_UNUSED, STUDIO_WORK_OPTIONS_PARITY, STUDIO_WORK_RUNTIME_PARITY } from "../server/composition.ts";
 import { readEditorialContinuationSettings, readStudioEditorialAssemblyUrl } from "../server/editorial-job.ts";
 import { localEditorialInjection, localJobEnv, localWorkDispatcher, type LocalWorkDispatcher } from "../server/local-jobs.ts";
 import { startStudioLocalStack } from "../server/local-stack.ts";
@@ -88,6 +91,37 @@ describe("the local job environment", () => {
     }
   });
 
+  test("composition inventory includes each configured work-job service", () => {
+    const env = localJobEnv({ deps: testDeps({ mail: { from: "a@example.com", apiKey: "k" } }) }, "studio-work");
+    const ports = studioWorkJobPorts(readDeployedJobConfig(env));
+    for (const [port, dependency] of [["work", "workDispatcher"], ["media", "media"], ["delivery", "delivery"], ["editorial", "editorial"], ["mail", "mail"]] as const) {
+      expect(ports[port]).toBe(true);
+      expect(STUDIO_JOB_PORTS["studio-work"]).toContain(dependency);
+    }
+  });
+
+  test("missing hold writer inventory does not prevent job configuration", () => {
+    const env = localJobEnv({ deps: testDeps() }, "studio-work");
+    delete env.STUDIO_HOLD_WRITER_INVENTORY;
+    expect(readDeployedJobConfig(env).holdWriterInventory).toBeUndefined();
+    expect(studioWorkJobPorts(readDeployedJobConfig(env)).delivery).toBe(true);
+  });
+
+
+  test("composition explanations cite existing engine sources", () => {
+    const parity = [STUDIO_APP_DEPS_PARITY, STUDIO_WORK_OPTIONS_PARITY, STUDIO_WORK_RUNTIME_PARITY];
+    const reasons = parity.flatMap((table) => Object.values(table).flatMap((row) => "reason" in row ? [row.reason] : []));
+    reasons.push(...Object.values(STUDIO_LOCAL_OPTIONS).map((row) => row.reason), ...STUDIO_INTENDED_DIFFERENCES.map((row) => row.reason));
+    for (const rows of Object.values(STUDIO_PROCESS_ENV_UNUSED)) reasons.push(...Object.values(rows));
+    for (const reason of reasons) {
+      const citations = [...reason.matchAll(/((?:apps|packages)\/[\w./-]+?\.ts)\b(?::(\d+)(?:-(\d+))?)?/g)];
+      expect(citations.length, reason).toBeGreaterThan(0);
+      for (const [, path, first, last] of citations) {
+        const count = readFileSync(resolve(import.meta.dir, "../../..", path!), "utf8").split("\n").length;
+        if (first !== undefined) expect(Number(first) >= 1 && Number(last ?? first) <= count, reason).toBe(true);
+      }
+    }
+  });
   test("carries the mail group exactly when the stack has mail", () => {
     expect(studioWorkJobPorts(readDeployedJobConfig(localJobEnv({ deps: testDeps() }, "studio-work"))).mail).toBe(false);
     expect(studioWorkJobPorts(readDeployedJobConfig(localJobEnv({ deps: testDeps({ mail: { from: "a@example.com", apiKey: "k" } }) }, "studio-work"))).mail).toBe(true);

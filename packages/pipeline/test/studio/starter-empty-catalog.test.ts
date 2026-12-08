@@ -4,7 +4,7 @@ import { resolve } from "node:path";
 import { defaultClassRoutingRecords } from "../../../core/src/default-class-routing.ts";
 import { STUDIO_KINDS } from "../../../core/src/kinds-of-work.ts";
 import { OPERATION_CLASS_IDS } from "../../../core/src/operation-classes.ts";
-import { PROVIDER_RECORDS } from "../../../core/src/provider-records.ts";
+import { loadStudioPack } from "../../src/hosted/studio/pack/load.ts";
 import { PROVIDER_STANDING, studioRouteHoldOf } from "../../../../apps/studio/server/route-holds.ts";
 import { studioReferenceQuotes } from "../../../../apps/studio/server/reference-quotes.ts";
 import { testDeps } from "../../../../apps/studio/test/support.ts";
@@ -57,10 +57,11 @@ test("the capability matrix offers nothing and the coverage reports no kind of w
   const db = new MemoryStateDatabase();
   const options = { use: "commercial" as const, now, holdOf: studioRouteHoldOf, standingOf: PROVIDER_STANDING, quotes: studioReferenceQuotes(testDeps({ clock: { now: () => now } }), account), catalog };
   const matrix = await studioCapabilityMatrix(db, account, options);
-  expect(matrix.rows.map((row) => row.provider)).toEqual(Object.keys(PROVIDER_RECORDS));
+  expect(matrix.rows.map((row) => row.provider)).toEqual(Object.keys(loadStudioPack().code.providerData.records));
   for (const row of matrix.rows) for (const cell of row.cells) expect(cell.state).toBe("not_offered");
   const coverage = await studioCoverage(db, account, { ...options, matrix });
   expect(coverage.headline).toBe(`This studio can make 0 of ${STUDIO_KINDS.length} kinds of work.`);
+  expect(coverage.kinds.every((kind) => kind.state === "not_offered" && !kind.ready && kind.reason.includes("no provider offers it"))).toBe(true);
 });
 
 test("the price index lists no offer and picks nothing for any kind of work", async () => {

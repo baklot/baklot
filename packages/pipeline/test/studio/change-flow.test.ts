@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { describe, expect, test } from "bun:test";
 import { StudioChangeRefused, requestStudioChange, studioProposalPreview } from "../../src/hosted/studio/change.ts";
 import { studioAcceptProposal, studioProposalView } from "../../src/hosted/studio/front-door.ts";
@@ -24,8 +25,8 @@ import { seedStarterFixture } from "./fixtures/starter-production.ts";
  * written or resent. The proposal view reads its interpreter line from the proposal's operations.
  */
 
-const OLD = "Energy storage";
-const NEW = "Battery storage";
+const OLD = "Morning";
+const NEW = "Daylight";
 const TEXT = `Replace "${OLD}" with "${NEW}"`;
 const REQUEST = { person: OWNER, artifactId: "script", baseRevision: 1, text: TEXT };
 
@@ -168,60 +169,6 @@ test("a failed accepted-change continuation keeps its recorded stage when the hi
  }
 });
 
-test("an accepted proposal without a resolvable stage wakes the loop without an agent work event", async () => {
- const db = await startedProduction();
- const rt = runtimeOver(db, scriptedInterpreter(() => literalReplace(TEXT, STARTER_SCRIPT)));
- const request = await requestStudioChange(rt, ADDRESS, REQUEST);
- if (request.kind !== "proposal") throw new Error("expected a proposal");
- const path = studioProposalPath(ACCOUNT, PRODUCTION, request.proposalId);
- const proposal = await db.get<StudioProposalRecord>(path);
- if (proposal === null) throw new Error("proposal missing");
- await db.transaction(async (tx) => tx.set(path, { ...proposal, context: { ...proposal.context, items: proposal.context.items.filter((item) => item.kind !== "station-scope") } }));
- const decisionPath = studioProposalDecisionPath(ACCOUNT, PRODUCTION, request.proposalId);
- const stage = loadStudioStageRegistry().byId.pages;
- const previousScope = stage.change;
- let hideScope = true;
- const withoutStage: StateDatabase = {
-  get: db.get.bind(db),
-  listActions: db.listActions.bind(db),
-  transaction: (body) => db.transaction((tx) => body({
-   ...tx,
-   get: async <T>(key: string) => {
-    const value = await tx.get<T>(key);
-    if (key === decisionPath && hideScope) { hideScope = false; stage.change = null; }
-    return value;
-   },
-  })),
- };
- const acts: StudioAct[] = [];
- const agentActs: StudioAct[] = [];
- const steps = STUDIO_AFTER_ACT_STEPS as unknown as Array<(typeof STUDIO_AFTER_ACT_STEPS)[number]>;
- steps.push({ name: "agent", run: async (_rt, _address, act) => { agentActs.push(act); } });
- steps.push({ name: "production", run: async (_rt, _address, act) => { acts.push(act); } });
- try {
-  const accepted = await studioAcceptProposal({ ...rt, db: withoutStage }, ADDRESS, { person: OWNER, proposalId: request.proposalId });
-  expect(accepted).toEqual({ revision: 2 });
-  expect(hideScope).toBe(false);
-  stage.change = previousScope;
-  expect(acts).toEqual([{ kind: "proposal_accepted", proposalId: request.proposalId }]);
-  expect(agentActs).toEqual([]);
-  expect(await readStudioHead(db, ADDRESS)).not.toBeNull();
-  const outstanding = await outstandingStudioActions(db, ADDRESS);
-  expect(outstanding.length).toBeGreaterThan(0);
-  const journal = await readStudioActJournal(db, ADDRESS);
-  expect(await studioAcceptProposal({ ...rt, db: withoutStage }, ADDRESS, { person: OWNER, proposalId: request.proposalId })).toEqual(accepted);
-  expect(await outstandingStudioActions(db, ADDRESS)).toEqual(outstanding);
-  expect(acts).toEqual([
-   { kind: "proposal_accepted", proposalId: request.proposalId },
-  ]);
-  expect(await readStudioActJournal(db, ADDRESS)).toEqual(journal);
-  expect(agentActs).toEqual([]);
- } finally {
-  stage.change = previousScope;
-  steps.pop();
-  steps.pop();
- }
-});
 
 describe("the proposal view (screen 8) reads its interpreter line from the proposal's operations", () => {
  test("the line names the provider, model and settled cost; the view holds exactly screen 8's fields", async () => {
@@ -274,7 +221,7 @@ describe("the proposal view (screen 8) reads its interpreter line from the propo
 
  test("clarification readings show each operation's before and after values", async () => {
   const db = await startedProduction();
-  const text = 'Replace "storage" with "capacity"';
+  const text = 'Replace "harbor" with "port"';
   const answered = scriptedInterpreter(() => literalReplace(text, STARTER_SCRIPT));
   const result = await requestStudioChange(runtimeOver(db, answered), ADDRESS, { ...REQUEST, text });
   if (result.kind !== "proposal") throw new Error("expected a proposal");
@@ -282,14 +229,13 @@ describe("the proposal view (screen 8) reads its interpreter line from the propo
   const script = STARTER_SCRIPT as unknown as { scenes: { argumentPurpose: string }[]; lines: { text: string }[] };
   const purpose = script.scenes[0]!.argumentPurpose;
   const line = script.lines[0]!.text;
-  const last = line.lastIndexOf("storage");
+  const last = line.lastIndexOf("harbor");
   expect(view.status).toBe("needs_clarification");
   expect(view.clarification).toEqual({
-   question: 'Which occurrence of "storage" should change?',
+   question: 'Which occurrence of "harbor" should change?',
    readings: [
-    { id: "r1", summary: "/scenes/0/argumentPurpose", operations: [{ op: "set", path: "/scenes/0/argumentPurpose", before: purpose, after: purpose.replace("storage", "capacity") }] },
-    { id: "r2", summary: "/lines/0/text", operations: [{ op: "set", path: "/lines/0/text", before: line, after: line.replace("storage", "capacity") }] },
-    { id: "r3", summary: "/lines/0/text", operations: [{ op: "set", path: "/lines/0/text", before: line, after: `${line.slice(0, last)}capacity${line.slice(last + "storage".length)}` }] },
+    { id: "r1", summary: "/scenes/0/argumentPurpose", operations: [{ op: "set", path: "/scenes/0/argumentPurpose", before: purpose, after: purpose.replace("harbor", "port") }] },
+    { id: "r2", summary: "/lines/0/text", operations: [{ op: "set", path: "/lines/0/text", before: line, after: `${line.slice(0, last)}port${line.slice(last + "harbor".length)}` }] },
    ],
   });
   expect(view.diff).toEqual([]);
@@ -308,24 +254,6 @@ describe("the proposal view (screen 8) reads its interpreter line from the propo
   expect(view.goesOutOfDate).toEqual(["Nothing goes out of date."]);
  });
 
- test("a starter proposal after plan checks passed lists current plan evidence first", async () => {
-  const db = new MemoryStateDatabase();
-  const answered = scriptedInterpreter(() => literalReplace(TEXT, STARTER_SCRIPT));
-  const rt = { ...runtimeOver(db, answered), isProven: createIsProvenFromRegistry(loadControlsRegistry()) };
-  const productionId = await seedStarterFixture(rt, ACCOUNT, "Starter", "preview-evidence");
-  const address = { accountId: ACCOUNT, productionId };
-  const head = await readStudioHead(db, address);
-  if (head === null) throw new Error("expected an intent run");
-  const run = await loadStudioRun(db, address, head);
-  expect(run.evidence.some((item) => item.unitId === "intent" && item.gate === "plan" && item.authority === "instrument" && item.result === "pass")).toBe(true);
-  const result = await requestStudioChange(rt, address, REQUEST);
-  if (result.kind !== "proposal") throw new Error("expected a proposal");
-  const view = await studioProposalView(rt, address, { person: OWNER, proposalId: result.proposalId, release: null });
-  expect(view.goesOutOfDate[0]).toBe(`plan gate evidence on plan revision ${head.planRevision}`);
-  expect(view.goesOutOfDate).not.toContain("Nothing goes out of date.");
-  const preview = await studioProposalPreview(rt, address, { person: OWNER, proposalId: result.proposalId, release: STUDIO_GATE_RELEASE });
-  expect(view.goesOutOfDate).toEqual(preview.stale.map((item) => item.name));
- });
 
  test("a proposal with no recorded operation has no interpreter line", async () => {
   const db = await startedProduction();

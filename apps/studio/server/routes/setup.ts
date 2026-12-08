@@ -1,5 +1,6 @@
+import { loadStudioPack } from "../../../../packages/pipeline/src/hosted/studio/pack/load.ts";
 import { STUDIO_KEY_PROVIDERS } from "../../../../packages/core/src/provider-endpoints.ts";
-import { PROVIDER_RECORDS } from "../../../../packages/core/src/provider-records.ts";
+
 import { studioSetupSkip, studioSetupView, type StudioReferencePrice } from "../../../../packages/pipeline/src/hosted/studio/provider-setup.ts";
 import { studioUseFromQuery, type StudioUse } from "../../../../packages/pipeline/src/hosted/studio/provider-use.ts";
 import { loadProviderCatalog } from "../../../../packages/pipeline/src/hosted/provider-catalog.ts";
@@ -43,7 +44,7 @@ export function setupRoutes(deps: StudioServerDeps, options: { readonly priceOf?
     const accountId = await owner(ctx, true);
     const use = useOf(ctx);
     const body = ctx.readJson();
-    if (typeof body !== "object" || body === null || Array.isArray(body) || Object.keys(body).some((key) => key !== "provider" && key !== "skipped") || !("provider" in body) || typeof body.provider !== "string" || !("skipped" in body) || typeof body.skipped !== "boolean" || !Object.hasOwn(PROVIDER_RECORDS, body.provider) || !STUDIO_KEY_PROVIDERS.includes(body.provider)) throw new HttpError(400, "invalid_payload");
+    if (typeof body !== "object" || body === null || Array.isArray(body) || Object.keys(body).some((key) => key !== "provider" && key !== "skipped") || !("provider" in body) || typeof body.provider !== "string" || !("skipped" in body) || typeof body.skipped !== "boolean" || !Object.hasOwn(loadStudioPack().code.providerData.records, body.provider) || !STUDIO_KEY_PROVIDERS.includes(body.provider)) throw new HttpError(400, "invalid_payload");
     await studioSetupSkip(deps.db, accountId, body.provider, body.skipped);
     ctx.json(200, await view(accountId, use));
    },

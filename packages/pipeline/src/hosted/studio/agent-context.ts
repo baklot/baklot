@@ -498,7 +498,7 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
     for (const node of nodes) for (const input of studioBoundInputs(view.state, node)) {
       const parsed = parseStudioSelector(input.selector);
       if (parsed.series) { gateSeriesSelectors.add(input.selector); continue; }
-      if (!Object.hasOwn(STUDIO_DEPENDENCY_GRAPH.artifactTypes, parsed.type)) continue;
+      if (!Object.hasOwn(STUDIO_DEPENDENCY_GRAPH().artifactTypes, parsed.type)) continue;
       const resolved = resolveStudioSelector(view.state, input.selector, unit.params);
       if ("unavailable" in resolved) fail(`gate input is unavailable: ${resolved.unavailable}`);
       for (const entry of resolved.entries) {
@@ -523,10 +523,10 @@ export async function assembleAgentContext(rt: StudioRuntime, address: StudioAdd
 
   const seriesSelectors = new Set(gateSeriesSelectors);
   for (const artifact of selected) {
-    const entry = Object.entries(STUDIO_DEPENDENCY_GRAPH.artifactTypes).find(([id]) => id === artifact.type)?.[1];
+    const entry = Object.entries(STUDIO_DEPENDENCY_GRAPH().artifactTypes).find(([id]) => id === artifact.type)?.[1];
     for (const input of entry?.inputs ?? []) if (input.selector.startsWith("series:")) seriesSelectors.add(input.selector);
   }
-  for (const node of STUDIO_DEPENDENCY_GRAPH.evidence) {
+  for (const node of STUDIO_DEPENDENCY_GRAPH().evidence) {
     if (node.station === work.stageId) for (const input of node.inputs) if (input.selector.startsWith("series:")) seriesSelectors.add(input.selector);
   }
   const series = view.state.series;

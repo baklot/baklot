@@ -1,3 +1,4 @@
+import { loadStudioPack } from "../../../src/hosted/studio/pack/load.ts";
 import { createHash } from "node:crypto";
 import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
 import type { ChangeRequest } from "../../../../core/src/studio/change-proposal.ts";
@@ -135,7 +136,7 @@ function fetchOf(fakes: Fakes, provider: string) {
 }
 
 function textFactsOf(provider: string, model: string) {
-  const result = lookupTextModelFacts(provider as TextProvider, model);
+  const result = lookupTextModelFacts(provider as TextProvider, model, loadStudioPack().code.providerData.text);
   if (!result.ok) throw new Error(result.reason);
   return result.facts;
 }
@@ -144,7 +145,7 @@ function textFactsOf(provider: string, model: string) {
 export function providerPort(fakes: Fakes, log: CountLog): StudioTextPort {
   return {
     factsOf(provider, model) {
-      const result = lookupTextModelFacts(provider as TextProvider, model);
+      const result = lookupTextModelFacts(provider as TextProvider, model, loadStudioPack().code.providerData.text);
       return result.ok ? result.facts : null;
     },
     prepare(model: ModelRef, request: InterpretationWireRequest): PreparedInterpretationCall {

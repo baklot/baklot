@@ -29,8 +29,10 @@ function sourceFile(path: string): ts.SourceFile {
   return ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, true, /\.(?:tsx|jsx)$/.test(path) ? ts.ScriptKind.TSX : ts.ScriptKind.TS);
 }
 function resolveImport(origin: string, specifier: string): string | null {
-  if (!specifier.startsWith(".")) return null;
-  const target = resolve(dirname(origin), specifier);
+  const target = specifier.startsWith("@baklot/")
+    ? resolve(ROOT, "packages", specifier.slice("@baklot/".length))
+    : specifier.startsWith(".") ? resolve(dirname(origin), specifier) : null;
+  if (target === null) return null;
   const sourceStem = /\.(?:mjs|cjs|js)$/.test(target) ? target.slice(0, -extname(target).length) : target;
   for (const candidate of [target, ...[".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs"].map((extension) => sourceStem + extension), ...["index.ts", "index.tsx", "index.js"].map((name) => join(target, name))]) {
     if (SOURCE_EXTENSIONS.has(extname(candidate)) && existsSync(candidate)) return candidate;
@@ -237,8 +239,8 @@ const ALLOWED: Readonly<Record<string, number>> = {
   "packages/bridge/src/inspection/index.ts#run": 1,
   "packages/bridge/src/inspection/transcribe.ts#runTranscribeTool": 1,
   "packages/bridge/inspection-worker/decode.ts#runBinary": 1,
+  "packages/bridge/render-worker/execute.ts#runFinishTool": 1,
   // Canary entry points generate synthetic media with a fixed /usr/bin/ffmpeg.
-  "packages/bridge/inspection-worker/isolation-canary.ts#run": 1,
   "packages/bridge/assembly-worker/assembly-canary.ts#run": 1,
   // These are the sandbox launcher and its fixed-command confinement canary.
   "packages/bridge/src/sandbox-launch.ts#deployedLauncherRefusal": 1,
@@ -329,7 +331,7 @@ describe("worker process source boundary", () => {
         if (ts.isImportDeclaration(node) && !node.importClause?.isTypeOnly && ts.isStringLiteral(node.moduleSpecifier)) specifier = node.moduleSpecifier.text;
         else if (ts.isExportDeclaration(node) && !node.isTypeOnly && node.moduleSpecifier && ts.isStringLiteral(node.moduleSpecifier)) specifier = node.moduleSpecifier.text;
         else if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword || (ts.isIdentifier(node.expression) && node.expression.text === "require")) && node.arguments[0] && ts.isStringLiteral(node.arguments[0])) specifier = node.arguments[0].text;
-        if (specifier && !specifier.startsWith(".") && !builtins.has(specifier)) {
+        if (specifier && !specifier.startsWith(".") && !specifier.startsWith("@baklot/") && !builtins.has(specifier)) {
           const parts = specifier.split("/");
           imported.add(specifier.startsWith("@") ? parts.slice(0, 2).join("/") : parts[0]!);
         }
@@ -504,10 +506,9 @@ describe("worker process source boundary", () => {
     }
   });
   test("canary entry points choose their ffmpeg themselves", () => {
-    for (const file of ["packages/bridge/inspection-worker/isolation-canary.ts", "packages/bridge/assembly-worker/assembly-canary.ts"]) {
-      const source = moduleSource(file);
-      if (starts(source.fileName).some((site) => site.functionName === "run")) assertLiteralCallers(source, "run", ["/usr/bin/ffmpeg"], file.includes("inspection-worker") ? 3 : 2);
-    }
+    const file = "packages/bridge/assembly-worker/assembly-canary.ts";
+    const source = moduleSource(file);
+    if (starts(source.fileName).some((site) => site.functionName === "run")) assertLiteralCallers(source, "run", ["/usr/bin/ffmpeg"], 2);
   });
   test("launcher readiness uses fixed scripts and a separately passed nonce", () => {
     const source = moduleSource("packages/bridge/src/sandbox-launch.ts");
@@ -582,42 +583,6 @@ describe("worker process source boundary", () => {
       '`BACKLOT_CONTROLS_DIR=${process.env.BACKLOT_CONTROLS_DIR}`',
     ]);
     expect(launcher.text).toContain('Object.freeze({ PATH: "/usr/bin:/bin" })');
-  });
-  test("worker gate constructors do not take executable paths from requests", () => {
-    const decoder = moduleSource("packages/bridge/inspection-worker/decode.ts");
-    const gates = moduleSource("packages/bridge/inspection-worker/shot-gates.ts");
-    const constructors: ts.NewExpression[] = [];
-    for (const source of [decoder, gates]) {
-      const visit = (node: ts.Node) => {
-        if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "FfprobeTechnicalGate") constructors.push(node);
-        ts.forEachChild(node, visit);
-      };
-      visit(source);
-    }
-    expect(constructors).toHaveLength(3);
-    for (const ctor of constructors) { expect(ctor.arguments).toHaveLength(1); expect(objectFields(ctor.arguments?.[0])).toEqual(["resolvePath"]); }
-    const camera = calls(gates, (call) => ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === "inspect" && ts.isNewExpression(call.expression.expression) && call.expression.expression.expression.getText() === "CameraStabilityGate");
-    expect(camera).toHaveLength(1);
-    const invocation = camera[0]!;
-    expect(invocation.arguments).toHaveLength(1);
-    const construction = (invocation.expression as ts.PropertyAccessExpression).expression as ts.NewExpression;
-    expect(construction.arguments?.[0]?.getText(gates).replace(/\s+/g, "")).toBe('{ffmpegPath:"/usr/bin/ffmpeg"}');
-    const technical = moduleSource("packages/gates/src/technical.ts");
-    const selectors = calls(technical, (call) => ts.isIdentifier(call.expression) && call.expression.text === "findExecutable");
-    expect(selectors.map((call) => call.arguments[1]?.getText(technical))).toEqual(['"ffprobe"', '"ffmpeg"']);
-    expect(functionDeclaration(technical, "findExecutable").body!.getText(technical)).toContain("/opt/homebrew/bin/${defaultName}");
-    for (const [file, helper] of [["motion-presence.ts", "measureMotion"], ["shot-continuity.ts", "motionAnalysis"]] as const) {
-      const source = moduleSource(`packages/gates/src/${file}`);
-      const inspectCalls = calls(source, (call) => ts.isIdentifier(call.expression) && call.expression.text === helper && containingFunction(call) === "inspect");
-      expect(inspectCalls).toHaveLength(1);
-      expect(inspectCalls[0]!.arguments.map((arg) => arg.getText(source))).toEqual(["videoPath"]);
-      expect(functionDeclaration(source, "resolveFfmpeg").body!.getText(source)).toContain('["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "ffmpeg"]');
-    }
-    for (const name of ["MotionPresenceGate", "ShotContinuityGate"]) {
-      const found = calls(gates, (call) => ts.isPropertyAccessExpression(call.expression) && call.expression.name.text === "inspect" && ts.isNewExpression(call.expression.expression) && call.expression.expression.expression.getText() === name);
-      expect(found).toHaveLength(1);
-      expect(found[0]!.arguments.map((arg) => arg.getText(gates))).toEqual(["path"]);
-    }
   });
   test("assembly starts are declared commands, and the bundle child is the one process start left", () => {
     // CARRY 150 and 153: the probes, stitch, conform, loudness and film look each run a declared assembly command.

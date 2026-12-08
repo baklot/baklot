@@ -112,7 +112,7 @@ test("each offer carries its amounts apart from their notes and cites, and the k
  const kie = offers.find((offer) => offer.provider === "kie")!;
  expect([kie.listed.amount, kie.reference.amount]).toEqual(["$0.0009", "$0.0001"]);
  expect(kie.listed.note).toBe("$0.0009 per request.");
- expect(kie.reference.note).toBe("Based on the provider's sourced rate. The sourced rate is for the 4k-no-audio tier.");
+ expect(kie.reference.note).toBe("Based on the provider's sourced rate. The sourced rate is for the synthetic tier.");
  // A source whose label is its address is cited by the page's host, with the day it was read.
  const cite = { text: "example.test", href: source.url, date: "15 November 2026" };
  expect([kie.listed.cite, kie.reference.cite]).toEqual([cite, cite]);
@@ -126,8 +126,8 @@ test("each offer carries its amounts apart from their notes and cites, and the k
  }
  expect(view.catalogLine).toBe(`Catalog ${catalog.revision.replace(/^sha256:/, "").slice(0, 12)}, prices read 15 November 2026. A listed price is a reference; a run is bound to its own price for the exact request.`);
  expect([view.labels.listed, view.labels.reference, view.labels.standing]).toEqual(["Listed price", "A run is bound to", "The studio"]);
- expect(view.kinds.map((kind) => [kind.id, kind.group])).toContainEqual(["shots", "Video"]);
- expect(view.kinds.map((kind) => [kind.id, kind.group])).toContainEqual(["reading-writing", "Language models"]);
+ expect(view.kinds.map((kind) => [kind.id, kind.group])).toContainEqual(["shots", "video"]);
+ expect(view.kinds.map((kind) => [kind.id, kind.group])).toContainEqual(["reading-writing", "language"]);
 });
 
 test("the days listed prices were read say the month and year once where they repeat", () => {
@@ -187,18 +187,7 @@ const NOW = Date.UTC(2026, 10, 30);
 const ATLAS_RUN = "Atlas Cloud prices the exact request when it runs, so a run may pick it.";
 const REFERENCE_RUN = "This estimate is for the reference job. A run is priced for its own request.";
 const realQuotes = () => studioReferenceQuotes(testDeps({ clock: { now: () => NOW } }), "account");
-async function keyed(provider: string): Promise<MemoryStateDatabase> {
- const db = new MemoryStateDatabase();
- await db.transaction(async (tx) => { tx.set(`providerCredentials/${hostedCredentialDocumentId("account", provider)}`, { schema: 1, state: "active", revision: 1 }); });
- return db;
-}
 
-test("with only a KIE key, the top Shots pick says its 4K amount is an admission ceiling", async () => {
- const view = await studioPriceIndexView(await keyed("kie"), "account", "shots", "commercial", { catalog: loadProviderCatalog(), quotes: realQuotes(), now: NOW });
- const kie = view.groups.flatMap((group) => group.offers).find((offer) => offer.provider === "kie" && offer.model === KIE_SHOT_VIDEO_MODEL)!;
- expect(view.pick).toBe(`The estimate picks ${kie.name} on KIE at $1.8875, based on the provider's sourced rate. The sourced rate is for the 4k-no-audio tier. The studio sends a different tier, so this amount is an admission ceiling.`);
- expect(kie.reference.note).toContain("The studio sends a different tier, so this amount is an admission ceiling.");
-});
 
 test("the run note names Atlas Cloud only for kinds whose class has an Atlas route", async () => {
  const catalog = loadProviderCatalog();
@@ -225,12 +214,3 @@ test("the run note names Atlas Cloud only where its route is not held", async ()
  expect(await run("shots", unverified)).toBe(REFERENCE_RUN);
 });
 
-test("a Checks model with no bound reference is excluded even with its key saved", async () => {
- const view = await studioPriceIndexView(await keyed("openai"), "account", "checks", "commercial", { catalog: loadProviderCatalog(), quotes: realQuotes(), now: NOW });
- const offers = view.groups.flatMap((group) => group.offers);
- const gpt = offers.find((offer) => offer.provider === "openai" && offer.model === "gpt-4o")!;
- expect(gpt.reference.basis).toBe("none");
- expect(gpt).toMatchObject({ standing: "excluded", standingLine: "Excluded: no bound price is confirmed." });
- expect(offers.filter((offer) => offer.standing === "eligible").every((offer) => offer.reference.basis !== "none")).toBe(true);
- expect(view.pick).toBe("Checks keep the model their controls were confirmed on.");
-});

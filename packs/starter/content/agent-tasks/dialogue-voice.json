@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "stage": "dialogue-voice",
+  "make": {
+    "role": "voice-director",
+    "returns": "document",
+    "targets": [
+      "voice-direction"
+    ],
+    "task": "Complete the delivery notes stage using its inputs and stated requirements.",
+    "maxOutputTokens": 2048,
+    "enabled": true,
+    "gate": false
+  },
+  "revise": null,
+  "reads": [
+    {
+      "role": "voice-director",
+      "medium": "text",
+      "task": "Review the delivery notes stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}

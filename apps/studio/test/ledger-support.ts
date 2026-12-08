@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { fundBudget } from "../../../packages/pipeline/test/studio/funding.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository } from "../../../packages/pipeline/src/hosted/operation-state.ts";
 import { hostedActionPath, hostedProductionPath, type Action, type Lease, type Production, type StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
-import { PROVIDER_RECORDS } from "../../../packages/core/src/provider-records.ts";
+import { loadStudioPack } from "../../../packages/pipeline/src/hosted/studio/pack/load.ts";
 import { studioRouteFor } from "../../../packages/core/src/provider-endpoints.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath, type OwnedArtifact } from "../../../packages/pipeline/src/hosted/artifact-registry-v2.ts";
 import { loadProviderCatalog } from "../../../packages/pipeline/src/hosted/provider-catalog.ts";
@@ -64,12 +64,12 @@ export async function addGeneratedRevision(
  const address = { accountId, productionId };
  const catalog = loadProviderCatalog();
  const entry = catalog.forClass("board-study").find((candidate) => {
-  const name = PROVIDER_RECORDS[candidate.provider]?.name;
+  const name = loadStudioPack().code.providerData.records[candidate.provider]?.name;
   return name !== undefined && name !== candidate.provider && candidate.name !== candidate.model
    && studioRouteFor(candidate.provider, "board-study") !== null;
  });
  if (entry === undefined) throw new Error("catalog has no routed board-study with distinct display names");
- const state = await loadStudioBindingState(db, address, STUDIO_GATE_RELEASE);
+ const state = await loadStudioBindingState(db, address, STUDIO_GATE_RELEASE());
  const binding = studioArtifactInputDigest(state, "board");
  if (!binding.ok) throw new Error(`board inputs unavailable: ${binding.reasons.join("; ")}`);
  const current = await readStudioArtifact(db, { ...address, artifactId: "board" });
@@ -88,5 +88,5 @@ export async function addGeneratedRevision(
    parametersDigest: studioDigest({ parameters: identity }), promptDigest: studioDigest({ prompt: identity }), catalogRevision: catalog.revision,
   },
  }, { clock: () => now });
- return { stageId: "storyboard", provider: entry.provider, model: entry.model, providerName: PROVIDER_RECORDS[entry.provider]!.name, modelName: entry.name };
+ return { stageId: "storyboard", provider: entry.provider, model: entry.model, providerName: loadStudioPack().code.providerData.records[entry.provider]!.name, modelName: entry.name };
 }

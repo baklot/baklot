@@ -76,7 +76,7 @@ export interface PackageInspectionResult {
  readonly failures: readonly string[];
  readonly manifest?: Record<string, unknown>;
 }
-export type ShotDeterministicGate = "technical" | "motion_presence" | "shot_continuity" | "camera_stability";
+export type ShotDeterministicGate = string;
 export interface ShotGateMeasurement {
  readonly sourceDigest: ArtifactDigest;
  readonly controlDigest: string;
@@ -84,9 +84,7 @@ export interface ShotGateMeasurement {
  readonly reviewStrip: { readonly digest: ArtifactDigest; readonly frames: readonly number[]; readonly columns: number; readonly rows: number; readonly cellWidth: number; readonly cellHeight: number };
  readonly controlResults: readonly { gate: ShotDeterministicGate; controlId: string; clipDigest: string; expected: "pass" | "fail"; report: Record<string, unknown> }[];
  readonly technical: TechnicalReport;
- readonly motion_presence: Record<string, unknown>;
- readonly shot_continuity: Record<string, unknown>;
- readonly camera_stability: Record<string, unknown>;
+ readonly [gate: string]: unknown;
 }
 export interface TimelineExpectedOutcome {
  readonly kind: "rendered";

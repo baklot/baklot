@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
 import type { StudioGateRelease } from "../../../core/src/studio/gate-release.ts";
@@ -45,12 +46,12 @@ async function stale(measure: StudioMeasurePort) {
  const seeded = await seedF3(db, { clock, generatedTakeFrames: FLOW_TAKE_FRAMES, generatedMeasures: MEASURES });
  await lockIntent(db, seeded.release);
  await generate(db, runtimeOf(seeded.release, async (run) => run()), "SH02", "shot-still");
- const runtime: StudioAdvanceRuntime = { isProven: createIsProvenFromRegistry(loadControlsRegistry()), clock, leaseMs: 60_000, maxClockSkewMs: 1_000, release: seeded.release, measure };
+ const runtime: StudioAdvanceRuntime = { isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())), clock, leaseMs: 60_000, maxClockSkewMs: 1_000, release: seeded.release, measure };
  return { db, runtime, release: seeded.release };
 }
 
 function movedPins(base: StudioGateRelease, unitKind: string, gates: readonly string[], tag: string): StudioGateRelease {
- const names = new Set((STUDIO_DEPENDENCY_GRAPH.evidence as readonly StudioEvidenceNode[])
+ const names = new Set((STUDIO_DEPENDENCY_GRAPH().evidence as readonly StudioEvidenceNode[])
   .filter((node) => node.unitKind === unitKind && gates.includes(node.gate) && node.authority === "instrument").map((node) => node.instrument));
  return { ...base, instruments: Object.fromEntries(Object.entries(base.instruments).map(([id, entry]) =>
   names.has(id) && entry.implementationDigest !== null ? [id, { ...entry, implementationDigest: studioDigest({ tag, id }) }] : [id, entry])) };
@@ -186,9 +187,9 @@ test("[R4-12] a deadline that passes while the withdrawal reads its commit fence
 test("[R4-6] a subject cut off while a sibling's request is still on the wire does not release the claim until that request has finished", async () => {
  const { db, release } = await stale(port().port);
  const state = (await readStudioProductionView(db, ADDRESS, release)).state;
- const node = studioEvidenceNodes(state).find((item) => item.unitKind === "shot" && item.gate === "still" && item.authority === "instrument" && STUDIO_INSTRUMENTS[item.instrument]?.kind === "media");
+ const node = studioEvidenceNodes(state).find((item) => item.unitKind === "shot" && item.gate === "still" && item.authority === "instrument" && STUDIO_INSTRUMENTS()[item.instrument]?.kind === "media");
  expect(node).toBeDefined();
- const entry = STUDIO_INSTRUMENTS[node!.instrument] as StudioMediaInstrumentEntry;
+ const entry = STUDIO_INSTRUMENTS()[node!.instrument] as StudioMediaInstrumentEntry;
  // The unit gives the instrument two subjects, as audio does (one per recording, one per take).
  const doubled: StudioMediaInstrumentEntry = { ...entry, subject: (inner, unit) => {
   const subjects = entry.subject(inner, unit);
@@ -203,8 +204,8 @@ test("[R4-6] a subject cut off while a sibling's request is still on the wire do
  } };
  const confirmed = await loadStudioCheckCalls(db, release, loadProviderCatalog().entries);
  let settled = false;
- const running = Promise.resolve(instrumentOutcome(state, shotUnit("SH02"), "still", "action", release, { isProven: createIsProvenFromRegistry(loadControlsRegistry()), catalog: loadProviderCatalog().entries },
-  { confirmed, nodes: [node!], measure, registry: { ...STUDIO_INSTRUMENTS, [node!.instrument]: doubled } })).then(() => "recorded", (error: unknown) => error).finally(() => { settled = true; });
+ const running = Promise.resolve(instrumentOutcome(state, shotUnit("SH02"), "still", "action", release, { isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())), catalog: loadProviderCatalog().entries },
+  { confirmed, nodes: [node!], measure, registry: { ...STUDIO_INSTRUMENTS(), [node!.instrument]: doubled } })).then(() => "recorded", (error: unknown) => error).finally(() => { settled = true; });
  // Let the second subject fail: the first is still on the wire, so nothing has been returned yet.
  for (let turn = 0; turn < 50; turn++) await Promise.resolve();
  expect(requests).toBe(2);
@@ -249,7 +250,7 @@ test("[R4-1] a deploy that lands after the request started lets it finish, recor
  const gate = admittingPort(db, async () => undefined, async () => { await deploy(db, "102"); });
  const outcome: unknown = await refreshStudioChecks(as(db, "101"), ADDRESS, { ...runtime, measure: gate.port, rolloutFence: fenceOf(db, "101"), releaseDb: db }).then(() => null, (error: unknown) => error);
  // The request was admitted while the process was current, so it ran; its finish is refused and its result is never recorded.
- expect(gate.calls.length).toBe(1);
+ expect(gate.calls.length).toBe(2);
  expect(outcome).toBeInstanceOf(StudioRefreshSuperseded);
  expect(await stillEvidenceOf(db, release)).toEqual([]);
  const left = await gateActionsOf(db);

@@ -12,5 +12,8 @@
     "catalog/catalog-lock.json",
     "catalog/catalog/**",
     "content/**"
-  ]
+  ],
+  "instruments": {
+    "basic-plan-schema": { "module": "checks/plan-schema.ts" }
+  }
 }

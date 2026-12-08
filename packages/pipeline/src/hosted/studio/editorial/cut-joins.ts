@@ -4,7 +4,7 @@ import type { SoundEdit } from "../../../../../core/src/studio/documents/sound-e
 import type { Timeline } from "../../../../../core/src/studio/documents/timeline.ts";
 import { studioRenderableJoin, studioTransitionOverlap, type StudioRenderableJoin } from "../../../../../core/src/studio/joins.ts";
 import { studioDigest, type StudioBindingState } from "../contract.ts";
-import { checkJoinSoundTiming, JOIN_TIMING_TOLERANCE_FRAMES } from "../instruments/join-sound-timing.ts";
+import { loadStudioPack } from "../pack/load.ts";
 import { studioJoinRepairs } from "../joins/applicability.ts";
 import { studioJoinLines, studioJoinsOf, studioLegacyContractWithoutOverlap, type StudioJoin } from "../joins/joins.ts";
 import { clipCutSound } from "./cut-model.ts";
@@ -126,8 +126,9 @@ export function studioCutJoinFindings(input: {
       const span = placement.kind === "score" || placement.kind === "bed" ? clipped(placement) : null;
       return span === null ? [] : [{ start: span.start, end: span.start + span.duration }];
     });
-    const result = checkJoinSoundTiming({
-      unit: "frames", rate: timeline.fps, tolerance: JOIN_TIMING_TOLERANCE_FRAMES, bed,
+    const timing = loadStudioPack().code.hooks.joinSoundTiming;
+    const result = timing.check({
+      unit: "frames", rate: timeline.fps, tolerance: timing.toleranceFrames, bed,
       joins: [{
         from: join.from, to: join.to, at, relation: join.audioRelation, overlap: join.overlapFrames ?? 0,
         before: beforeSpan === null ? null : { lineId: lines.before!.id, end: beforeSpan.start + beforeSpan.duration },

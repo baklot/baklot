@@ -18,6 +18,7 @@ export interface StudioCommandWorkspace {
   /** The worker binds input names to authorized stored digests and local copies. */
   readonly resolveInput: (name: string) => Promise<StudioCommandInput | null>;
   readonly deadlineMs?: number;
+  readonly reviewedScripts?: readonly string[];
 }
 export type StudioCommandInput = { readonly path: string; readonly digest: string; readonly mediaType?: string } | { readonly sequence: readonly { readonly path: string; readonly digest: string; readonly mediaType?: string }[] };
 export interface StudioCommandResult {
@@ -42,14 +43,23 @@ const PRODUCTION_GRAPHS: Readonly<Record<string, true>> = {
 function safeFilter(command: string, name: string, value: string): boolean {
   if (command.startsWith("master-")) {
     if (name === "gain-filter") {
-      const match = /^volume=(-?\d+(?:\.\d+)?)dB$/.exec(value);
-      return match !== null && Math.abs(Number(match[1])) <= 100;
+      const match = /^(?:atrim=end_sample=([1-9]\d*),)?volume=(-?\d+(?:\.\d+)?)dB$/.exec(value);
+      return match !== null && (match[1] === undefined || Number.isSafeInteger(Number(match[1]))) && Math.abs(Number(match[2])) <= 100;
     }
     if (name === "picture-filter" && command === "master-picture") {
       const match = /^scale=([1-9]\d{0,3}):([1-9]\d{0,3}):flags=lanczos,format=yuv420p$/.exec(value);
       return match !== null && Number(match[1]) <= 8192 && Number(match[2]) <= 8192;
     }
     return false;
+  }
+  if (command === "loudness" || command === "loudness-range") {
+    if (name !== "graph") return false;
+    const trim = "(?:atrim=end_sample=([1-9]\\d*),)?";
+    const expression = command === "loudness"
+      ? `^\\[0:a:0\\]asplit=2\\[count_in\\]\\[loud_in\\];\\[count_in\\]astats=measure_perchannel=none:measure_overall=Number_of_samples\\[count\\];\\[loud_in\\]${trim}ebur128=peak=true\\[loud\\]$`
+      : `^\\[0:a:0\\]${trim}apad=pad_dur=1\\.5,ebur128$`;
+    const match = new RegExp(expression).exec(value);
+    return match !== null && (match[1] === undefined || Number.isSafeInteger(Number(match[1])));
   }
   if (command === "review-audio-concat") {
     const match = /concat=n=([1-9]\d*):v=0:a=1\[out\]$/.exec(value);
@@ -271,7 +281,7 @@ export async function buildToolCommand(registry: StudioToolRegistry, toolId: str
   const references = validateStudioToolCommandReferences({ schemaVersion: 1, lane: "job", commands: [declared] }, [tool]);
   if (!references.valid) throw new Error(`invalid tool command: ${JSON.stringify(references.failures)}`);
   const command = references.value.commands[0]!;
-  validateStudioCommandSafety(command);
+  validateStudioCommandSafety(command, workspace.reviewedScripts);
   const internalTurntable = toolId === "ffmpeg" && commandId === "encode-turntable";
   const markRaster = toolId === "imagemagick" && (commandId === "shared-mark-raster" || commandId === "mark-raster-transparent");
   if (internalTurntable && !internalTurntableWorkspaces.has(workspace)) throw new Error("turntable encoding is internal only");

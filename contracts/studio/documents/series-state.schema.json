@@ -1,0 +1,328 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/documents/series-state.schema.json",
+  "title": "Series state",
+  "description": "What carries from one episode to the next (station 03 section 11; 02 section 3.4). One of two arms: a series-scope bible holding the fixed and progression vocabulary (0009 section 1), or an episode state that names its episode number, its inheritance, and the progression element it adds (0009 section 3).",
+  "x-finding": [
+    {
+      "ref": "stations/03-world-people-constitution.md, section 11 field 2",
+      "status": "closed_by_schema",
+      "note": "The spec leaves the series-state shape to writing the schema: the two arms, the scope discriminator, and the state and element descriptions carried from the series bible are the answer."
+    },
+    {
+      "ref": "stations/03-world-people-constitution.md, section 11 field 9; 15-open-findings S-1, S-2, S-5",
+      "status": "open",
+      "note": "A dependency on a prior episode in another production has no status reason, so the held and stale states of an inheritance have no code yet."
+    }
+  ],
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "scope", "seriesId", "elements"],
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "scope": { "const": "series" },
+        "seriesId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+        "elements": {
+          "type": "array",
+          "description": "The series bible's fixed and progression elements. Keys are unique across elements; each progression element is added by exactly one episode state (0009 section 3), a cross-item invariant the zod mirror checks.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["key", "role", "description"],
+            "properties": {
+              "key": {
+                "type": "string",
+                "pattern": "^[a-z]+:[a-z0-9][a-z0-9-]*$",
+                "description": "A namespaced element key such as el:gate. It cannot be a localId, because localId forbids the colon."
+              },
+              "role": { "enum": ["fixed", "progression"] },
+              "description": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+              "text": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString",
+                "description": "The plate text, when the element carries one. Absent when the element carries no text."
+              }
+            }
+          }
+        },
+        "intro": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "title",
+            "compositionId",
+            "durationFrames",
+            "fps",
+            "fixedDescription",
+            "progressionDescription",
+            "hintSlots",
+            "episodePlate",
+            "marks",
+            "music"
+          ],
+          "properties": {
+            "title": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            "compositionId": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            "durationFrames": {
+              "type": "integer",
+              "minimum": 120,
+              "maximum": 9007199254740991
+            },
+            "fps": {
+              "const": 30
+            },
+            "fixedDescription": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            "progressionDescription": {
+              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+            },
+            "hintSlots": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "id",
+                  "kind",
+                  "description"
+                ],
+                "properties": {
+                  "id": {
+                    "type": "string",
+                    "pattern": "^slot:[a-z0-9-]+$"
+                  },
+                  "kind": {
+                    "enum": [
+                      "text",
+                      "mark"
+                    ]
+                  },
+                  "maxChars": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 80
+                  },
+                  "description": {
+                    "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+                  }
+                }
+              }
+            },
+            "episodePlate": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "format"
+              ],
+              "properties": {
+                "format": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+                }
+              },
+              "description": "The format contains no placeholders other than {number} and {title}; the mirror checks this."
+            },
+            "marks": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "key",
+                  "standsFor",
+                  "description"
+                ],
+                "properties": {
+                  "key": {
+                    "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+                  },
+                  "standsFor": {
+                    "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+                  },
+                  "description": {
+                    "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+                  }
+                }
+              }
+            },
+            "music": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "brief"
+              ],
+              "properties": {
+                "brief": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+                }
+              }
+            }
+          },
+          "description": "Hint slot ids and mark keys are unique; the mirror checks both."
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "scope", "seriesId", "episodeNumber", "inheritance", "adds", "description"],
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "scope": { "const": "episode" },
+        "seriesId": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+        "episodeNumber": {
+          "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/positiveInteger",
+          "description": "The episode's number in the series. Episode 1 is the only episode whose inheritance may be genesis."
+        },
+        "inheritance": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind"],
+              "properties": { "kind": { "const": "genesis" } }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["kind", "digest"],
+              "properties": {
+                "kind": { "const": "locked" },
+                "digest": {
+                  "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/digest",
+                  "description": "The digest of the prior episode's locked state. The episodic package computes it with computeStateDigest (packages/episodic/src/digest.ts:38), which studio code may not import. The studio holds the prior episode's lock as the revision digest of series:series-state/<n-1>, which is studioDigest of its content."
+                }
+              }
+            }
+          ],
+          "x-finding": {
+            "ref": "stations/03-world-people-constitution.md, section 11 field 2",
+            "status": "closed_by_schema",
+            "note": "Episode 1 inherits the genesis state, whose digest is computed from a story bible that no manifest holds, so its inheritance is a genesis marker and not a digest; every later episode inherits a locked digest."
+          }
+        },
+        "adds": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "description": "The progression element this episode adds, by key. Each element is added exactly once (0009 section 3).",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z]+:[a-z0-9][a-z0-9-]*$"
+          }
+        },
+        "description": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString" },
+        "intro": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "shotIds",
+            "hints"
+          ],
+          "properties": {
+            "shotIds": {
+              "type": "array",
+              "items": {
+                "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+              },
+              "minItems": 1
+            },
+            "hints": {
+              "type": "array",
+              "items": {
+                "oneOf": [
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "slot",
+                      "kind",
+                      "text",
+                      "tracesTo"
+                    ],
+                    "properties": {
+                      "slot": {
+                        "type": "string",
+                        "pattern": "^slot:[a-z0-9-]+$"
+                      },
+                      "kind": {
+                        "const": "text"
+                      },
+                      "text": {
+                        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+                      },
+                      "tracesTo": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "beatIds"
+                        ],
+                        "properties": {
+                          "beatIds": {
+                            "type": "array",
+                            "items": {
+                              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "slot",
+                      "kind",
+                      "mark",
+                      "tracesTo"
+                    ],
+                    "properties": {
+                      "slot": {
+                        "type": "string",
+                        "pattern": "^slot:[a-z0-9-]+$"
+                      },
+                      "kind": {
+                        "const": "mark"
+                      },
+                      "mark": {
+                        "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonEmptyString"
+                      },
+                      "tracesTo": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "beatIds",
+                          "shotIds"
+                        ],
+                        "properties": {
+                          "beatIds": {
+                            "type": "array",
+                            "items": {
+                              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+                            }
+                          },
+                          "shotIds": {
+                            "type": "array",
+                            "items": {
+                              "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/localId"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

@@ -16,6 +16,7 @@ import { KIE_SHOT_VIDEO_MODEL, kieRequestShape } from "../../../core/src/kie-req
 import { oxenRequestShape, oxenResolutionOf } from "../../../core/src/oxen-request-shape.ts";
 import { studioShotExtraField } from "../../../core/src/studio-generation-fields.ts";
 import { operationTransportDigest, type OperationTransport } from "../../../pipeline/src/hosted/operation-state.ts";
+import { loadStudioPack } from "../../../pipeline/src/hosted/studio/pack/load.ts";
 import type {
   StudioGenerationRequest,
   StudioMediaTransport,
@@ -36,7 +37,7 @@ import {
   type PreparedProviderRequest,
 } from "../../../providers/src/kie.ts";
 import { OXEN_POLL_ENDPOINT, OXEN_VIDEO_ENDPOINT } from "../../../providers/src/oxen-client.ts";
-import { OXEN_VIDEO_MODELS, OxenVideoGenerator, type PreparedOxenRequest } from "../../../providers/src/oxen-video.ts";
+import { OxenVideoGenerator, type PreparedOxenRequest } from "../../../providers/src/oxen-video.ts";
 import { responseContainsCredential } from "../../../core/src/secret-scan.ts";
 
 /** The one KIE model with a sourced first-frame fact (kie.json, kling-3.0/video). Its first frame is `image_urls[0]`. */
@@ -90,7 +91,7 @@ type PollOutcome =
 export function startFramePlacement(provider: string, model: string): string | null {
   if (provider === "kie" && model === KIE_START_FRAME_MODEL) return "image_urls";
   if (provider === "atlasCloud" && model === ATLAS_KLING_IMAGE) return "image";
-  if (provider === "oxen" && (OXEN_VIDEO_MODELS as readonly string[]).includes(model)) return "input_image";
+  if (provider === "oxen" && loadStudioPack().code.providerData.oxen.some((fact) => fact.id === model)) return "input_image";
   return null;
 }
 
@@ -102,7 +103,7 @@ export function createStudioVideoTransport(options: StudioVideoTransportOptions)
         const offer = { model: request.model, operationClass: request.operationClass };
         const shape = request.provider === "kie" ? kieRequestShape(offer, request)
           : request.provider === "atlasCloud" ? atlasRequestShape(offer, request)
-          : oxenRequestShape(offer, request);
+          : oxenRequestShape(offer, request, loadStudioPack().code.providerData.oxen);
         if (!shape.usable) throw new StudioVideoRefused(`${request.provider} cannot prepare this take: ${shape.reason}`);
       }
       const published = await options.publishStartFrame(startFrame);
@@ -186,6 +187,7 @@ export async function reconcileOxenOperation(context: OxenReconcileContext): Pro
     return response;
   };
   const generator = new OxenVideoGenerator({
+    facts: loadStudioPack().code.providerData.oxen,
     apiKey: context.apiKey, targetRepo: context.targetRepo,
     ...(context.targetNamespace === undefined ? {} : { targetNamespace: context.targetNamespace }), fetchFn,
   });
@@ -244,8 +246,9 @@ async function prepareVideo(request: StudioGenerationRequest, startFrame: Studio
   }
   const oxen = options.oxen;
   if (oxen === undefined) throw new StudioVideoRefused("oxen has no configuration in this video transport");
-  const resolution = oxenResolutionOf(request.model, request.height);
+  const resolution = oxenResolutionOf(request.model, request.height, loadStudioPack().code.providerData.oxen);
   const generator = new OxenVideoGenerator({
+    facts: loadStudioPack().code.providerData.oxen,
     credentialMode: "prepare",
     resolveAssetUrl,
     targetRepo: oxen.targetRepo,
@@ -324,6 +327,7 @@ async function sendVideo(handle: VideoHandle, context: StudioSendContext, option
       const oxen = options.oxen;
       if (oxen === undefined) throw new StudioVideoRefused("oxen has no configuration in this video transport");
       const generator = new OxenVideoGenerator({
+        facts: loadStudioPack().code.providerData.oxen,
         credentialMode: "hosted",
         apiKey: context.apiKey,
         operation: hostedOperation(context),
@@ -391,6 +395,7 @@ async function pollVideo(context: StudioSendContext & { readonly providerJobId: 
     if (context.operation.providerJobId !== context.providerJobId) throw new StudioVideoRefused("the poll does not match the acknowledged generation");
     const tap = evidenceTap(oxen.fetch, /\/api\/ai\/queue\//, context.apiKey);
     const generator = new OxenVideoGenerator({
+      facts: loadStudioPack().code.providerData.oxen,
       credentialMode: "hosted",
       apiKey: context.apiKey,
       operation: hostedOperation(context),

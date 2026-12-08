@@ -70,8 +70,10 @@ describe("ProviderRegistry", () => {
     expect(registry.hasMusicModel("meta/musicgen")).toBe(true);
 
     // Review models
-    expect(registry.hasReviewModel("twelvelabs-pegasus")).toBe(true);
-    expect(registry.hasReviewModel("pegasus-1.5")).toBe(true);
+    // The synthetic pack has no TwelveLabs policy, so it must not advertise that route.
+    expect(registry.hasReviewModel("twelvelabs-pegasus")).toBe(false);
+    expect(registry.hasReviewModel("pegasus-1.5")).toBe(false);
+    expect(() => registry.getReviewGate("twelvelabs-pegasus")).toThrow(ModelUnavailableError);
     expect(registry.hasReviewModel("gemini-2.5-flash")).toBe(true);
     expect(registry.hasReviewModel("gemini-1.5-pro")).toBe(true);
     expect(registry.hasReviewModel("fixture-review")).toBe(true);
@@ -122,7 +124,7 @@ describe("ProviderRegistry", () => {
     expect(runwayVid.id).toBe("runway-video");
 
     const defaultReview = registry.getReviewGate();
-    expect(defaultReview.id).toBe("twelvelabs-pegasus");
+    expect(defaultReview.id).toBe("fixture-review");
 
     const geminiReview = registry.getReviewGate("gemini-2.5-flash");
     expect(geminiReview.id).toBe("gemini-review");
@@ -222,7 +224,7 @@ describe("ProviderRegistry", () => {
     expect(videoProviders.map((p) => p.id)).toContain("runway-video");
 
     const reviewProviders = registry.listProviders("review");
-    expect(reviewProviders.map((p) => p.id)).toContain("twelvelabs-pegasus");
+    expect(reviewProviders.map((p) => p.id)).not.toContain("twelvelabs-pegasus");
     expect(reviewProviders.map((p) => p.id)).toContain("gemini-review");
     expect(reviewProviders.map((p) => p.id)).toContain("fixture-review");
 

@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { validateStudioGatePack } from "../../packages/pipeline/src/hosted/studio/pack/api.ts";
+import { validateStudioPackMetadata } from "../../packages/pipeline/src/hosted/studio/pack/api.ts";
 import { composeStudioGraph } from "../../packages/pipeline/src/hosted/studio/pack/graph-compose.ts";
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -48,7 +48,7 @@ export function renderPackLink(packDir: string, output: string): string {
  const manifest = readJson(resolve(root, "pack.json"));
  const release = readJson(resolve(root, "release.json"));
  // The link generator does not execute pack code. The engine validates the real registry when it loads the link.
- validateStudioGatePack({ manifest, release, code: { instruments: {} } });
+ validateStudioPackMetadata({ manifest, release }, root);
  composeStudioGraph(readJson(resolve(root, "content/evidence.json")));
  const prefix = packSpecifiers(root, destination);
  return [

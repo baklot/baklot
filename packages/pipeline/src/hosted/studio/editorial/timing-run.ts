@@ -23,7 +23,7 @@ export async function recordTimingSheet(rt: StudioRuntime, address: StudioAddres
   }
   const registry = loadStudioTechniqueRegistry();
   const technique = registry.byId["time-cut-to-narration"];
-  const digest = (STUDIO_TECHNIQUE_IMPLEMENTATION_DIGESTS as Readonly<Record<string, string | undefined>>)["time-cut-to-narration"];
+  const digest = (STUDIO_TECHNIQUE_IMPLEMENTATION_DIGESTS() as Readonly<Record<string, string | undefined>>)["time-cut-to-narration"];
   if (!technique?.implementation || !digest) throw new Error("the narration timing technique is not registered");
   const path = studioTechniqueRunPath(address, runId);
   const fence = await studioArtifactFence(rt.db, address);

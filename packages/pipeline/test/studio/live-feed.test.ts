@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
@@ -561,7 +562,7 @@ describe("what a person is told of the log", () => {
 });
 
 describe("a call recorded by the engine", () => {
-  const viewOptions: StudioStageViewOptions = { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: false, timeZone: "UTC" };
+  const viewOptions: StudioStageViewOptions = { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: false, timeZone: "UTC" };
 
   test("is one entry for the stage it was made on, and the act journal written with it is bookkeeping that tells no one anything", async () => {
     const db = new MemoryStateDatabase();
@@ -571,7 +572,7 @@ describe("a call recorded by the engine", () => {
     await seedStudioStarter(db, where, owner, { clock });
     await ensureStudioTitle(db, where, "A production");
     const rt = {
-      db: live, agentReadiness: fixedAgentReadiness(), interpreter: null, isProven: createIsProvenFromRegistry(loadControlsRegistry()),
+      db: live, agentReadiness: fixedAgentReadiness(), interpreter: null, isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())),
       clock, leaseMs: 60_000, maxClockSkewMs: 1_000,
     } as StudioRuntime;
     const view = await readStudioStageCallView(rt, where, owner, "brief", viewOptions);

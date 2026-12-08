@@ -229,5 +229,5 @@ function viewDigestOf(body: Record<string, unknown>): string {
 /** The stage view options the stage page read its digest with (routes/stages.ts), so the same view digests the same. */
 async function optionsOf(rt: StudioRuntime, accountId: string, timeZone: string): Promise<StudioStageViewOptions> {
   const [agentGrants, passkey] = await Promise.all([listAgentGrants({ db: rt.db }, accountId), hasStudioPasskey(rt.db, accountId)]);
-  return { reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants }, hasPasskey: passkey !== false, timeZone };
+  return { reads: { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants }, hasPasskey: passkey !== false, timeZone };
 }

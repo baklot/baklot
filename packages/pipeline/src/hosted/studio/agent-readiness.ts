@@ -1,3 +1,4 @@
+import { loadStudioPack } from "./pack/load.ts";
 import { lookupTextModelFacts } from "../../../../providers/src/text-model-facts.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
 import { readStudioPolicy } from "./production.ts";
@@ -31,7 +32,7 @@ export function providersAgentReadinessOver(catalogOf: () => ProviderCatalog): S
       const entry = catalog.entry(provider, model);
       const fact = capability === null ? null : entry?.capabilities[capability];
       if (capability !== null && (fact === undefined || fact === null || !("value" in fact) || fact.value !== true)) return false;
-      const facts = lookupTextModelFacts(provider, model);
+      const facts = lookupTextModelFacts(provider, model, loadStudioPack().code.providerData.text);
       return facts.ok && quoteRefusal(facts.facts, new Date(now).toISOString().slice(0, 10), { outputCap: input.maxOutputTokens, modalities }) === null;
     });
     return eligible ? { state: "ready" } : { state: "held", reason: "route_unavailable", cause: "model_unavailable" };

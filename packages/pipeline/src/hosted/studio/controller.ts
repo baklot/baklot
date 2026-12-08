@@ -261,7 +261,7 @@ function stateWithEngine(production: Production, engine: Engine): Json {
 }
 
 function hasGraphInputs(type: string): boolean {
- const types = STUDIO_DEPENDENCY_GRAPH.artifactTypes as Readonly<Record<string, { readonly inputs: readonly unknown[] }>>;
+ const types = STUDIO_DEPENDENCY_GRAPH().artifactTypes as Readonly<Record<string, { readonly inputs: readonly unknown[] }>>;
  return Object.hasOwn(types, type) && types[type]!.inputs.length > 0;
 }
 
@@ -641,7 +641,7 @@ async function viewOf(db: StateDatabase, address: StudioAddress, initialState: S
   const project = (authority: StudioHumanAuthority) => run === null ? null : evaluateStudio({
    state, run, human: authority, policy: state.policy, pipeline: studioPipelineFor(state.medium ?? "picture"),
    productionId: address.productionId, confirmed, catalog, mediaOf: (current, unit, node) => {
-    const entry = STUDIO_INSTRUMENTS[node.instrument];
+    const entry = STUDIO_INSTRUMENTS()[node.instrument];
     if (entry !== undefined && entry.kind === "media") {
      try { return studioSubjectMedia({ state: current, unit, node, subjects: entry.subject(current, unit) }); }
      catch { return null; }
@@ -750,7 +750,7 @@ export async function enqueueStudioGateAction(db: StateDatabase, address: Studio
  const group = cost === undefined ? undefined : {
   cost, instruments: studioEvidenceNodes(view.state)
    .filter((node) => node.unitKind === unit.kind && node.gate === gate && node.authority === "instrument"
-    && studioInstrumentCost({ node, state: view.state, unit, release: options.release, registry: STUDIO_INSTRUMENTS }) === cost).map((node) => node.instrument)
+    && studioInstrumentCost({ node, state: view.state, unit, release: options.release, registry: STUDIO_INSTRUMENTS() }) === cost).map((node) => node.instrument)
  };
  if (group !== undefined && group.instruments.length === 0) reasons.push(`${cost} instrument group is empty`);
  const bound: StudioGateBindingResult = studioGateBinding(view.state, unit, gate, authority, group);

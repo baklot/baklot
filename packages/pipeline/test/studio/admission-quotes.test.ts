@@ -26,12 +26,12 @@ import { fundBudget } from "./funding.ts";
 
 /*
  * Selection over bounded quotes for the take models (E6, L45, correction 8). These run the selection the admission runs,
- * over the real catalog's entries for KIE, Oxen and Atlas Kling. Each quote is a test value of the kind a quote source
+ * over synthetic catalog entries for KIE, Oxen and Atlas. Each quote is a test value of the kind a quote source
  * returns; nothing here is a vendor price.
  */
 
 const KIE: ModelRef = { provider: "kie", model: "kling-3.0/video" };
-const OXEN: ModelRef = { provider: "oxen", model: "kling-video-v4-0-image-to-video" };
+const OXEN: ModelRef = { provider: "oxen", model: "wan-v3-0-video" };
 const ATLAS: ModelRef = { provider: "atlasCloud", model: "kwaivgi/kling-v3.0-pro/image-to-video" };
 const TAKE_MODELS: readonly ModelRef[] = [KIE, OXEN, ATLAS];
 const NOW_DATE = "2026-11-12";
@@ -39,7 +39,12 @@ const NOW_DATE = "2026-11-12";
 const catalog = loadProviderCatalog();
 
 function entriesOf(models: readonly ModelRef[]): CatalogEntry[] {
-  return models.flatMap((model) => catalog.entry(model.provider, model.model) ?? []);
+  return models.flatMap((model) => {
+    const entry = catalog.entry(model.provider, model.model);
+    if (entry === undefined) return [];
+    if (model.provider !== "atlasCloud") return [entry];
+    return [{ ...entry, limits: { ...entry.limits, durationSeconds: { value: { min: 3, max: 30 }, source: { kind: "measurement" as const, observedAt: "2026-01-01T00:00:00Z", title: "Synthetic test limits" } } } }];
+  });
 }
 
 function quoteOf(model: ModelRef, maximumMicroUsd: number, source: SelectionQuote["source"] = "provider_quote"): SelectionQuote {
@@ -76,7 +81,7 @@ describe("the take's selection over bounded quotes (L45)", () => {
     expect(chosen(pinned)).toBe("kie/kling-3.0/video");
   });
 
-  test("a 2 s take excludes Atlas Kling as limit_exceeded, because its sourced minimum is 3 s", () => {
+  test("a 2 s take excludes a model whose synthetic minimum is 3 s", () => {
     const result = selectProvider(takeInput({ duration: 2 }));
     const atlasRow = result.status === "refused" ? undefined : result.considered.find((row) => row.provider === "atlasCloud");
     expect(atlasRow?.excluded).toMatchObject({ step: 2, code: "limit_exceeded" });

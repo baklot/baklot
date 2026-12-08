@@ -169,7 +169,7 @@ describe("Spend authority", () => {
   });
 
   describe("paidFetch enforcement", () => {
-    it("outside a grant: throws IntentRequired naming the endpoint and ADR 0008", async () => {
+    it("outside a grant: throws IntentRequired naming the endpoint", async () => {
       enterSpendGrant(undefined);
       expect(currentSpendGrant()).toBeUndefined();
 
@@ -185,10 +185,7 @@ describe("Spend authority", () => {
       const err = caught as IntentRequired;
       expect(err.endpointId).toBe("kie.video");
       expect(err.message).toContain("kie.video");
-      expect(err.message).toContain("0008");
-      expect(err.message).toBe(
-        "Paid call to kie.video refused: no spend grant. Paid generation needs a greenlit intent lock (docs/decisions/0008)."
-      );
+      expect(err.message).toBe("Paid call to kie.video refused: no spend grant.");
     });
 
     it("refuses unknown endpoint id", async () => {
@@ -312,9 +309,8 @@ describe("Spend authority", () => {
           const spendErr = caught as SpendRefused;
           expect(spendErr.endpointId).toBe(ep.id);
           expect(spendErr.message).toContain(ep.id);
-          expect(spendErr.message).toContain("0010");
           expect(spendErr.message).toBe(
-            `Paid call to ${ep.id} refused under animatic-score grant: only atlas.audio is permitted (docs/decisions/0010).`,
+            `Paid call to ${ep.id} refused under animatic-score grant: only atlas.audio is permitted.`,
           );
         }
       });
@@ -358,9 +354,8 @@ describe("Spend authority", () => {
           const spendErr = caught as SpendRefused;
           expect(spendErr.endpointId).toBe(ep.id);
           expect(spendErr.message).toContain(ep.id);
-          expect(spendErr.message).toContain("0010");
           expect(spendErr.message).toBe(
-            `Paid call to ${ep.id} refused under animatic-narration grant: only atlas.audio is permitted (docs/decisions/0010).`,
+            `Paid call to ${ep.id} refused under animatic-narration grant: only atlas.audio is permitted.`,
           );
         }
       });

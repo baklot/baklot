@@ -91,7 +91,7 @@ async function context(w: World, stageId: keyof typeof STUDIO_AUDIO_STAGE_MODULE
   const snapshots = await loadStudioArtifacts(w.db, w.address, ["script", "recording-set", "recording", "source", "animatic"]);
   const binding = { productionId: w.address.productionId, medium: "audio", audioPlan: { ok: true, digest: digest("plan"), plan: audioPlan() }, artifacts: new Map(snapshots.map((item) => [item.artifactId, item])) } as unknown as StudioBindingState;
   return {
-    rt: w.rt, address: w.address, person: w.person, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] },
+    rt: w.rt, address: w.address, person: w.person, timeZone: "UTC", reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] },
     definition: loadStudioStageRegistry().byId[stageId], artifacts: stageId === "pages" ? [script] : [], primary: stageId === "pages" ? script : null,
     binding, placement: null, effective: null, madeBy: maker,
   };
@@ -175,7 +175,7 @@ describe("sound-only studio stage modules", () => {
     const state: StudioBindingState = {
       ...ctx.binding,
       policy: { ...base, gates: [...base.gates.filter((gate) => gate.station !== "intent"), ...STUDIO_AUDIO_INTENT_GATE_RECORDS] },
-      release: STUDIO_GATE_RELEASE,
+      release: STUDIO_GATE_RELEASE(),
     };
     const gate = studioGateBinding(state, INTENT_UNIT, "greenlight");
     const decision = studioDecisionBinding(state, "plan", { kind: "production" });

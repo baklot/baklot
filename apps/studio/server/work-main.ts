@@ -329,7 +329,7 @@ export function deployedAgentWorkOptions(): RunProductionWorkOptions {
   };
 }
 
-/** The job's task timeout (infra/studio/work-runner.tf): every store write the work makes runs inside one artifact scope that ends with it. */
+/** Every store write the work makes runs inside one artifact scope that ends with the task timeout. */
 const WORK_TASK_TIMEOUT_MS = 900_000;
 
 /** Validates the job configuration before opening the store or reading the vault key. */

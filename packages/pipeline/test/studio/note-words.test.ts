@@ -16,7 +16,7 @@ import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/ti
 import type { StudioStageModule } from "../../src/hosted/studio/stages/generic.ts";
 import { ADDRESS, OWNER, clock, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
 
-const options = { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
+const options = { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
 const still = { artifactId: "shot-still/SH001/v1", revision: 1, digest: studioDigest("still") };
 const source = (version: number): StudioReviewSource => ({
   schemaVersion: 1, productionId: ADDRESS.productionId, stageId: "pages", version, label: `Version ${version}`, title: "Script",
@@ -44,7 +44,7 @@ describe("note words in stage projections", () => {
       ["time", { kind: "time", ms: 61000 }, "1:01"],
       ["region", { kind: "region", frame: 0, x: 0.1, y: 0.2, width: 0.3, height: 0.4, artifact: still }, "Part of the still for SH001"],
       ["object", { kind: "object", objectId: "SH001", digest: still.digest }, "SH001"],
-      ["line", { kind: "line", artifactId: "script", revision: 1, path: "/lines/0/text", range: { from: 0, to: 6 } }, 'Line 1: "Energy"'],
+      ["line", { kind: "line", artifactId: "script", revision: 1, path: "/lines/0/text", range: { from: 0, to: 6 } }, 'Line 1: "Mornin"'],
       ["moment", { kind: "timeline", start: 15, duration: 1, rate: 30, track: null, trackLabel: null, item: null, itemLabel: null }, "00:00:00:15"],
       ["shot", { kind: "timeline", start: 0, duration: 30, rate: 30, track: "V1", trackLabel: "Picture", item: "SH001", itemLabel: "Shot one" }, "Shot one, picture, 00:00:00:00 to 00:00:00:29"],
     ];

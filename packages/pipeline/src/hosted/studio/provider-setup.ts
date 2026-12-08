@@ -1,8 +1,9 @@
-import { AFFILIATE_LINKS, type AffiliateLink } from "../../../../core/src/affiliate-links.ts";
+import { loadStudioPack } from "./pack/load.ts";
+import { type AffiliateLink } from "../../../../core/src/affiliate-links.ts";
 import { STUDIO_KINDS, type StudioKindId } from "../../../../core/src/kinds-of-work.ts";
 import { STUDIO_KEY_PROVIDERS } from "../../../../core/src/provider-endpoints.ts";
 import { probeDestinationOf } from "../../../../core/src/provider-probes.ts";
-import { PROVIDER_RECORDS } from "../../../../core/src/provider-records.ts";
+
 import { hostedAccountKey, StateConflict, type StateDatabase } from "../production-state.ts";
 import { studioCapabilityMatrix, studioCoverage, studioKindWords, studioWordList, type StudioCapabilityMatrix, type StudioCapabilityState, type StudioCoverage, type StudioCoverageOptions } from "./provider-coverage.ts";
 import { studioMoney } from "./stage-view.ts";
@@ -117,13 +118,13 @@ export function studioSetupPath(accountId: string): string {
 }
 function skippedFrom(value: unknown): readonly string[] {
  if (value === null) return [];
- if (typeof value !== "object" || value === null || Array.isArray(value) || Object.keys(value).some((key) => key !== "skipped") || !("skipped" in value) || !Array.isArray(value.skipped) || value.skipped.some((provider: unknown) => typeof provider !== "string" || !Object.hasOwn(PROVIDER_RECORDS, provider) || !STUDIO_KEY_PROVIDERS.includes(provider)) || new Set(value.skipped).size !== value.skipped.length) throw new StateConflict("invalid studio setup record");
+ if (typeof value !== "object" || value === null || Array.isArray(value) || Object.keys(value).some((key) => key !== "skipped") || !("skipped" in value) || !Array.isArray(value.skipped) || value.skipped.some((provider: unknown) => typeof provider !== "string" || !Object.hasOwn(loadStudioPack().code.providerData.records, provider) || !STUDIO_KEY_PROVIDERS.includes(provider)) || new Set(value.skipped).size !== value.skipped.length) throw new StateConflict("invalid studio setup record");
  return value.skipped as string[];
 }
 
 /** Store one owner's explicit skip or resume. Repeating the same act makes no change. */
 export async function studioSetupSkip(db: StateDatabase, accountId: string, provider: string, skipped: boolean): Promise<void> {
- if (!Object.hasOwn(PROVIDER_RECORDS, provider) || !STUDIO_KEY_PROVIDERS.includes(provider) || typeof skipped !== "boolean") throw new Error("invalid studio setup provider");
+ if (!Object.hasOwn(loadStudioPack().code.providerData.records, provider) || !STUDIO_KEY_PROVIDERS.includes(provider) || typeof skipped !== "boolean") throw new Error("invalid studio setup provider");
  await db.transaction(async (tx) => {
   const path = studioSetupPath(accountId);
   const current = skippedFrom(await tx.get<unknown>(path));
@@ -154,8 +155,8 @@ export async function studioSetupView(db: StateDatabase, accountId: string, opti
  const chosen = studioSmallestCover(universe, candidates, options.priceOf);
  const chosenRows = candidates.filter((candidate) => chosen.includes(candidate.provider)).sort((a, b) => b.covers.length - a.covers.length || byteCompare(a.provider, b.provider));
  const steps = chosenRows.map((row) => {
-  const record = PROVIDER_RECORDS[row.provider]!;
-  const affiliate = (options.affiliates ?? AFFILIATE_LINKS)[row.provider];
+  const record = loadStudioPack().code.providerData.records[row.provider]!;
+  const affiliate = (options.affiliates ?? loadStudioPack().code.providerData.affiliates)[row.provider];
   const href = affiliate?.link ?? ("value" in record.signUp ? record.signUp.value : null);
   const keyHref = "value" in record.keysPage ? record.keysPage.value : null;
   const testable = probeDestinationOf(row.provider) !== null;
@@ -182,10 +183,10 @@ export async function studioSetupView(db: StateDatabase, accountId: string, opti
  const limitsLine = limitKinds.some((kind) => kind.insufficientCaps.length > 0) ? `Check the making caps for ${studioWordList(limitKinds.map((kind) => studioKindWords(kind.label)))} before spending.`
   : limitKinds.length > 0 ? `Nothing is spent on ${studioWordList(limitKinds.map((kind) => studioKindWords(kind.label)))} until each has a making cap.`
   : coverage.ready > 0 ? "Every kind of work the studio can make has a making cap." : "Each kind of work you add needs a making cap before anything is spent on it.";
- const skippedNames = skipped.map((provider) => PROVIDER_RECORDS[provider]!.name);
+ const skippedNames = skipped.map((provider) => loadStudioPack().code.providerData.records[provider]!.name);
  return {
   title: "Set up providers", headline: studioSetupHeadline(chosenRows.length, wanted.length, wanted.filter((id) => !universe.includes(id)).map((id) => STUDIO_KINDS.find((kind) => kind.id === id)!.label)), coverage, steps, limits, limitsLine,
-  skipped: skipped.map((provider) => ({ provider, name: PROVIDER_RECORDS[provider]!.name, text: `${PROVIDER_RECORDS[provider]!.name} is skipped.`, resumeText: `Include ${PROVIDER_RECORDS[provider]!.name}` })),
+  skipped: skipped.map((provider) => ({ provider, name: loadStudioPack().code.providerData.records[provider]!.name, text: `${loadStudioPack().code.providerData.records[provider]!.name} is skipped.`, resumeText: `Include ${loadStudioPack().code.providerData.records[provider]!.name}` })),
   skippedLine: skippedNames.length === 0 ? null : `Skipped: ${studioWordList(skippedNames)}.`,
   uncovered: wanted.filter((id) => !universe.includes(id)).map((id) => ({ id, label: STUDIO_KINDS.find((kind) => kind.id === id)!.label, reason: "Every provider that could cover this is skipped." })),
  };

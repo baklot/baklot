@@ -1,63 +1,33 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, relative, resolve, sep } from "node:path";
+import { readFileSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { STUDIO_DEPENDENCY_GRAPH_BASE_SHA256 } from "@baklot/pipeline/src/hosted/studio/dependency-graph-base.ts";
 import { composeStudioGraph } from "@baklot/pipeline/src/hosted/studio/pack/graph-compose.ts";
+import { importClosure, instrumentClosure } from "@baklot/pipeline/src/hosted/studio/pack/closure.ts";
+import { studioDigest } from "@baklot/pipeline/src/hosted/studio/contract.ts";
 import { pack } from "./index.ts";
+import manifest from "./pack.json";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const packDir = resolve(root, "packs/starter");
 const output = resolve(packDir, "release.json");
-const source = resolve(packDir, "index.ts");
 const controlFile = resolve(packDir, "controls/basic-plan-schema.json");
 const evidenceFile = resolve(packDir, "content/evidence.json");
 const hash = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
 const digest = (bytes: Uint8Array): string => `sha256:${hash(bytes)}`;
-const rel = (path: string): string => relative(root, path).split(sep).join("/");
-const scanner = new Bun.Transpiler({ loader: "ts" });
-
-function localImport(from: string, specifier: string): string | null {
- if (specifier.startsWith("node:") || specifier.startsWith("bun:") || specifier === "zod") return null;
- let path: string;
- if (specifier.startsWith(".")) path = resolve(dirname(from), specifier);
- else {
-  const match = /^@baklot\/(core|pipeline|bridge|providers)\/src\/(.+)$/.exec(specifier);
-  if (!match) throw new Error(`${rel(from)}: unsupported import ${specifier}`);
-  path = resolve(root, "packages", match[1]!, "src", match[2]!);
- }
- if (!path.startsWith(`${root}${sep}`)) throw new Error(`${rel(from)}: import escapes the engine tree`);
- if (!existsSync(path) && existsSync(`${path}.ts`)) path += ".ts";
- if (!existsSync(path)) throw new Error(`${rel(from)}: cannot resolve ${specifier}`);
- return path;
+type SourceReader = (path: string) => Buffer;
+function namespacedReader(read: SourceReader): SourceReader {
+ return (path) => {
+  if (path.startsWith("pack:")) return read(resolve(packDir, path.slice(5)));
+  if (path.startsWith("engine:")) return read(resolve(root, path.slice(7)));
+  throw new Error(`unsupported source namespace: ${path}`);
+ };
 }
 
-/** Include runtime imports, the registry and runner, and the engine dependency lock. */
-export function implementationDigest(read: (path: string) => Buffer = readFileSync): string {
- const pending = [source];
- const files = new Map<string, string>();
- while (pending.length > 0) {
-  const path = pending.pop()!;
-  const name = rel(path);
-  if (files.has(name)) continue;
-  const bytes = read(path);
-  files.set(name, hash(bytes));
-  if (path.endsWith(".ts")) {
-   for (const entry of scanner.scanImports(bytes.toString("utf8"))) {
-    const next = localImport(path, entry.path);
-    if (next !== null) pending.push(next);
-   }
-  }
- }
- for (const name of [
-  "packages/pipeline/src/hosted/studio/instruments/index.ts",
-  "packages/pipeline/src/hosted/studio/instruments/controls.ts",
-  "packages/core/package.json",
-  "packages/pipeline/package.json",
-  "bun.lock",
- ]) files.set(name, hash(read(resolve(root, name))));
- const canonical = JSON.stringify(Object.fromEntries([...files].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)));
- return digest(Buffer.from(canonical));
+/** Match the release gate's instrument closure and ordering. */
+export function implementationDigest(read: SourceReader = readFileSync): string {
+ return studioDigest(instrumentClosure(manifest.instruments["basic-plan-schema"], namespacedReader(read)));
 }
 
 /** Pin controls only after both positive and negative examples meet their expectations. */
@@ -108,14 +78,23 @@ function checkedControlDigest(read: (path: string) => Buffer): string {
 export function renderRelease(read: (path: string) => Buffer = readFileSync): string {
  const baseSha256 = hash(read(resolve(root, "contracts/studio-dependency-graph.json")));
  if (baseSha256 !== STUDIO_DEPENDENCY_GRAPH_BASE_SHA256) throw new Error("engine dependency graph does not match its embedded pin");
- const graphSha256 = composeStudioGraph(JSON.parse(read(evidenceFile).toString("utf8"))).sha256;
+ const { graph, sha256: graphSha256 } = composeStudioGraph(JSON.parse(read(evidenceFile).toString("utf8")));
+ const ids = [...new Set([...graph.evidence.filter((node) => node.authority !== "human").map((node) => node.instrument), "basic-plan-schema"])].sort();
  return `${JSON.stringify({
   gate: {
    schemaVersion: 1,
    graphSha256,
-   instruments: { "basic-plan-schema": { implementationDigest: implementationDigest(read), controls: { document: checkedControlDigest(read) } } },
+   instruments: Object.fromEntries(ids.map((id) => [id, id === "basic-plan-schema"
+    ? { implementationDigest: implementationDigest(read), controls: { document: checkedControlDigest(read) } }
+    : { implementationDigest: null, controls: {} }])),
   },
-  techniqueImplementationDigests: {},
+  techniqueImplementationDigests: Object.fromEntries(Object.entries(pack.techniques).sort(([a], [b]) => a.localeCompare(b)).map(([id, entry]) => {
+   const actual = digest(read(resolve(packDir, entry.module)));
+   if (actual !== entry.digest) throw new Error(`technique ${id} implementation digest differs`);
+   const closure = importClosure(`pack:${entry.module}`, namespacedReader(read));
+   closure["pack:checks/techniques/index.ts"] = hash(read(resolve(packDir, "checks/techniques/index.ts")));
+   return [id, studioDigest(Object.fromEntries(Object.entries(closure).sort(([a], [b]) => a.localeCompare(b))))];
+  })),
  }, null, 2)}\n`;
 }
 

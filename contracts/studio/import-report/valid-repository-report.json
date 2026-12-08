@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "format": "studio-import-v1",
+  "importId": "imp_abcdefghijklmnopqrstuvwxyz",
+  "source": "repository",
+  "sourceRef": "0123456789abcdef0123456789abcdef01234567",
+  "startedAt": "2026-01-01T00:00:00Z",
+  "finishedAt": "2026-01-01T00:00:00Z",
+  "dryRun": false,
+  "productions": [
+    {
+      "productionId": "imp-abcdefghijklmnopqrstuvwxyz",
+      "ownerEmail": "reader@example.com",
+      "title": "Harbor at dawn",
+      "outcome": "created",
+      "records": 1,
+      "held": 1,
+      "notHeld": 0,
+      "stages": 1
+    }
+  ],
+  "refused": [],
+  "owners": [
+    {
+      "email": "reader@example.com",
+      "approved": true,
+      "productions": 1
+    }
+  ],
+  "totals": {
+    "sources": 1,
+    "productions": 1,
+    "records": 1,
+    "mediaFiles": 0,
+    "bytes": 1
+  }
+}

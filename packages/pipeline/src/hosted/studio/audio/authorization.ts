@@ -26,7 +26,7 @@ export async function readStudioListeningRoughAcceptance(rt: Pick<StudioRuntime,
     const stage = loadStudioStageRegistry().byId[id];
     if (!stage) return null;
     const head = await readStageCallsHead(rt.db, address, id);
-    const { binding } = await readStageBinding(rt.db, address, stage, rt.release ?? STUDIO_GATE_RELEASE);
+    const { binding } = await readStageBinding(rt.db, address, stage, rt.release ?? STUDIO_GATE_RELEASE());
     const call = stageCallState(await readStageCalls(rt.db, address, id, head), binding.digest);
     if (call?.call !== "accept" || studioDigest(call.binding.artifacts) !== studioDigest(binding.artifacts) || studioDigest(await readStageCallsHead(rt.db, address, id)) !== studioDigest(head)) return null;
     accepted.push({ id, callId: call.id, bindingDigest: binding.digest, headDigest: studioDigest(head), artifacts: binding.artifacts });
@@ -47,7 +47,7 @@ export async function assertStudioListeningCallsCurrent(reader: Pick<StateTransa
 
 /** Recheck the recorded greenlight and both accepted bindings against current documents. */
 export async function assertStudioListeningAuthorization(db: StateDatabase, address: StudioAddress, release: StudioGateRelease | null | undefined, authorization: StudioListeningRoughAuthorization): Promise<void> {
-  const state = await loadStudioBindingState(db, address, release ?? STUDIO_GATE_RELEASE);
+  const state = await loadStudioBindingState(db, address, release ?? STUDIO_GATE_RELEASE());
   if (state.medium !== "audio" || await animaticGreenlightDecisionId(db, address, state) !== authorization.greenlightDecisionId) throw new StudioGreenlightGone();
   const stages = await readStudioListeningRoughAcceptance({ db, ...(release == null ? {} : { release }) }, address);
   if (stages === null || studioDigest(stages) !== studioDigest(authorization.stages)) throw new StudioListeningAcceptanceGone();

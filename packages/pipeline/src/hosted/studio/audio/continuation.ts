@@ -24,7 +24,7 @@ import { makeStudioListeningRough, readStudioListeningRoughAcceptance, StudioLis
 /** Resolve the approval that authorizes this make, not the later act that happened to wake it. */
 async function dueApproval(rt: StudioRuntime, address: StudioAddress): Promise<StudioAgentWorkRecord["startedBy"] | null> {
   if (address.productionId === STUDIO_LIBRARY_PRODUCTION_ID) return null;
-  const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   if (state.medium !== "audio" || !state.audioPlan?.ok) return null;
   if (state.artifacts.get("animatic")?.animatic?.audio && studioArtifactCurrency(state, "animatic").current) return null;
   if (!await animaticSpendStillAuthorized(rt.db, address, state)) return null;
@@ -71,12 +71,12 @@ export async function listeningBudget(
 }
 /** A finished sound review opens for its current independent screeners, just as a picture animatic does. */
 export async function advanceStudioListeningScreening(rt: StudioRuntime, address: StudioAddress, expectedEpoch?: string | null): Promise<void> {
-  const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   const rough = state.artifacts.get("animatic");
   if (state.medium !== "audio" || !rough?.animatic?.audio || !studioArtifactCurrency(state, "animatic").current) return;
   const media = await studioReviewMediaFor(rt.db, address, "screening", rough.revision);
   if (media === null || studioViewingDigests(media).length === 0) return;
-  const reads = { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] };
+  const reads = { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] };
   const owner = { kind: "person" as const, accountId: address.accountId };
   for (let attempt = 0; attempt < 3; attempt++) {
     try {

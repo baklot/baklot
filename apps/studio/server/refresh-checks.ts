@@ -17,7 +17,7 @@ import { StudioRefreshBusy, StudioRefreshDeferred, type StudioRefreshChecksPort 
  */
 export function studioRefreshChecksOf(studio: StudioRuntime): StudioRefreshChecksPort {
   return async (db, address, options) => {
-    const release = studio.release ?? STUDIO_GATE_RELEASE;
+    const release = studio.release ?? STUDIO_GATE_RELEASE();
     const runtime: StudioAdvanceRuntime = {
       isProven: studio.isProven, catalog: studio.catalog, release, measure: studio.measure, editJudge: studio.editJudge,
       clock: studio.clock ?? Date.now, leaseMs: studio.leaseMs, maxClockSkewMs: studio.maxClockSkewMs, expectedEpoch: options.expectedEpoch,

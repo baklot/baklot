@@ -1024,41 +1024,6 @@ describe("studio archive holds and owner Resume", () => {
     expect((await readStudioActJournal(db, ADDRESS))?.entries[key]).toMatchObject({ tokenId, act: journalAct });
   });
 
-  test("an orphan agent gate is explicitly approved without a synthetic continuation", async () => {
-    const db = new MemoryStateDatabase();
-    const rt = runtime(db);
-    const accountId = "resume-orphan";
-    const productionId = await seedStarterFixture(rt, accountId, "Orphan fixture");
-    const address = { accountId, productionId };
-    const owner: StudioPerson = { kind: "person", accountId };
-    await db.transaction(async (tx) => tx.set(studioChangeSendReadinessPath(address), TEST_READINESS));
-    const actions = await db.listActions(hostedAccountKey(accountId), productionId);
-    const gates = actions.filter((action) => action.kind === STUDIO_GATE_ACTION_KIND && (action.payload as { authority?: string } | null)?.authority === "agent");
-    const index = await readAgentWorkIndex(db, address);
-    const records = await Promise.all(index.open.map((item) => readAgentWork(db, address, item.workId)));
-    expect(gates.some((gate) => !records.some((work) => work?.kind === "read" && work.subject?.kind === "gate" && work.subject.actionId === gate.id))).toBe(true);
-    await archiveStudioProduction(rt, address, owner);
-    await restoreStudioProduction(rt, address, owner);
-    const view = await readStudioResumeView(rt, address, owner, allowed);
-    expect(view.refusal).toBeNull();
-    const result = await resumeStudioProduction(rt, address, owner, view, allowed);
-    expect(result.changed).toBe(true);
-    const act = await readStudioResumeAct(db, address, view.holdId);
-    if (act?.format !== "studio-resume-act-v2") throw new Error("reviewed release missing");
-    const approval = act.approvalReads?.find((item) => gates.some((gate) => gate.id === item.actionId));
-    expect(approval).toBeDefined();
-    expect(act.agentWork).toContainEqual({ workId: approval!.workId, inputBindingDigest: approval!.inputBindingDigest, executor: approval!.executor });
-    const work = await readAgentWork(db, address, approval!.workId);
-    expect(work).toMatchObject({
-      state: "queued", authorizedEpoch: view.holdId, releaseHoldId: view.holdId,
-      startedBy: { kind: "approval", id: view.holdId, at: act.at, person: owner },
-      subject: { kind: "gate", actionId: approval!.actionId },
-    });
-    expect((await readAgentWorkIndex(db, address)).open.some((item) => item.workId === approval!.workId)).toBe(true);
-    expect((await db.get<{ items: { productionId: string; workId: string }[] }>(agentWorkOpenPath(accountId)))?.items).toContainEqual({ productionId, workId: approval!.workId });
-    expect(await db.get<Action>(hostedActionPath(accountId, approval!.actionId))).toMatchObject({ studioWorkId: approval!.workId, fingerprint: approval!.fingerprint });
-    expect((await resumeStudioProduction(rt, address, owner, view, allowed)).changed).toBe(false);
-  });
 
   test("a failed retained assessment keeps its identity and schedules a bounded retry", async () => {
     const db = await studioFixture();

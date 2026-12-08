@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { resolve } from "node:path";
+import { createSyntheticFactory } from "../../core/test/synthetic-factory.ts";
 import { loadPipeline } from "../src/load.ts";
 import type { BacklotRunState } from "../src/run.ts";
 import {
@@ -13,7 +13,9 @@ import {
   type WorkflowUnitInput,
 } from "../src/hosted/workflow-graph.ts";
 
-const loaded = loadPipeline(resolve(import.meta.dir, "../../../factories/film"));
+const factory = createSyntheticFactory();
+const loaded = loadPipeline(factory.path);
+factory.cleanup();
 if (!loaded.ok) throw new Error(JSON.stringify(loaded.problems));
 const pipeline = loaded.spec;
 const digest = (character: string) => `sha256:${character.repeat(64)}`;
@@ -49,9 +51,10 @@ function fixture(): WorkflowGraphInput {
 }
 
 function audioFixture(): WorkflowGraphInput {
-  const loaded = loadPipeline(resolve(import.meta.dir, "../../../factories/audio"));
-  if (!loaded.ok) throw new Error(JSON.stringify(loaded.problems));
-  const audio = loaded.spec;
+  const audio = { ...pipeline, id: "audio", stations: pipeline.stations.map((station) => ({
+    ...station,
+    gates: station.slug === "intent" ? ["plan", "greenlight", "animatic", "screening"] : station.slug === "produce" ? ["technical", "review", "assembly", "cut_lock"] : ["package"],
+  })) };
   const units: WorkflowUnitInput[] = [];
   const evidence: WorkflowEvidence[] = [];
   const policies: GatePolicy[] = [];

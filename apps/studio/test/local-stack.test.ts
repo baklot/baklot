@@ -44,7 +44,7 @@ describe("studio local stack", () => {
       const runtime = studioRuntimeOf(stack.deps);
       const otherRuntime = studioRuntimeOf(other.deps);
       expect(runtime.release).toBeUndefined();
-      expect(runtime.release ?? STUDIO_GATE_RELEASE).toBe(STUDIO_GATE_RELEASE);
+      expect(runtime.release ?? STUDIO_GATE_RELEASE()).toBe(STUDIO_GATE_RELEASE());
       expect(await probe()).toEqual({ overridden: false });
       const restore = stack.setRelease(release);
       expect(runtime.release).toBe(release);
@@ -52,7 +52,7 @@ describe("studio local stack", () => {
       expect(await probe()).toEqual({ overridden: true });
       expect(otherRuntime.release).toBeUndefined();
       const restoreDefault = stack.setRelease(null);
-      expect(runtime.release ?? STUDIO_GATE_RELEASE).toBe(STUDIO_GATE_RELEASE);
+      expect(runtime.release ?? STUDIO_GATE_RELEASE()).toBe(STUDIO_GATE_RELEASE());
       expect(restore).toThrow("restored in order");
       restoreDefault();
       expect(runtime.release).toBe(release);
@@ -64,7 +64,7 @@ describe("studio local stack", () => {
       try {
         expect(studioRuntimeOf(preset.deps).release).toBe(release);
         const restorePreset = preset.setRelease(null);
-        expect(studioRuntimeOf(preset.deps).release ?? STUDIO_GATE_RELEASE).toBe(STUDIO_GATE_RELEASE);
+        expect(studioRuntimeOf(preset.deps).release ?? STUDIO_GATE_RELEASE()).toBe(STUDIO_GATE_RELEASE());
         restorePreset();
         expect(studioRuntimeOf(preset.deps).release).toBe(release);
       } finally {

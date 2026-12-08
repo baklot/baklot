@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
+import { tmpdir } from "node:os";
 import * as path from "node:path";
 import type { ShotId } from "../../core/src/domain.ts";
 import type { AssemblyRequest } from "../../core/src/ports.ts";
@@ -20,12 +21,7 @@ describe("timeline bundle replay without original CAS", () => {
   let tmpDir: string;
 
   beforeEach(async () => {
-    tmpDir = path.join(
-      process.cwd(),
-      "node_modules",
-      `.tmp-replay-${Date.now()}-${Math.random().toString(36).slice(2)}`,
-    );
-    await fs.mkdir(tmpDir, { recursive: true });
+    tmpDir = await fs.mkdtemp(path.join(tmpdir(), "backlot-replay-"));
   });
 
   afterEach(async () => {

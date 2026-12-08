@@ -449,6 +449,8 @@
         "48000",
         "-ac",
         "2",
+        "-movie_timescale",
+        "48000",
         "-movflags",
         "+faststart",
         {

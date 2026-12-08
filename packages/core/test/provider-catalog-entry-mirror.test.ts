@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { describe, expect, test } from "bun:test";
 import { BACKLOT_PROVIDER_CATALOG_ENTRY_SCHEMA_SHA256, validateCatalogEntry } from "../src/provider-catalog-entry.ts";
 import { readJson, repoPath, schemaIdOf, validatorFor } from "./contracts/harness.ts";
+import { mediaCatalogFiles } from "../../../apps/studio/proof/fixture-pack/data.ts";
 
 /** Phase E contract A: the catalog entry mirror, pinned to contracts/catalog/entry.schema.json. */
 
 const SCHEMA = "contracts/catalog/entry.schema.json";
-const FIXTURES = "contracts/catalog/entry";
 const KIE = "valid-kie-kling-3-0-video.json";
 
 type Obj = Record<string, unknown>;
@@ -18,15 +18,20 @@ function asObject(value: unknown): Obj {
 }
 
 function fixture(name: string): Obj {
-  return asObject(readJson(`${FIXTURES}/${name}`));
+  const entry = Object.values(mediaCatalogFiles()).flatMap((file) => file.entries).find((item) => item.provider === "kie");
+  if (!entry) throw new Error("synthetic KIE fixture missing");
+  const value = clone(asObject(entry));
+  if (name === "invalid-fact-value-without-source.json") asObject(value.capabilities).startFrame = { value: true };
+  if (name === "invalid-quote-rate-unstated.json") value.quoteRate = { value: { amountMicroUsd: 1, unit: "unstated", tier: "synthetic" }, source: { kind: "measurement", observedAt: "2026-12-01" } };
+  return value;
 }
 
 function clone(value: Obj): Obj {
   return JSON.parse(JSON.stringify(value)) as Obj;
 }
 
-const validNames = readdirSync(repoPath(FIXTURES)).filter((name) => name.startsWith("valid-")).sort();
-const invalidNames = readdirSync(repoPath(FIXTURES)).filter((name) => name.startsWith("invalid-")).sort();
+const validNames = [KIE];
+const invalidNames = ["invalid-fact-value-without-source.json", "invalid-quote-rate-unstated.json"];
 
 describe("provider catalog entry mirror", () => {
   test("the entry schema sha256 equals BACKLOT_PROVIDER_CATALOG_ENTRY_SCHEMA_SHA256", () => {

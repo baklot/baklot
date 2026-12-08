@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -29,7 +30,7 @@ const madeBy = { maker: { kind: "system" as const, label: "Studio" }, at: "2026-
 async function world() {
   const dir = await mkdtemp(join(tmpdir(), "studio-generic-media-")); dirs.push(dir);
   const db = new MemoryStateDatabase();
-  const plain: StudioRuntime = { db, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: createIsProvenFromRegistry(loadControlsRegistry()), agentReadiness: fixedAgentReadiness(), interpreter: null };
+  const plain: StudioRuntime = { db, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())), agentReadiness: fixedAgentReadiness(), interpreter: null };
   const productionId = await seedStarterFixture(plain, accountId, "Generic media", "generic-media");
   const address = { accountId, productionId };
   const store = createStudioMediaStore({ db, bucket: "generic-media", driver: new MemoryGcsStorageDriver(), cacheDir: dir, probe: async () => ({ durationSeconds: 6 }) });
@@ -43,10 +44,10 @@ async function world() {
   }
   async function context(definition: StudioStageDefinition, artifact: StudioArtifactRead, runtime: StudioRuntime = rt): Promise<StudioStageContext> {
     return {
-      rt: runtime, address, person, reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, definition,
+      rt: runtime, address, person, reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, definition,
       timeZone: "UTC",
       artifacts: [artifact], primary: artifact, effective: null, madeBy,
-      binding: await loadStudioBindingState(db, address, STUDIO_GATE_RELEASE), placement: await readStudioPlacement(db, address),
+      binding: await loadStudioBindingState(db, address, STUDIO_GATE_RELEASE()), placement: await readStudioPlacement(db, address),
     };
   }
   return { db, plain, rt, address, put, context };
@@ -156,7 +157,7 @@ test("all stage and call view digests agree with and without media", async () =>
   const w = await world();
   const registry = loadStudioStageRegistry();
   expect(registry.inPhaseOrder).toHaveLength(44);
-  const options = { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
+  const options = { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
   for (const rt of [w.plain, w.rt]) for (const stage of registry.inPhaseOrder) {
     const page = await readStudioStageView(rt, w.address, person, stage.id, options);
     const call = await readStudioStageCallView(rt, w.address, person, stage.id, options);

@@ -929,7 +929,7 @@ export async function advanceStudioProduction(rt: StudioRuntime, address: Studio
   const result: Result = { enqueued: [], opened: [], held: [] };
   const fence = await readStudioWorkFence(rt.db, address);
   if (fence.state !== "active") return result;
-  const release = rt.release ?? STUDIO_GATE_RELEASE;
+  const release = rt.release ?? STUDIO_GATE_RELEASE();
   const ctx: Context = { rt, address, act, deps, reads: { release, agentGrants: [] }, epoch: fence.epoch, result };
   for (let step = 0; step < (deps.maxSteps ?? MAX_STEPS); step++) {
     if (await blockedByOutstanding(ctx)) break;

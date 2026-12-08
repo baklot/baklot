@@ -191,7 +191,7 @@ test("real routes pin only shown targets and fence a withdrawn member", async ()
     mediaStatePath = "";
     const readyView = await stage(owner, "animatic");
     const readyCallView = await readStudioStageCallView(studioRuntimeOf(stack.deps), address, principal, "animatic",
-      { reads: { release: STUDIO_GATE_RELEASE, agentGrants: await listAgentGrants({ db }, owner.accountId) }, hasPasskey: true, timeZone: "UTC" });
+      { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: await listAgentGrants({ db }, owner.accountId) }, hasPasskey: true, timeZone: "UTC" });
     expect(readyCallView.viewDigest).toBe(readyView.viewDigest);
     if (readyView.made.kind !== "player") throw new Error("ready player missing");
     const sameStagePlayer = readyView.made.player;

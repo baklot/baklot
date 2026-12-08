@@ -52,7 +52,7 @@ async function optionsOf(rt: StudioRuntime, access: StudioAccess, ctx: StudioCon
   ]);
   const requested = ctx.url.searchParams.get("tz") ?? "";
   return {
-    reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants }, hasPasskey: passkey !== false,
+    reads: { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants }, hasPasskey: passkey !== false,
     timeZone: TIME_ZONE.test(requested) ? requested : "UTC"
   };
 }
@@ -82,7 +82,7 @@ export function studioMediaRoutes(rt: MediaRuntime): StudioRouteModule {
     // An import has no board and no plan, so nothing of it is retired or prohibited: its media is served on the same access, grant and view checks as any other.
     const production = await rt.db.get<Production>(hostedProductionPath(access.address.accountId, access.address.productionId));
     if (production !== null && isImportedState(production.state)) return;
-    const state = await loadStudioBindingState(rt.db, access.address, rt.release ?? STUDIO_GATE_RELEASE);
+    const state = await loadStudioBindingState(rt.db, access.address, rt.release ?? STUDIO_GATE_RELEASE());
     const retired = state.artifacts.get("board")?.boardIndex?.retiredStudies ?? [];
     const prohibitions = state.plan.ok ? state.plan.plan.prohibitions : null;
     if (!studioHasVisibleUnretiredMedia(view.made, digest, retired, prohibitions)) return notFound();

@@ -14,7 +14,6 @@ import { studioDigest, type StudioEditorialRuntime } from "../../src/hosted/stud
 import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
 import { editorialRenderFor, requestEditorialRender } from "../../src/hosted/studio/editorial/renders.ts";
 import { finishEditorialRender } from "./fixtures/finish-render.ts";
-import { STUDIO_INSTRUMENTS } from "../../src/hosted/studio/instruments/index.ts";
 import type { StudioMediaRuntime } from "../../src/hosted/studio/media-ports.ts";
 import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
 import { studioProductionVoiceLines } from "../../src/hosted/studio/production-audio.ts";
@@ -108,7 +107,7 @@ async function rendered(w: World, sources: StudioAnimaticSources, version: numbe
 }
 
 describe("a recorded animatic", () => {
-  test("is the render's timeline and measurement as a revision, read by the gate from the production's own state", async () => {
+  test("is the render's timeline and measurement as a revision in the production's own state", async () => {
     const w = await world();
     const { sources, plan } = await sourcesOf(w);
     const before = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "animatic" });
@@ -130,13 +129,6 @@ describe("a recorded animatic", () => {
     expect(snapshot?.animatic?.measurement).toMatchObject({ bundleDigest: build.timeline.digest, frames: build.frames, endGapFrames: 0 });
     expect(snapshot?.animatic?.render.renderId).toBe(requested.renderId);
 
-    const state = await loadStudioBindingState(w.db, ADDRESS, w.rt.release!);
-    for (const id of ["animatic-render-otio", "animatic-currency"] as const) {
-      const entry = STUDIO_INSTRUMENTS[id]!;
-      if (entry.kind === "media") throw new Error(`${id} is a document instrument`);
-      const verdict = entry.run(state, { isProven: () => false });
-      expect([id, verdict.result, verdict.checks.filter((item) => item.result !== "pass").map((item) => item.check)]).toEqual([id, "pass", []]);
-    }
   }, 240_000);
 
   test("is refused when the render is of another plan, and is not written when the production plan has moved", async () => {

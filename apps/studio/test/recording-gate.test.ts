@@ -288,7 +288,7 @@ describe("closed recording surfaces", () => {
       // Readiness reads only the decision's own ref, so the take itself is the decision's lineage.
       const decision = new Map([["edit-decision", { artifactId: file.artifactId, revision: file.revision, digest: file.digest }]]);
       const ports = { production: async () => ({ state: { medium: "audio", artifacts: decision } }) } as unknown as Parameters<typeof cutLockReadiness>[4];
-      expect(await cutLockReadiness(w.rt, w.address, w.person, { release: STUDIO_GATE_RELEASE, agentGrants: [] }, ports)).toEqual({ ready: false, why: line });
+      expect(await cutLockReadiness(w.rt, w.address, w.person, { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, ports)).toEqual({ ready: false, why: line });
       const refusal = (error: unknown) => { try { studioDecisionConsentError(error); } catch (caught) { return caught; } throw new Error("no refusal"); };
       expect(refusal(new StudioConsentHeld(consent === "closed" ? "recordings_closed" : "rights_withdrawn", null))).toMatchObject({ code: "not_ready", line });
     } finally { await w.close(); }

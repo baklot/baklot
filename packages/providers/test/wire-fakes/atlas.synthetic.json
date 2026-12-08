@@ -1,0 +1,16 @@
+{
+  "values": {
+    "item0": {
+      "input": {
+        "model": "fake-model"
+      },
+      "price": 1,
+      "originPrice": 1,
+      "discountPct": null,
+      "estimated": true,
+      "estimatedTokens": null
+    },
+    "item1": "instrumental",
+    "item2": "none"
+  }
+}

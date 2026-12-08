@@ -380,12 +380,12 @@ function workflowUnits(run: BacklotRunState, state: StudioBindingState, stale: R
      && (typeof form !== "string" || node.requiredFor === undefined || (node.requiredFor as readonly string[]).includes(form)));
     const standing = {
      nodes: matching, release: state.release, confirmed: input.confirmed,
-     catalog: input.catalog ?? [], mediaOf: (node: StudioEvidenceNode) => input.mediaOf === undefined ? studioSubjectMedia({ state, unit: ref, node }) : input.mediaOf(state, ref, node), registry: STUDIO_INSTRUMENTS
+     catalog: input.catalog ?? [], mediaOf: (node: StudioEvidenceNode) => input.mediaOf === undefined ? studioSubjectMedia({ state, unit: ref, node }) : input.mediaOf(state, ref, node), registry: STUDIO_INSTRUMENTS()
     };
     if (authority === "instrument") {
      for (const cost of ["free", "judged"] as const) {
       const all = nodes.filter((node) => node.unitKind === ref.kind && node.gate === gate && node.authority === "instrument"
-       && studioInstrumentCost({ node, state, unit: ref, release: state.release, registry: STUDIO_INSTRUMENTS }) === cost);
+       && studioInstrumentCost({ node, state, unit: ref, release: state.release, registry: STUDIO_INSTRUMENTS() }) === cost);
       if (all.length === 0) continue;
       const result = studioGateBinding(graphStateOf(state), ref, gate as EngineGate, "instrument", { cost, instruments: all.map((node) => node.instrument) });
       if (result.ok) (instrumentBindings[gate] ??= {})[cost] = result.binding;

@@ -73,7 +73,7 @@ async function optionsOf(rt: StudioRuntime, access: StudioAccess, ctx: StudioCon
   ]);
   const requested = ctx.url.searchParams.get("tz") ?? "";
   return {
-    reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants }, hasPasskey: passkey !== false,
+    reads: { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants }, hasPasskey: passkey !== false,
     timeZone: TIME_ZONE.test(requested) ? requested : "UTC"
   };
 }

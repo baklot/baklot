@@ -32,7 +32,7 @@ import { StudioWorkStopped } from "./resume-hold.ts";
  */
 export async function studioAnimaticDue(rt: StudioRuntime, address: StudioAddress): Promise<boolean> {
   if (await rt.db.get<unknown>(studioAnimaticWorkPath(address)) !== null) return true;
-  const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   if (!state.plan.ok) return false;
   return studioAnimaticCurrent(state) || await animaticSpendStillAuthorized(rt.db, address, state);
 }
@@ -95,7 +95,7 @@ export async function resumeStudioAnimatic(rt: StudioRuntime, address: StudioAdd
  */
 export async function kickStudioAnimatic(rt: StudioRuntime, address: StudioAddress, log: (line: string) => void = console.log): Promise<void> {
   try {
-    const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+    const state = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
     if (state.medium === "audio") {
       await advanceStudioListeningScreening(rt, address);
       return;

@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../../core/src/measurability.ts";
@@ -28,7 +29,7 @@ import { jsonOf, latestCode, LISTED, OTHER_LISTED, recordingDb, requestCode, ses
 const ACCOUNT = "acct_commission_owner";
 const OWNER = { kind: "person", accountId: ACCOUNT } as const;
 const CLOCK = Date.UTC(2026, 10, 16, 12);
-const isProven = createIsProvenFromRegistry(loadControlsRegistry());
+const isProven = createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir()));
 const cases = [
  { form: "film", medium: "picture", story: "scripted fiction", container: "standalone", words: "Film, fiction" },
  { form: "commercial", medium: "picture", story: "factual essay", container: "standalone", words: "Commercial, factual essay" },
@@ -88,7 +89,7 @@ describe("commission creation", () => {
    const policy = await readStudioPolicy(store.db, address);
    const starter = studioStarterPolicy(productionId, OWNER, new Date(CLOCK).toISOString());
    const intent = value.medium === "audio" ? STUDIO_AUDIO_INTENT_GATE_RECORDS : starter.gates.filter((gate) => gate.station === "intent");
-   expect(policy.gates).toEqual([...intent, ...studioProducePolicyGates({ medium: value.medium, release: STUDIO_GATE_RELEASE, confirmed: {} })]);
+   expect(policy.gates).toEqual([...intent, ...studioProducePolicyGates({ medium: value.medium, release: STUDIO_GATE_RELEASE(), confirmed: {} })]);
    expect(policy.stillAttemptBudget).toBe(STUDIO_PRODUCE_STILL_ATTEMPT_BUDGET);
    expect(policy.animaticSound).toEqual({ music: null, effects: [], ambientBeds: [] });
    expect(policy).not.toHaveProperty("programLoudness");

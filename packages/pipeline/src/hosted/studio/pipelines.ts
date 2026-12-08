@@ -1,6 +1,7 @@
-import { getPipelineSpec } from "../../gates.ts";
+import { packRoot } from "./pack-link.ts";
+import { readPackPipeline } from "./pack/pipeline-spec.ts";
 import type { PipelineSpec } from "../../schema.ts";
 
 export function studioPipelineFor(medium: "picture" | "audio"): PipelineSpec {
- return getPipelineSpec(medium === "audio" ? "audio" : "film");
+ return readPackPipeline(packRoot(), medium === "audio" ? "audio" : "film");
 }

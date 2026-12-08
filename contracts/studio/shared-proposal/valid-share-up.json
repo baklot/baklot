@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "proposalId": "prop_0123456789abcdef0123456789abcdef",
+  "asset": {
+    "projectId": "f1-series",
+    "type": "cast",
+    "key": "narrator"
+  },
+  "maker": {
+    "kind": "system",
+    "component": "studio.share"
+  },
+  "summary": "Share the sample cast.",
+  "writes": [
+    {
+      "layer": {
+        "kind": "project",
+        "projectId": "f1-series"
+      },
+      "artifactId": "cast",
+      "type": "cast",
+      "baseRevision": null,
+      "baseDigest": null,
+      "after": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    }
+  ],
+  "request": null,
+  "createdAt": "2026-01-01T00:00:00Z"
+}

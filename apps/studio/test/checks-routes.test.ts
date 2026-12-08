@@ -33,12 +33,12 @@ const path = "/api/studio/checks/still-decode-dimensions/image";
 async function fixture(beforeMeasure?: () => Promise<void>) {
  const dir = await mkdtemp(join(tmpdir(), "checks-http-")); dirs.push(dir);
  const provenance = { class: "recorded", decision: "accepted", decidedBy: "assistant", decidedAt: "2026-11-12T12:00:00Z", why: "wrong size", source: { path: "record", sha256: digest, locator: "one" } };
- const control = (id: string, bad: boolean) => ({ id, label: id, check: "size", expect: bad ? "not_pass" : "pass", ...(bad ? { reason: "wrong_size" } : {}), subject: { kind: "still", media: [{ role: "still", sha256: digest, mediaType: "image/png", bytes: bytes.length }] }, input: { bad }, where: null, provenance });
+ const control = (id: string, bad: boolean) => ({ id, label: id, check: "decodes", expect: bad ? "not_pass" : "pass", ...(bad ? { reason: "wrong_size" } : {}), subject: { kind: "still", media: [{ role: "still", sha256: digest, mediaType: "image/png", bytes: bytes.length }] }, input: { bad }, where: null, provenance });
  await writeFile(join(dir, "still-decode-dimensions.image.json"), JSON.stringify({ schemaVersion: 1, instrument: "still-decode-dimensions", medium: "image", kind: "measurement", controls: [control("good", false), control("bad", true)], absent: [] }));
  const db = new MemoryStateDatabase();
  await db.transaction(async tx => { tx.create(`studioAccounts/${ACCOUNT}`, { format: "studio-account-v1", email: "owner@example.test", createdAt: 1 }); tx.create(`studioAccounts/${OTHER_ACCOUNT}`, { format: "studio-account-v1", email: "other@example.test", createdAt: 1 }); });
  const store = createStudioChecksStore({ db, bucket: "checks-test", driver: new MemoryGcsStorageDriver(), cacheDir: join(dir, "cache"), candidatesDir: dir, confirmers: { schemaVersion: 1, confirmers: ["owner@example.test"] } });
- const measure: StudioMeasurePort = { async measure(request) { await beforeMeasure?.(); const bad = typeof request.subject.input === "object" && request.subject.input !== null && !Array.isArray(request.subject.input) && request.subject.input.bad === true; return { checks: [{ check: "size", result: bad ? "fail" : "pass", reasons: bad ? ["wrong_size"] : [], measured: { command: [], input: [], sha256: digest, values: {}, ran: "2026-11-12T00:00:00Z", tool: "test", toolVersion: "1", read: null } }] }; } };
+ const measure: StudioMeasurePort = { async measure(request) { await beforeMeasure?.(); const bad = typeof request.subject.input === "object" && request.subject.input !== null && !Array.isArray(request.subject.input) && request.subject.input.bad === true; return { checks: [{ check: "decodes", result: bad ? "fail" : "pass", reasons: bad ? ["wrong_size"] : [], measured: { command: [], input: [], sha256: digest, values: {}, ran: "2026-11-12T00:00:00Z", tool: "test", toolVersion: "1", read: null } }] }; } };
  const deps = testDeps({ db, checks: { store, measure } });
  let account = ACCOUNT;
  const session = () => browserSession(account, deps.clock.now());
@@ -115,7 +115,7 @@ test("a running request is visible to concurrent readers", async () => {
   await f.request("PUT", `/api/studio/checks/files/sha256/${digest.slice(7)}`, bytes);
   const before = JSON.parse((await f.request("GET", path)).body) as { viewDigest: string };
   const pending = f.request("POST", `${path}/runs`, json({ viewDigest: before.viewDigest }));
-  await started.promise;
+  await Promise.race([started.promise, pending.then(() => { throw new Error("checks request returned before measurement started"); })]);
   const during = JSON.parse((await f.request("GET", path)).body);
   expect(during.word).toBe("In progress");
   expect(during.actions.run.enabled).toBe(false);

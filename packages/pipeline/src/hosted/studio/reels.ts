@@ -1,6 +1,7 @@
+import { loadStudioPack } from "./pack/load.ts";
 import { randomBytes } from "node:crypto";
 import type { ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
-import { PROVIDER_RECORDS } from "../../../../core/src/provider-records.ts";
+
 import type { ArtifactRef, ArtifactType } from "../../../../core/src/studio/common.ts";
 import { validateSoundEdit } from "../../../../core/src/studio/documents/sound-edit.ts";
 import { validateTimeline } from "../../../../core/src/studio/documents/timeline.ts";
@@ -77,7 +78,7 @@ export async function buildStudioSourceLedger(input: StudioRuntime, address: Stu
     if (revision.generator) {
       const generator = revision.generator;
       const model = generator.catalogRevision === catalog.revision ? catalog.entry(generator.provider, generator.model)?.name : undefined;
-      const provider = PROVIDER_RECORDS[generator.provider]?.name ?? generator.provider;
+      const provider = loadStudioPack().code.providerData.records[generator.provider]?.name ?? generator.provider;
       group.makers.add(`${model ?? generator.model}, ${provider}`);
     } else if (revision.origin === "transform") {
       group.makers.add("The studio's own tools");

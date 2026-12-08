@@ -272,7 +272,7 @@ describe("lock", () => {
     expect(intentStation.status).toBe("locked");
     expect(intentStation.lockedAt).not.toBeNull();
     const intentUnit = intentStation.units.find((unit) => unit.id === "intent")!;
-    expect(intentUnit.beats.map((beat) => `${beat.kind}:${beat.worker}`)).toEqual(["make:intent_framer", "challenge:intent_challenger", "resolve:intent_resolver"]);
+    expect(intentUnit.beats.map((beat) => beat.kind)).toEqual(["make", "challenge", "resolve"]);
     const state = await loadStudioBindingState(db, ADDRESS, release);
     expect(intentUnit.outputs).toEqual([state.artifacts.get("production-plan")!.digest, state.artifacts.get("board")!.digest, state.artifacts.get("animatic")!.digest]);
 

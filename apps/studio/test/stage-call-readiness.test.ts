@@ -134,7 +134,7 @@ async function world(token: string): Promise<World> {
       },
       async callView() {
         return readStudioStageCallView(studioRuntimeOf(stack.deps), address, person, "animatic", {
-          reads: { release: STUDIO_GATE_RELEASE, agentGrants: await listAgentGrants({ db }, owner.accountId) },
+          reads: { release: STUDIO_GATE_RELEASE(), agentGrants: await listAgentGrants({ db }, owner.accountId) },
           hasPasskey: true, timeZone: "UTC",
         });
       },

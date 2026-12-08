@@ -31,7 +31,7 @@ async function call(db: StateDatabase, sources: StudioCheckSources, agent: Studi
   if (typeof args !== "object" || args === null || Array.isArray(args) || Object.keys(args).length !== 0) return failure("invalid_arguments");
   const seen = new Set<string>();
   const sets: { instrument: string; medium: ControlMedium; manifestDigest: string; runId: string | null; runDigest: string | null; callId: string | null; recordDigest: string | null; call: StudioCheckCall | null; candidate: StudioCheckCandidate }[] = [];
-  for (const node of STUDIO_DEPENDENCY_GRAPH.evidence) {
+  for (const node of STUDIO_DEPENDENCY_GRAPH().evidence) {
    if (node.authority === "human") continue;
    for (const medium of node.media) {
     const key = `${node.instrument}\u0000${medium}`;

@@ -76,7 +76,7 @@ export function readStudioStageRegistry(directory: string, rolesDirectory: strin
       if (!roles.has(role)) throw new Error(`${path}: unknown reader role ${role}`);
     }
     for (const selector of stage.evidence.selectors) {
-      if (selector.authority === "instrument" && selector.instrument !== undefined && !Object.hasOwn(STUDIO_INSTRUMENTS, selector.instrument)) {
+      if (selector.authority === "instrument" && selector.instrument !== undefined && !Object.hasOwn(STUDIO_INSTRUMENTS(), selector.instrument)) {
         throw new Error(`${path}: unknown evidence instrument ${selector.instrument}`);
       }
     }
@@ -106,7 +106,7 @@ export function readStudioStageRegistry(directory: string, rolesDirectory: strin
       throw new Error(`${frameFile}: audio cannot remove decision ${base.decision.gate}`);
     }
     if (override.decision !== undefined && override.decision !== null) {
-      if (!STUDIO_DEPENDENCY_GRAPH.decisions.some((entry) =>
+      if (!STUDIO_DEPENDENCY_GRAPH().decisions.some((entry) =>
         entry.stage === override.decision!.humanStage && entry.gate === override.decision!.gate)) {
         throw new Error(`${frameFile}: audio decision does not name a graph decision`);
       }

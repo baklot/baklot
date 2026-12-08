@@ -11,7 +11,7 @@
  * code it was never confirmed on.
  * An implemented document instrument also carries `controls.document`, the sha256 of its control file, and only when the B4
  * runner reports every control of that file as met. A media instrument carries `controls[medium]`, the sha256 of
- * packs/house/controls/media/<instrument>.<medium>.json, and only when the manifest validates against the registry
+ * the linked pack's media controls, and only when the manifest validates against the registry
  * entry, every check it covers has at least one example that must pass and one that must fail, and every file it names is
  * present as its digest and size. Running the examples needs the worker's tools and speech models, so the test suite runs
  * them (media-controls.test.ts), not this generator. Everything else is `{implementationDigest: null, controls: {}}`.
@@ -22,7 +22,7 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, posix, resolve } from "node:path";
+import { dirname, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createIsProvenFromRegistry, loadControlsRegistry } from "../../packages/core/src/measurability.ts";
 import { validateStudioGateRelease, type StudioGateRelease } from "../../packages/core/src/studio/gate-release.ts";
@@ -35,105 +35,23 @@ import { studioDigest } from "../../packages/pipeline/src/hosted/studio/contract
 import { STUDIO_DEPENDENCY_GRAPH, STUDIO_DEPENDENCY_GRAPH_SHA256 } from "../../packages/pipeline/src/hosted/studio/dependency-graph.ts";
 import { runDocumentControls, type ControlFileInput } from "../../packages/pipeline/src/hosted/studio/instruments/controls.ts";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentDeps, type StudioMediaInstrumentEntry } from "../../packages/pipeline/src/hosted/studio/instruments/index.ts";
-import { assemblyEditJudge } from "../../packages/pipeline/src/hosted/studio/instruments/edit-validity-judge.ts";
+import { packManifest, packRoot } from "../../packages/pipeline/src/hosted/studio/pack-link.ts";
+import { loadStudioPack, studioGateControlsDir } from "../../packages/pipeline/src/hosted/studio/pack/load.ts";
+import type { StudioPackManifest } from "../../packages/pipeline/src/hosted/studio/pack/api.ts";
+import { importClosure, instrumentClosure } from "../../packages/pipeline/src/hosted/studio/pack/closure.ts";
+export { importClosure } from "../../packages/pipeline/src/hosted/studio/pack/closure.ts";
+const instrumentDeclarations: StudioPackManifest["instruments"] = packManifest.instruments;
 
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-export const CONTROLS_DIR = "packs/house/controls";
-export const DATA_PATH = "packages/pipeline/src/hosted/studio/release-data.ts";
-export const COVERAGE_FLOOR_PATH = "packs/house/content/coverage-floor.json";
+export const CONTROLS_DIR = resolve(packRoot(), "controls");
+export const DATA_PATH = resolve(packRoot(), "release.json");
+export const COVERAGE_FLOOR_PATH = resolve(packRoot(), "content/coverage-floor.json");
 
-const INSTRUMENTS_DIR = "packages/pipeline/src/hosted/studio/instruments";
-
-/**
- * The module each implemented instrument runs. Its implementation digest covers this file's local import closure, and the
- * SHARED_IMPLEMENTATION_FILES: the registry's wrappers and the controls runner, whose bytes every instrument's behaviour
- * runs through. A byte in index.ts or controls.ts therefore moves all five digests; a byte in one module moves only its own.
- */
-export const INSTRUMENT_MODULES: Readonly<Record<string, string>> = {
- "audio-plan-preflight": `${INSTRUMENTS_DIR}/audio-plan-preflight.ts`,
- "join-sound-timing": `${INSTRUMENTS_DIR}/join-sound-timing.ts`,
- "plan-preflight": `${INSTRUMENTS_DIR}/plan-preflight.ts`,
- "plan-preflight-new-checks": `${INSTRUMENTS_DIR}/new-checks.ts`,
- "canon-guard": `${INSTRUMENTS_DIR}/canon-guard.ts`,
- "board-index": `${INSTRUMENTS_DIR}/board-index.ts`,
- "series-inheritance-digest": `${INSTRUMENTS_DIR}/series-inheritance.ts`,
- "shared-inheritance-digest": `${INSTRUMENTS_DIR}/shared-inheritance.ts`,
- "intro-conformance": `${INSTRUMENTS_DIR}/intro-conformance-check.ts`,
- "intro-cut-conformance": `${INSTRUMENTS_DIR}/intro-cut-conformance.ts`,
- "voice-continuity": `${INSTRUMENTS_DIR}/voice-continuity.ts`,
- "authoring-checks": `${INSTRUMENTS_DIR}/authoring-checks.ts`,
- "animatic-render-otio": `${INSTRUMENTS_DIR}/animatic-render-otio.ts`,
- "animatic-currency": `${INSTRUMENTS_DIR}/animatic-currency.ts`,
- // W2-MEASURE picture slice: the media instruments of media/picture.ts.
- "still-decode-dimensions": `${INSTRUMENTS_DIR}/media/picture.ts`,
- "still-forbidden-text": `${INSTRUMENTS_DIR}/media/picture.ts`,
- "still-plate-state": `${INSTRUMENTS_DIR}/media/picture.ts`,
- "container-facts-ffprobe": `${INSTRUMENTS_DIR}/media/picture.ts`,
- "shot-inspection": `${INSTRUMENTS_DIR}/media/picture.ts`,
- "technique-starts-on-still": `${INSTRUMENTS_DIR}/media/picture.ts`,
- "passage-join-instruments": `${INSTRUMENTS_DIR}/media/joins.ts`,
- "bridge-continuity-composite": `${INSTRUMENTS_DIR}/media/joins.ts`,
- // W2-MEASURE sound slice: the six sound instruments share one host module.
- "narration-overlap": `${INSTRUMENTS_DIR}/media/sound.ts`,
- "audio-duration-transcript-continuity": `${INSTRUMENTS_DIR}/media/sound.ts`,
- "score-duration-continuity": `${INSTRUMENTS_DIR}/media/sound.ts`,
- "sound-duration-continuity": `${INSTRUMENTS_DIR}/media/sound.ts`,
- "audio-cohesion-rendered-mix": `${INSTRUMENTS_DIR}/media/sound.ts`,
- "loudness-measured": `${INSTRUMENTS_DIR}/media/sound.ts`,
- // W2-MEASURE delivery slice and its finish.
- "claim-integrity": `${INSTRUMENTS_DIR}/claim-integrity.ts`,
- // The digest is taken over the judge's closure: it imports the instrument and assembly's own build, so a byte of either moves it.
- "edit-validity-buildtimeline": `${INSTRUMENTS_DIR}/edit-validity-judge.ts`,
- "caption-timing-vs-narration-cues": `${INSTRUMENTS_DIR}/caption-timing.ts`,
- "conformance-to-locked-edit": `${INSTRUMENTS_DIR}/conformance.ts`,
- "archive-matches-request": `${INSTRUMENTS_DIR}/media/archive.ts`,
- "package-inspection": `${INSTRUMENTS_DIR}/media/package.ts`,
-};
-
-/** The files whose own bytes every implemented instrument's implementation digest covers, whatever its module. */
-export const SHARED_IMPLEMENTATION_FILES: readonly string[] = [`${INSTRUMENTS_DIR}/index.ts`, `${INSTRUMENTS_DIR}/controls.ts`];
 
 export const MEDIA_CONTROLS_DIR = `${CONTROLS_DIR}/media`;
 export const CONFIRMATIONS_DIR = `${CONTROLS_DIR}/confirmations`;
 export const MEDIA_FILES_DIR = `${MEDIA_CONTROLS_DIR}/files`;
 export const TOOLS_DIR = "contracts/studio/tools";
-const WORKER_DIR = "packages/bridge/inspection-worker";
-
-/**
- * What a worker-run instrument measures through: the worker modules that run its operation (their import closure joins the
- * implementation digest) and the tools whose declared commands those modules run. The command table and the runner every declared
- * command goes through (WORKER_COMMAND_MODULES) join the digest of an instrument that runs a tool, and so does each tool's contract as
- * a leaf, because the registry reads those files at run time and no import reaches them. An instrument whose checks only a model reads
- * runs no worker module and no tool. Every media instrument is listed, and no document instrument is.
- */
-export type InstrumentWorker = { readonly modules: readonly string[]; readonly tools: readonly string[]; /** The table that routes the operation to these modules: its own bytes join the digest, so removing or changing a route moves it. */ readonly dispatch?: string };
-const PICTURE_WORKER: InstrumentWorker = { modules: [`${WORKER_DIR}/measure-picture-ops.ts`], tools: ["ffmpeg", "ffprobe"], dispatch: `${WORKER_DIR}/measure-picture.ts` };
-const SOUND_WORKER: InstrumentWorker = { modules: [`${WORKER_DIR}/measure-sound-ops.ts`], tools: ["ffmpeg", "ffprobe", "whisper"], dispatch: `${WORKER_DIR}/measure-sound.ts` };
-const READ_ONLY: InstrumentWorker = { modules: [], tools: [] };
-export const INSTRUMENT_WORKERS: Readonly<Record<string, InstrumentWorker>> = {
- "still-decode-dimensions": PICTURE_WORKER,
- "still-forbidden-text": READ_ONLY,
- "still-plate-state": READ_ONLY,
- "container-facts-ffprobe": PICTURE_WORKER,
- "shot-inspection": PICTURE_WORKER,
- "technique-starts-on-still": PICTURE_WORKER,
- "passage-join-instruments": PICTURE_WORKER,
- "bridge-continuity-composite": PICTURE_WORKER,
- "narration-overlap": SOUND_WORKER,
- "audio-duration-transcript-continuity": SOUND_WORKER,
- "score-duration-continuity": SOUND_WORKER,
- "sound-duration-continuity": SOUND_WORKER,
- "audio-cohesion-rendered-mix": SOUND_WORKER,
- "loudness-measured": SOUND_WORKER,
- "archive-matches-request": { modules: [`${WORKER_DIR}/delivery-archive.ts`], tools: [], dispatch: `${WORKER_DIR}/measure-delivery.ts` },
- "package-inspection": { modules: [`${WORKER_DIR}/delivery-package.ts`], tools: ["ffmpeg", "ffprobe"], dispatch: `${WORKER_DIR}/measure-delivery.ts` },
-};
-
-/** The worker's own bytes every worker-run instrument's digest covers: the decoder's route into the dispatcher, and the request reader, the file digest checks and the operation dispatch. */
-export const SHARED_WORKER_FILES: readonly string[] = [`${WORKER_DIR}/measure.ts`, `${WORKER_DIR}/decode.ts`];
-
-/** The declared command table and the command runner; their import closure joins the digest of every instrument that runs a declared tool. */
-export const WORKER_COMMAND_MODULES: readonly string[] = ["packages/pipeline/src/hosted/studio/tools.ts", "packages/bridge/src/tool-command.ts"];
 
 /** A repository file reader, by repository path. The generator reads through it, so a test can change one byte. */
 export type SourceReader = (path: string) => Uint8Array;
@@ -142,11 +60,11 @@ export type GateReleaseInput = {
  readonly graphSha256: string;
  /** The instruments of the graph's non-human evidence nodes, sorted. */
  readonly graphInstruments: readonly string[];
- /** Every manifest under packs/house/controls/, as repository paths and bytes. */
+ /** Every manifest under the linked pack's controls directory. */
  readonly controls: readonly { readonly file: string; readonly bytes: Uint8Array }[];
  /** Accepted confirmation records, as repository paths and bytes. */
  readonly confirmations?: readonly { readonly file: string; readonly bytes: Uint8Array }[];
- /** Every manifest under packs/house/controls/media/ (the .json files), as repository paths and bytes. */
+ /** Every manifest under the linked pack's media controls directory. */
  readonly mediaControls: readonly { readonly file: string; readonly bytes: Uint8Array }[];
  /** The least coverage preserved from the committed media sets. */
  readonly coverageFloor?: CoverageFloor;
@@ -159,79 +77,33 @@ export type GateReleaseInput = {
 
 type InstrumentRelease = StudioGateRelease["instruments"][string];
 
-const SPECIFIER = /(?:\bfrom\s*|\bimport\s*\(\s*|\bimport\s+)["'](\.{1,2}\/[^"'\n]+)["']/g;
 
 const decoder = new TextDecoder();
 
-/**
- * The local import closure of a module: each repository file it reaches through relative imports, with its sha256. A
- * TypeScript file's relative imports are followed. Any other file (a data file such as JSON) is a leaf.
- */
-export function importClosure(module: string, read: SourceReader): Record<string, string> {
- const hashes: Record<string, string> = {};
- const pending = [module];
- while (pending.length > 0) {
-  const file = pending.pop()!;
-  if (Object.hasOwn(hashes, file)) continue;
-  const bytes = read(file);
-  hashes[file] = createHash("sha256").update(bytes).digest("hex");
-  if (!file.endsWith(".ts")) continue;
-  for (const match of decoder.decode(bytes).matchAll(SPECIFIER)) {
-   pending.push(posix.normalize(posix.join(posix.dirname(file), match[1]!)));
-  }
- }
- return hashes;
-}
 
-/**
- * The files an instrument's implementation digest covers, with their sha256: its module's import closure, the closure of each
- * worker module it measures through, the shared files' own bytes, and for a worker-run instrument the worker's request reader, and
- * when it runs a declared tool the command table and runner (their closure) and each tool's contract.
- */
 export function implementationClosure(id: string, module: string, read: SourceReader): Record<string, string> {
- const closure = importClosure(module, read);
- const worker = Object.hasOwn(INSTRUMENT_WORKERS, id) ? INSTRUMENT_WORKERS[id] : undefined;
- const own = (file: string): string => sha256(read(file));
- if (worker !== undefined) {
-  for (const entry of worker.modules) Object.assign(closure, importClosure(entry, read));
-  if (worker.modules.length > 0) for (const file of SHARED_WORKER_FILES) closure[file] = own(file);
-  if (worker.dispatch !== undefined) closure[worker.dispatch] = own(worker.dispatch);
-  if (worker.tools.length > 0) {
-   for (const entry of WORKER_COMMAND_MODULES) Object.assign(closure, importClosure(entry, read));
-   for (const tool of worker.tools) closure[`${TOOLS_DIR}/${tool}.json`] = own(`${TOOLS_DIR}/${tool}.json`);
-  }
- }
- for (const file of SHARED_IMPLEMENTATION_FILES) closure[file] = own(file);
- const sorted: Record<string, string> = {};
- for (const path of Object.keys(closure).sort()) sorted[path] = closure[path]!;
- if (Object.hasOwn(sorted, DATA_PATH)) throw new Error(`the closure of ${id} reaches ${DATA_PATH}, which the closure would then digest`);
- return sorted;
+ return instrumentClosure({ ...instrumentDeclarations[id], module }, read);
 }
 
-/** The implementation digest of an instrument: studioDigest over its closure, keys sorted. */
 export function implementationDigest(id: string, module: string, read: SourceReader): string {
  return studioDigest(implementationClosure(id, module, read));
 }
 
-export const TECHNIQUES_DIR = "packs/house/content/techniques";
-const TECHNIQUE_INDEX = "packages/pipeline/src/hosted/studio/techniques/index.ts";
+export const TECHNIQUES_DIR = resolve(packRoot(), "content/techniques");
+const TECHNIQUE_INDEX = "pack:checks/techniques/index.ts";
 
-/** Bind each declared implementation's local import closure and the trusted implementation map. */
 export function techniqueImplementationDigests(read: SourceReader, manifests: readonly string[]): Readonly<Record<string, string>> {
  const result: Record<string, string> = {};
- const indexDigest = createHash("sha256").update(read(TECHNIQUE_INDEX)).digest("hex");
+ const indexDigest = sha256(read(TECHNIQUE_INDEX));
  for (const file of [...manifests].sort()) {
   const parsed = validateStudioTechnique(parseJson(read(file)));
   if (!parsed.valid || file !== `${TECHNIQUES_DIR}/${parsed.value.id}.json`) throw new Error(`invalid technique manifest: ${file}`);
   if (parsed.value.implementation === null) continue;
-  const relative = parsed.value.implementation.module;
-  if (!/^techniques\/[a-z][a-z0-9-]*\.ts$/.test(relative)) throw new Error(`invalid technique module: ${relative}`);
-  const module = `packages/pipeline/src/hosted/studio/${relative}`;
-  const closure = importClosure(module, read);
+  const path = parsed.value.implementation.module;
+  if (!/^checks\/techniques\/[a-z][a-z0-9-]*\.ts$/.test(path)) throw new Error(`invalid technique module: ${path}`);
+  const closure = importClosure(`pack:${path}`, read);
   closure[TECHNIQUE_INDEX] = indexDigest;
-  if (Object.hasOwn(closure, DATA_PATH)) throw new Error(`the closure of ${module} reaches ${DATA_PATH}, which the closure would then digest`);
-  if (Object.hasOwn(result, parsed.value.id)) throw new Error(`duplicate technique: ${parsed.value.id}`);
-  result[parsed.value.id] = studioDigest(Object.fromEntries(Object.entries(closure).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)));
+  result[parsed.value.id] = studioDigest(Object.fromEntries(Object.entries(closure).sort(([a], [b]) => a.localeCompare(b))));
  }
  return result;
 }
@@ -284,24 +156,23 @@ export function assertCoverageFloorBase(current: CoverageFloor, base: CoverageFl
  assertCoverageFloor(current, baseMedia);
 }
 
-/** Where a base commit from before the floor and the media sets moved into the house pack kept them. */
+/** Earlier public releases stored their floor alongside the engine contracts. */
 const LEGACY_COVERAGE_FLOOR_PATH = "contracts/studio/coverage-floor.json";
-const LEGACY_MEDIA_CONTROLS_DIR = "manifests/studio-controls/media";
 
 /** Read only the trusted commit's floor, or its media sets during the one-time bootstrap. */
 export function floorAtRef(ref: string, git: (args: readonly string[]) => string = (args) =>
- execFileSync("git", args, { cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })): { floor: CoverageFloor | null; media?: CoverageFloor } {
+ execFileSync("git", args, { cwd: REPO_ROOT, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }), baseMediaDir?: string): { floor: CoverageFloor | null; media?: CoverageFloor } {
  if (!ref || ref.startsWith("-") || /[\s:]/.test(ref)) throw new Error("invalid coverage base ref");
+ if (baseMediaDir !== undefined && (!/^[a-zA-Z0-9_.-]+(?:\/[a-zA-Z0-9_.-]+)*$/.test(baseMediaDir) || baseMediaDir.split("/").some((part) => part === "." || part === ".." || part.startsWith("-")))) throw new Error("invalid base media directory");
  const commit = git(["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]).trim();
  if (!/^[a-f0-9]{40,64}$/.test(commit)) throw new Error("invalid coverage base commit");
- for (const path of [COVERAGE_FLOOR_PATH, LEGACY_COVERAGE_FLOOR_PATH]) {
+ for (const path of [relative(REPO_ROOT, COVERAGE_FLOOR_PATH), LEGACY_COVERAGE_FLOOR_PATH]) {
   if (git(["ls-tree", "--name-only", commit, "--", path]).trim() === path) return { floor: parseCoverageFloor(JSON.parse(git(["show", `${commit}:${path}`]))) };
  }
  const media: { file: string; bytes: Buffer }[] = [];
- for (const directory of [MEDIA_CONTROLS_DIR, LEGACY_MEDIA_CONTROLS_DIR]) {
+ for (const directory of [relative(REPO_ROOT, MEDIA_CONTROLS_DIR), ...(baseMediaDir === undefined ? [] : [baseMediaDir])]) {
   const names = git(["ls-tree", "-r", "--name-only", "-z", commit, "--", directory]).split("\0")
    .filter((path) => path.startsWith(`${directory}/`) && /^[^/]+\.json$/.test(path.slice(directory.length + 1))).sort();
-  // A set is labelled by where the engine reads it today, whichever folder the base commit kept it in.
   for (const path of names) media.push({ file: `${MEDIA_CONTROLS_DIR}/${path.slice(directory.length + 1)}`, bytes: Buffer.from(git(["show", `${commit}:${path}`])) });
   if (media.length > 0) break;
  }
@@ -385,7 +256,7 @@ function confirmedArming(input: GateReleaseInput, file: string, bytes: Uint8Arra
   runDigest: confirmation.runDigest, checks, judge,
  });
  if (confirmation.recordDigest !== expected) throw new Error(`confirmation record digest mismatch: ${instrument}.${medium}`);
- const entry = STUDIO_INSTRUMENTS[instrument];
+ const entry = STUDIO_INSTRUMENTS()[instrument];
  if (entry === undefined) throw new Error(`confirmation has no registered executor: ${instrument}.${medium}`);
  if (checks.length === 0 || checks.some((check) => !Object.hasOwn(entry.labels, check))) throw new Error(`confirmation names unknown checks: ${instrument}.${medium}`);
  for (const check of checks) {
@@ -405,24 +276,21 @@ function confirmedArming(input: GateReleaseInput, file: string, bytes: Uint8Arra
  return { confirmation, manifest, manifestDigest };
 }
 
-/** Pure: the release value for the given inputs. Throws when an implemented instrument has no module or no worker declaration, or the result does not validate. */
+/** Pure: the release value for the given inputs. Throws when an implemented instrument has no module or the result does not validate. */
 export function buildGateRelease(input: GateReleaseInput): StudioGateRelease {
  if (input.coverageFloor !== undefined) assertCoverageFloor(input.coverageFloor, mediaCoverage(input.mediaControls));
  const files: ControlFileInput[] = input.controls.map((item) => ({ file: item.file, json: parseJson(item.bytes) }));
  const outcome = runDocumentControls(files, input.deps);
- const ids = [...new Set([...input.graphInstruments, ...Object.keys(STUDIO_INSTRUMENTS)])].sort();
+ const ids = [...new Set([...input.graphInstruments, ...Object.keys(STUDIO_INSTRUMENTS())])].sort();
  const instruments: Record<string, InstrumentRelease> = {};
  for (const id of ids) {
-  const entry = Object.hasOwn(STUDIO_INSTRUMENTS, id) ? STUDIO_INSTRUMENTS[id] : undefined;
+  const entry = Object.hasOwn(STUDIO_INSTRUMENTS(), id) ? STUDIO_INSTRUMENTS()[id] : undefined;
   if (entry === undefined) {
    instruments[id] = { implementationDigest: null, controls: {} };
    continue;
   }
-  const module = Object.hasOwn(INSTRUMENT_MODULES, id) ? INSTRUMENT_MODULES[id] : undefined;
-  if (module === undefined) throw new Error(`implemented instrument ${id} has no module in INSTRUMENT_MODULES`);
-  if ((entry.kind === "media") !== Object.hasOwn(INSTRUMENT_WORKERS, id)) {
-   throw new Error(entry.kind === "media" ? `media instrument ${id} has no worker declaration in INSTRUMENT_WORKERS` : `document instrument ${id} has a worker declaration in INSTRUMENT_WORKERS`);
-  }
+  const module = instrumentDeclarations[id]?.module;
+  if (module === undefined) throw new Error(`implemented instrument ${id} has no module declaration`);
   if (entry.kind === "media") {
    instruments[id] = { implementationDigest: implementationDigest(id, module, input.read), controls: mediaControlDigests(id, entry, input) };
    continue;
@@ -452,27 +320,23 @@ export function buildGateRelease(input: GateReleaseInput): StudioGateRelease {
  return release;
 }
 
-const HEADER = [
- "// Generated by scripts/studio/gate-release.ts from packs/house/controls/ and the instrument registry. Do not edit.",
- 'import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";',
- "",
- "/** The gate release the process runs (L54): the graph sha, and per instrument its implementation digest and the digest of each control set it has. */",
-];
+
 
 /** Pure: the exact text of the generated module for the given inputs. One-space indentation, as hosted/studio files use. */
 export function renderGateRelease(input: GateReleaseInput): string {
- const release = buildGateRelease(input);
- return [...HEADER, `export const STUDIO_GATE_RELEASE: StudioGateRelease = ${JSON.stringify(release, null, 1)};`, "",
-  "/** Import-closure digests of the shipped technique implementations. */",
- `export const STUDIO_TECHNIQUE_IMPLEMENTATION_DIGESTS: Readonly<Record<string, string>> = ${JSON.stringify(techniqueImplementationDigests(input.read, input.techniques), null, 1)};`, ""].join("\n");
+ return `${JSON.stringify({ gate: buildGateRelease(input), techniqueImplementationDigests: techniqueImplementationDigests(input.read, input.techniques) }, null, 2)}\n`;
 }
 
 /** The reader over the repository on disk. */
-export const readRepo: SourceReader = (path) => readFileSync(resolve(REPO_ROOT, path));
+export const readRepo: SourceReader = (path) => {
+ if (path.startsWith("engine:")) return readFileSync(resolve(REPO_ROOT, path.slice(7)));
+ if (path.startsWith("pack:")) return readFileSync(resolve(packRoot(), path.slice(5)));
+ return readFileSync(resolve(REPO_ROOT, path));
+};
 
 /** The inputs of the repository as committed: the graph constant, every manifest on disk, the real registry and catalog. */
 export function repoInput(): GateReleaseInput {
- const instrumentNodes = STUDIO_DEPENDENCY_GRAPH.evidence.filter((node) => node.authority !== "human");
+ const instrumentNodes = STUDIO_DEPENDENCY_GRAPH().evidence.filter((node) => node.authority !== "human");
  const graphInstruments = [...new Set(instrumentNodes.map((node) => node.instrument))].sort();
  const graphMedia: Record<string, string[]> = {};
  for (const node of instrumentNodes) graphMedia[node.instrument] = [...new Set([...(graphMedia[node.instrument] ?? []), ...node.media])].sort();
@@ -481,17 +345,17 @@ export function repoInput(): GateReleaseInput {
   .sort()
   .map((name) => ({ file: `${directory}/${name}`, bytes: readFileSync(resolve(REPO_ROOT, directory, name)) }));
  return {
-  graphSha256: STUDIO_DEPENDENCY_GRAPH_SHA256,
+  graphSha256: STUDIO_DEPENDENCY_GRAPH_SHA256(),
   graphInstruments,
   graphMedia,
   // The confirmer list is the Checks screens' authorization data, not a control set: it never reaches the release.
   controls: manifests(CONTROLS_DIR).filter((item) => item.file !== `${CONTROLS_DIR}/confirmers.json`),
   confirmations: existsSync(resolve(REPO_ROOT, CONFIRMATIONS_DIR)) ? manifests(CONFIRMATIONS_DIR) : [],
-  mediaControls: manifests(MEDIA_CONTROLS_DIR),
+  mediaControls: existsSync(MEDIA_CONTROLS_DIR) ? manifests(MEDIA_CONTROLS_DIR) : [],
   coverageFloor: parseCoverageFloor(parseJson(readRepo(COVERAGE_FLOOR_PATH))),
   techniques: readdirSync(resolve(REPO_ROOT, TECHNIQUES_DIR)).filter((name) => name.endsWith(".json")).sort().map((name) => `${TECHNIQUES_DIR}/${name}`),
   read: readRepo,
-  deps: { isProven: createIsProvenFromRegistry(loadControlsRegistry()), catalog: loadProviderCatalog().entries, editJudge: assemblyEditJudge },
+  deps: { isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())), catalog: loadProviderCatalog().entries, editJudge: loadStudioPack().code.hooks.editValidityJudge },
  };
 }
 
@@ -505,7 +369,10 @@ function main(argv: readonly string[]): number {
  if (baseIndex >= 0) {
   const ref = argv[baseIndex + 1];
   if (ref === undefined || ref.startsWith("--")) throw new Error("--floor-base needs a ref");
-  const base = floorAtRef(ref);
+  const directoryIndex = argv.indexOf("--floor-base-media-dir");
+  const baseMediaDir = directoryIndex < 0 ? undefined : argv[directoryIndex + 1];
+  if (directoryIndex >= 0 && (baseMediaDir === undefined || baseMediaDir.startsWith("--"))) throw new Error("--floor-base-media-dir needs a directory");
+  const base = floorAtRef(ref, undefined, baseMediaDir);
   assertCoverageFloorBase(floor, base.floor, base.media);
  }
  if (argv.includes("--update-floor")) {

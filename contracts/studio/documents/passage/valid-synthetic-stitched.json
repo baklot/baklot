@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "sample-stitched",
+  "intent": "Two fictional harbor shots meet at a cut.",
+  "segments": [
+    "SH01",
+    "SH02"
+  ],
+  "construction": "stitched",
+  "continuity": {
+    "subjects": [
+      "lantern"
+    ],
+    "geography": "A pier extends over water.",
+    "lighting": "Dawn light.",
+    "cameraPath": "Locked wide.",
+    "audioBed": "Soft waves."
+  }
+}

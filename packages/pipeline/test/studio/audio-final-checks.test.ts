@@ -234,7 +234,7 @@ test("audio Final checks plays the exact mixed program and holds it after consen
     const finished = await runStudioReviewMedia({ ...rt, media: { ...rt.media, tool } }, w.address, requested.record.id, { runner: "qc-fixture" });
     expect(finished.state, JSON.stringify(finished.failure)).toBe("finished");
     expect(called).toEqual([wav.digest]);
-    const options = { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: false, timeZone: "UTC" };
+    const options = { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: false, timeZone: "UTC" };
     const view = await readStudioStageView(rt, w.address, w.person, "qc", options);
     expect(view.made.kind).toBe("player");
     if (view.made.kind !== "player") throw new Error("Final checks did not expose a player");

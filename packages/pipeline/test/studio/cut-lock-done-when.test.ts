@@ -202,7 +202,7 @@ describe("the masters: derivable only after the cut lock, written as transform r
     const takes = await takeRefs(db, GENERATED);
     await writeCut(db, takes);
     const inputs = ["finished-cut", "program-mix", "master-spec", "captions", "script"] as const;
-    expect(STUDIO_DEPENDENCY_GRAPH.artifactTypes.master.inputs.map((input) => input.selector))
+    expect(STUDIO_DEPENDENCY_GRAPH().artifactTypes.master.inputs.map((input) => input.selector))
       .toEqual(["edit-decision@locked", ...inputs]);
     const withoutNewInputs = (state: StudioBindingState): StudioBindingState => ({
       ...state,

@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "projects": [
+    {
+      "projectId": "f1-series",
+      "kind": "series",
+      "title": "Harbor at dawn",
+      "label": null,
+      "parentId": "own",
+      "plannedEpisodes": 1,
+      "createdAt": "2026-01-01T00:00:00Z",
+      "createdBy": {
+        "kind": "system",
+        "component": "studio-starter"
+      }
+    }
+  ],
+  "placements": [
+    {
+      "productionId": "f1-e01",
+      "projectId": "f1-series",
+      "placedAt": "2026-01-01T00:00:00Z",
+      "placedBy": {
+        "kind": "system",
+        "component": "studio-starter"
+      }
+    }
+  ]
+}

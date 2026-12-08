@@ -224,11 +224,11 @@ export async function checksPath(context: ChecksPathContext): Promise<void> {
     lines.push(`release arms ${L_G_INSTRUMENT} for ${L_G_MEDIUM} on checks ${armed.checks.join(", ")}, bound to confirmation ${callId}`);
 
     // ---- the armed check decides on stills; the same stills through the production port and the real worker -----------------
-    const nodes = STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[];
+    const nodes = STUDIO_DEPENDENCY_GRAPH().evidence as unknown as readonly StudioEvidenceNode[];
     const stillNode = nodes.find((node) => node.instrument === L_G_INSTRUMENT);
     requireThat(stillNode !== undefined, "the graph has no node for the still instrument");
     const confirmed = await loadStudioCheckCalls(db, armedRelease);
-    const entry = STUDIO_INSTRUMENTS[L_G_INSTRUMENT];
+    const entry = STUDIO_INSTRUMENTS()[L_G_INSTRUMENT];
     requireThat(entry?.kind === "media", `${L_G_INSTRUMENT} is not a registered media instrument`);
     const verdicts: string[] = [];
     for (const [label, example] of [["good", media.good], ["sketch", media.sketchSize]] as const) {

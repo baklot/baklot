@@ -72,7 +72,7 @@ export async function loadStudioCheckCandidate(sources: Pick<StudioCheckSources,
 
 /** Only files of checks this set can run are required for a mechanical confirmation. */
 export function studioCheckFilesMissing(candidate: StudioCheckCandidate): boolean {
- const entry = STUDIO_INSTRUMENTS[candidate.manifest.instrument];
+ const entry = STUDIO_INSTRUMENTS()[candidate.manifest.instrument];
  const unbuilt = candidate.manifest.kind === "measurement" && entry?.kind === "media" ? entry.judged : [];
  const required = new Set(candidate.manifest.controls.filter(control => !unbuilt.includes(control.check)).flatMap(control => control.subject.media.map(file => file.sha256)));
  return candidate.files.some(file => required.has(file.sha256) && !file.present);
@@ -90,7 +90,7 @@ function validateRun(candidate: StudioCheckCandidate, run: StudioCheckRun, head:
  if (checks.length === 0 || new Set(checks).size !== checks.length || checks.some((v, i) => v !== run.checks[i])) return refuse("run_not_met");
  if ((candidate.manifest.kind === "read") !== (run.judge !== null)) return refuse("run_not_met");
  const controls = candidate.manifest.controls;
- const entry = STUDIO_INSTRUMENTS[candidate.manifest.instrument];
+ const entry = STUDIO_INSTRUMENTS()[candidate.manifest.instrument];
  const unbuilt = candidate.manifest.kind === "measurement" && entry?.kind === "media" ? entry.judged : [];
  const active = controls.filter(control => !unbuilt.includes(control.check));
  const expectedChecks = [...new Set(active.map(control => control.check))].sort();

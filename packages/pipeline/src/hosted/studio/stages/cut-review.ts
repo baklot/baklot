@@ -47,12 +47,12 @@ export async function readCutLockCalls(rt: StudioRuntime, address: StudioAddress
   const edit = await readStudioArtifact(rt.db, { ...address, artifactId: "edit-decision" });
   if (edit === null) throw new StudioStageCallRefused("not_ready", "Nothing is open for your call here yet.");
   const before = await readStageSourceFence(rt.db, address, null);
-  const view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   const inputs: readonly CutInput[] = studioTransitionsRole(view.state) === "joins" ? [...CUT_INPUTS, "bridges"] : CUT_INPUTS;
   const registry = loadStudioStageRegistry();
   const calls: { stageId: CutInput; head: StudioStageCallsHead; call: StageCall; source: StudioStageSourceFence }[] = [];
   for (const stageId of inputs) {
-    const { binding, source } = await readStageBinding(rt.db, address, registry.byId[stageId], rt.release ?? STUDIO_GATE_RELEASE);
+    const { binding, source } = await readStageBinding(rt.db, address, registry.byId[stageId], rt.release ?? STUDIO_GATE_RELEASE());
     const head = await readStageCallsHead(rt.db, address, stageId);
     const call = stageCallState(await readStageCalls(rt.db, address, stageId, head), binding.digest);
     const ref = binding.artifacts.find((item) => item.artifactId === "edit-decision");
@@ -112,7 +112,7 @@ export const decision: StudioStageDecisionHandler = {
   },
   async prepare(rt, address, input) {
     const fence = await readCutLockCalls(rt, address);
-    const readiness = await cutLockReadiness(rt, address, input.person, { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] });
+    const readiness = await cutLockReadiness(rt, address, input.person, { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] });
     if (!readiness.ready && !(input.call === "send_back" && isStudioConsentHeldLine(readiness.why))) {
       const line = readiness.why ?? "The cut is not ready.";
       throw new StudioStageCallRefused("not_ready", line, line);
@@ -130,7 +130,7 @@ export const decision: StudioStageDecisionHandler = {
   },
   async record(rt, address, input, options) {
     const fence = await readCutLockCalls(rt, address);
-    const readiness = await cutLockReadiness(rt, address, input.person, { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] });
+    const readiness = await cutLockReadiness(rt, address, input.person, { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] });
     if (!readiness.ready) {
       const challenge = isStudioConsentHeldLine(readiness.why) ? await readStudioReviewChallenge(rt.db, address, input.challengeId) : null;
       if (challenge?.challenge.decision !== "reject") {

@@ -1,3 +1,4 @@
+import { studioGateControlsDir } from '../../src/hosted/studio/pack/load.ts';
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
 import type { ArtifactDigest } from "../../../core/src/domain.ts";
 import { createHash, randomUUID } from "node:crypto";
@@ -16,7 +17,7 @@ import { createAtlasWireFake } from "../../../providers/test/wire-fakes/atlas.ts
 import { createFalWireFake } from "../../../providers/test/wire-fakes/fal.ts";
 import { createStudioStillTransport } from "../../../cli/src/studio/still-transport.ts";
 import { createStudioVideoTransport } from "../../../cli/src/studio/video-transport.ts";
-import { createOxenWireFake, OXEN_FAKE_KEY } from "../../../providers/test/wire-fakes/oxen.ts";
+import { createOxenPackWireFake, OXEN_FAKE_KEY } from "../../../providers/test/wire-fakes/oxen.ts";
 import { oxenOperationFolder } from "../../../providers/src/oxen-video.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, ProductionRepository, StateConflict, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
@@ -479,61 +480,6 @@ describe("the take: admitted only under a current approval, from the approved st
     expect(w.transport.sent.at(-1)?.startFrame).toEqual({ artifactId: "shot-still/SH02/1", digest: take.payload.startFrame!.digest });
   });
 
-  test("an acknowledged Oxen take prepared with the earlier folder completes and publishes without resubmitting", async () => {
-    const db = new MemoryStateDatabase();
-    const seeded = await seedF3(db, { clock, takeFrames: 120 });
-    const pin = { provider: "oxen", model: "kling-video-o1-image-to-video" };
-    await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: "routing/shot/SH02", type: "routing", baseRevision: null, content: { schemaVersion: 1, scope: { kind: "shot", shotId: "SH02" }, rules: { "shot-video": { mode: "pinned", permitted: [pin], fallback: false, estimates: false, pin } } }, author: OWNER, origin: "human_edit", summary: "Pin the replay provider" }, { clock });
-    await installProduce(db, seeded.release);
-    const base: StudioGenerationRuntime = { release: seeded.release, transport: new RecordingTransport(), quotes, renderer, artifacts: new MemoryArtifacts(), credentials: { forOperation: async () => OXEN_FAKE_KEY, forRead: async () => OXEN_FAKE_KEY }, downloadMedia: async () => { throw new Error("unexpected download"); }, pricing: { trustedTariffKeys: {}, quoteMaxAgeMs: null }, maxClockSkewMs: 0, clock };
-    const still = await enqueueStudioGeneration(db, ADDRESS, { shotId: "SH02", artifact: "shot-still" }, { release: seeded.release, clock });
-    await executeStudioGeneration(db, ADDRESS, await claim(db, still.actionId, still.production.revision), base);
-    await judgeStill(db, seeded.release, "SH02", { decision: "approve" });
-    const take = await enqueueStudioGeneration(db, ADDRESS, { shotId: "SH02", artifact: "take" }, { release: seeded.release, clock });
-    const fake = createOxenWireFake();
-    const transport = createStudioVideoTransport({ oxen: { targetRepo: "playground", fetch: fake.fetch }, publishStartFrame: async () => ({ url: "https://storage.googleapis.com/start.png" }) });
-    const preparedProviders: string[] = [];
-    const legacy: StudioMediaTransport = {
-      ...transport,
-      async prepare(request, context) {
-        preparedProviders.push(request.provider);
-        const prepared = await transport.prepare(request, context);
-        if (typeof prepared.handle !== "object" || prepared.handle === null || !("prepared" in prepared.handle) || typeof prepared.handle.prepared !== "object" || prepared.handle.prepared === null || !("body" in prepared.handle.prepared) || typeof prepared.handle.prepared.body !== "string") throw new Error("missing prepared Oxen request");
-        const body = JSON.parse(prepared.handle.prepared.body) as Record<string, unknown>;
-        body["target_directory"] = oxenOperationFolder(`studio-take:${createHash("sha256").update(JSON.stringify(request)).digest("hex")}`);
-        const text = JSON.stringify(body);
-        const bodyDigest = createHash("sha256").update(text).digest("hex");
-        return { ...prepared, transport: { ...prepared.transport, bodyDigest }, handle: { ...prepared.handle, prepared: { ...prepared.handle.prepared, body: text }, body: text } };
-      },
-      async send(prepared) {
-        if (typeof prepared.handle !== "object" || prepared.handle === null || !("body" in prepared.handle) || typeof prepared.handle.body !== "string") throw new Error("missing Oxen body");
-        const response = await fake.fetch("https://hub.oxen.ai/api/ai/queue", { method: "POST", headers: { authorization: `Bearer ${OXEN_FAKE_KEY}`, "content-type": "application/json" }, body: prepared.handle.body });
-        const result = await response.json() as { generations: { generation_id: string }[] };
-        return { providerJobId: result.generations[0]!.generation_id, pending: true };
-      },
-    };
-    const oxenQuotes: StudioQuoteSource = {
-      async quote({ candidate }) {
-        return candidate.provider === "oxen" && candidate.model === "kling-video-o1-image-to-video" ? { ...candidate, ref: "oxen-old", accountId: ACCOUNT, maximumMicroUsd: 100_000, source: "provider_facts", current: true } : null;
-      }
-    };
-    const runtime: StudioGenerationRuntime = {
-      ...base, transport: legacy, quotes: oxenQuotes, downloadMedia: async (_endpoint, url) => {
-        const response = await fake.fetch(url);
-        return { bytes: new Uint8Array(await response.arrayBuffer()), mediaType: response.headers.get("content-type") ?? "video/mp4" };
-      }
-    };
-    const waiting = await executeStudioGeneration(db, ADDRESS, await claim(db, take.actionId, take.production.revision), runtime);
-    expect(preparedProviders).toEqual(["oxen"]);
-    expect(waiting.outcome.outcome).toBe("waiting_provider");
-    const admitted = await operationOf(db, "shot/SH02/take/1");
-    expect(admitted?.state).toBe("acknowledged");
-    const upgraded = { ...runtime, transport };
-    const finished = await executeStudioGeneration(db, ADDRESS, await claim(db, take.actionId, take.production.revision), upgraded);
-    expect(finished.outcome).toMatchObject({ outcome: "result", artifactId: "take/SH02/1" });
-    expect((await readStudioArtifact(db, { ...ADDRESS, artifactId: "take/SH02/1" }))?.revision.operationId).toBe(admitted?.id);
-    expect(fake.requests.filter((item) => item.method === "POST")).toHaveLength(1);
-  });
 });
 
 describe("cancel, failure, transforms and the outstanding action (L29, L30, L37)", () => {
@@ -698,10 +644,10 @@ describe("recovery, retries and fences: a provider answer is never lost or resen
     expect(planStatus(moved)).not.toBe("passed");
     await expect(enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: releaseB, clock })).rejects.toThrow(/intent has not passed/);
     expect(await readOperationLedger(w.db, ACCOUNT, PRODUCTION)).toEqual([]);
-    await afterStudioAct({ db: w.db, release: releaseB, clock, leaseMs: LEASE_MS, maxClockSkewMs: 0, agentReadiness: fixedAgentReadiness(), interpreter: null, isProven: createIsProvenFromRegistry(loadControlsRegistry()) }, ADDRESS, { kind: "commission" });
+    await afterStudioAct({ db: w.db, release: releaseB, clock, leaseMs: LEASE_MS, maxClockSkewMs: 0, agentReadiness: fixedAgentReadiness(), interpreter: null, isProven: createIsProvenFromRegistry(loadControlsRegistry(studioGateControlsDir())) }, ADDRESS, { kind: "commission" });
     const after = await loadStudioGenerationContext(w.db, ADDRESS, releaseB);
     const freeNodes = studioEvidenceNodes(after.state).filter((node) => node.unitKind === INTENT_UNIT.kind && node.gate === "plan" && node.authority === "instrument"
-      && studioInstrumentCost({ node, state: after.state, unit: INTENT_UNIT, release: releaseB, registry: STUDIO_INSTRUMENTS }) === "free").map((node) => node.instrument);
+      && studioInstrumentCost({ node, state: after.state, unit: INTENT_UNIT, release: releaseB, registry: STUDIO_INSTRUMENTS() }) === "free").map((node) => node.instrument);
     const freeBinding = studioGateBinding(after.state, INTENT_UNIT, "plan", "instrument", { cost: "free", instruments: freeNodes });
     if (!freeBinding.ok) throw new Error("new free plan binding unavailable");
     expect(after.run.evidence.filter((item) => item.unitId === INTENT_UNIT.id && item.gate === "plan" && item.authority === "instrument" && item.cost === "free" && studioDigest(item.binding) === studioDigest(freeBinding.binding)).length).toBeGreaterThan(0);

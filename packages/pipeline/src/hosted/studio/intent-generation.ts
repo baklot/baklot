@@ -45,7 +45,7 @@ const SKETCH = "Rough pencil or marker storyboard sketch, a visual study rather 
 async function acceptedInput(rt: StudioRuntime, address: StudioAddress, stageId: "shot-plan" | "directions", assumedCallId: string | null = null): Promise<StudioStudyAuthorization | null> {
   const stage = loadStudioStageRegistry().byId[stageId];
   const head = await readStageCallsHead(rt.db, address, stageId);
-  const { binding, source } = await readStageBinding(rt.db, address, stage, rt.release ?? STUDIO_GATE_RELEASE);
+  const { binding, source } = await readStageBinding(rt.db, address, stage, rt.release ?? STUDIO_GATE_RELEASE());
   const call = stageCallState(await readStageCalls(rt.db, address, stageId, head), binding.digest);
   // A pricing preview assumes the acceptance the owner is about to make; nothing else reads it.
   if (assumedCallId !== null) return { stageId, callId: assumedCallId, bindingDigest: binding.digest, callsHeadDigest: studioDigest(head), source };

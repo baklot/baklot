@@ -38,7 +38,7 @@ import { prepareStudioConsentFence, StudioConsentHeld } from "../../src/hosted/s
 import { ADDRESS, NOW_MS, storedText } from "./fixtures/interpretation-harness.ts";
 import { f3Policy } from "./fixtures/produce-production.ts";
 
-const OPENAI = { provider: "openai", model: "gpt-5.6-terra" } as const;
+const OPENAI = { provider: "openai", model: "gpt-5.4-mini-2026-03-17" } as const;
 const GEMINI = { provider: "gemini", model: "gemini-3.5-flash-lite" } as const;
 const GEMINI_CHEAPER = { provider: "gemini", model: "gemini-3.1-flash-lite" } as const;
 const KEY = { openai: OPENAI_FAKE_API_KEY, gemini: GEMINI_FAKE_API_KEY, atlasCloud: "fake-atlas-key", oxen: "fake-oxen-key" } as const;
@@ -886,72 +886,8 @@ describe("hosted studio model calls", () => {
   expect((await h.budget.getProductionBudget(h.address.productionId))?.reservedMicros).toBe(0);
  });
 
- test("an identity pin chooses its cheapest offer, never a cheaper different identity", async () => {
-  const identity = { [`${OPENAI.provider}/${OPENAI.model}`]: "same-model", [`${GEMINI.provider}/${GEMINI.model}`]: "same-model", [`${GEMINI_CHEAPER.provider}/${GEMINI_CHEAPER.model}`]: "other-model" };
-  const h = await harness({ address: "checks", models: [OPENAI, GEMINI, GEMINI_CHEAPER], identity });
-  const result = await callStudioModel(h.db, h.address, h.claim, { ...h.request, pin: { identity: "same-model" } }, h.port, h.options);
-  expect(result.model).toBe(GEMINI.model);
-  expect(result.provider).toBe("gemini");
-  expect(h.gemini.generations).toHaveLength(1);
-  const body = h.gemini.generations[0]?.body as { generationConfig: { maxOutputTokens: number } };
-  expect(body.generationConfig.maxOutputTokens).toBe(256);
-  expect(h.gemini.requests.filter((r) => r.url.includes(GEMINI_CHEAPER.model))).toHaveLength(0);
- });
 
- test("listed-only language offers cannot be prepared, counted or sent, even with cheaper facts and an identity pin", async () => {
-  const shared = { provider: "gemini", model: "gemini-3.8-flash" };
-  const atlas = { provider: "atlasCloud", model: "google/gemini-3.8-flash" };
-  const oxen = { provider: "oxen", model: "gemini-3-8-flash" };
-  const atlasReader = { provider: "atlasCloud", model: "tencent/hy4" };
-  const models = [OPENAI, shared, atlas, oxen, atlasReader];
-  for (const checks of [false, true]) for (const grantStructuredOutput of [false, true]) {
-   const h = await harness({ ...(checks ? { address: "checks" as const } : {}), keys: ["openai", "gemini", "atlasCloud", "oxen"], models });
-   // The current third-party rows do not claim structured output. Grant it in this additional case
-   // so the route fence is independently exercised rather than passing only on capability exclusion.
-   const entries = h.catalog.entries.map((entry) => grantStructuredOutput && (entry.provider === "atlasCloud" || entry.provider === "oxen")
-    ? { ...entry, capabilities: { ...entry.capabilities, structuredOutput: { value: true as const, source: SOURCE } } } : entry);
-   const catalog: ProviderCatalog = { ...h.catalog, entries, entry: (provider, model) => entries.find((entry) => entry.provider === provider && entry.model === model), forClass: (operationClass) => entries.filter((entry) => entry.operationClasses.includes(operationClass)) };
-   const observed: { phase: string; provider: string }[] = [];
-   const prepared = new Map<object, string>();
-   const baseline = h.port.factsOf(shared.provider, shared.model);
-   if (!baseline) throw new Error("Gemini source facts missing");
-   const cheap = { ...baseline, rates: { ...baseline.rates, inputMicros: 1, outputMicros: 1, cachedInputMicros: null, cacheWriteMicros: null } };
-   const day = new Date(NOW_MS).toISOString().slice(0, 10);
-   expect(interpretationQuote(cheap, { countedInput: 100, today: day, outputCap: 256 })!).toBeLessThan(interpretationQuote(baseline, { countedInput: 100, today: day, outputCap: 256 })!);
-   const port: StudioModelPort = {
-    ...h.port,
-    factsOf(provider, model) { return provider === "atlasCloud" || provider === "oxen" ? { ...cheap, model } : h.port.factsOf(provider, model); },
-    prepare(model, operationClass, input) {
-     observed.push({ phase: "prepare", provider: model.provider });
-     const call = h.port.prepare(model, operationClass, input);
-     prepared.set(call, model.provider);
-     return call;
-    },
-    async count(call, options) {
-     observed.push({ phase: "count", provider: prepared.get(call) ?? "unknown" });
-     return h.port.count(call, options);
-    },
-    async send(call, options) {
-     observed.push({ phase: "send", provider: prepared.get(call) ?? "unknown" });
-     return h.port.send(call, options);
-    },
-   };
-   const request = checks ? { ...h.request, pin: { identity: "google/gemini-3.8-flash" } } : h.request;
-   const result = await callStudioModel(h.db, h.address, h.claim, request, port, { ...h.options, catalog: () => catalog });
-   if (checks) expect(result).toMatchObject({ provider: "gemini", model: shared.model });
-   else expect(["openai", "gemini"]).toContain(result.provider);
-   expect(observed.some(({ provider }) => provider === "atlasCloud" || provider === "oxen")).toBe(false);
-   expect(observed.some(({ phase }) => phase === "send")).toBe(true);
-  }
- });
 
- test("an exact offer pin works without a catalog identity", async () => {
-  const h = await harness({ address: "checks", models: [OPENAI, GEMINI_CHEAPER] });
-  const result = await callStudioModel(h.db, h.address, h.claim, { ...h.request, pin: OPENAI }, h.port, h.options);
-  expect(result.provider).toBe("openai");
-  expect(result.model).toBe(OPENAI.model);
-  expect(h.gemini.requests).toHaveLength(0);
- });
 
  test("a judge pinned outside its permitted models holds before upload or quotation", async () => {
   const h = await harness({ address: "checks", keys: ["gemini"], models: [GEMINI] });

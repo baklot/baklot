@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { resolve } from "node:path";
+import { createSyntheticFactory } from "../../core/test/synthetic-factory.ts";
 import { loadPipeline } from "../src/load.ts";
 import { MemoryStateDatabase } from "../src/hosted/memory-state.ts";
 import { publishJsonValue, stateScopePath, type StateScope } from "../src/hosted/state-values.ts";
@@ -11,7 +11,8 @@ import type { WorkflowGraphInput } from "../src/hosted/workflow-graph.ts";
 const d = (c: string) => `sha256:${c.repeat(64)}`;
 describe("paged native review authority", () => {
  test("requires exact current decision vector and detects a concurrent unresolved comment", async () => {
-  const loaded = loadPipeline(resolve(import.meta.dir, "../../../factories/film")); if (!loaded.ok) throw new Error("factory unavailable");
+  const factory = createSyntheticFactory();
+  const loaded = loadPipeline(factory.path); factory.cleanup(); if (!loaded.ok) throw new Error(JSON.stringify(loaded.problems));
   const db = new MemoryStateDatabase(), accountId = "owner@example.com", productionId = "p", reviewId = "review";
   const owner: StateScope = { kind: "review", accountId, reviewId }, path = stateScopePath(owner);
   const digests = { artifact: "a".repeat(64), input: "b".repeat(64), rubric: "c".repeat(64), config: "d".repeat(64) };

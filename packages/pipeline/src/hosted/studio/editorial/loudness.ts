@@ -47,7 +47,7 @@ export async function chooseProgramLoudness(rt: StudioRuntime, address: StudioAd
   if (standard === undefined) throw new StudioLoudnessRefused("invalid_standard");
   const epoch = (await assertStudioWorkActive(rt.db, address)).epoch;
   const view = input.view ?? await readStudioStageCallView(rt, address, input.person, "mix", {
-    reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC",
+    reads: { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: true, timeZone: "UTC",
   });
   if (view.stageId !== "mix" || view.viewDigest !== input.viewDigest) throw new StudioLoudnessRefused("view_changed");
   const current = await readStudioPolicy(rt.db, address);

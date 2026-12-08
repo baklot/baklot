@@ -35,7 +35,7 @@ interface Inputs {
   readonly digest: string;
 }
 async function inputsOf(rt: StudioRuntime, address: StudioAddress, requireWork: boolean): Promise<Inputs | null> {
-  const { state } = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const { state } = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   const deliverables = validateDeliverables(state.artifacts.get("deliverables")?.content);
   const captions = state.artifacts.get("captions"), script = state.artifacts.get("script");
   if (!deliverables.valid || !captions || !script) return null;
@@ -52,7 +52,7 @@ async function inputsOf(rt: StudioRuntime, address: StudioAddress, requireWork: 
     if (!program || !studioArtifactCurrency(graph, program.artifactId).current) return null;
     specs.push({ spec: parsed.value, artifact, program });
   }
-  const { binding } = await readStageBinding(rt.db, address, loadStudioStageRegistry().byId["master-spec"], rt.release ?? STUDIO_GATE_RELEASE);
+  const { binding } = await readStageBinding(rt.db, address, loadStudioStageRegistry().byId["master-spec"], rt.release ?? STUDIO_GATE_RELEASE());
   const head = await readStageCallsHead(rt.db, address, "master-spec");
   const call = stageCallState(await readStageCalls(rt.db, address, "master-spec", head), binding.digest);
   if (!call || call.call !== "accept" || call.actor.kind !== "person") return null;
@@ -70,7 +70,7 @@ export async function studioMastersStart(rt: StudioRuntime, address: StudioAddre
   return inputs ? { inputDigest: inputs.digest } : null;
 }
 export async function runStudioMastersWork(rt: StudioRuntime, address: StudioAddress, record: DeliveryWork, lease: StudioDeliveryLease): Promise<MastersOutputs> {
-  const { state } = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const { state } = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   const wanted = validateDeliverables(state.artifacts.get("deliverables")?.content);
   if (wanted.valid) for (const [key, item] of Object.entries(wanted.value.outputs)) {
     const id = key.startsWith("master/") ? key.slice(7) : key;

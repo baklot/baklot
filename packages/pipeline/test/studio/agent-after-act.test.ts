@@ -46,7 +46,7 @@ describe("installed after-act agent step", () => {
     await db.transaction(async (tx) => { tx.set(studioTitlePath(ADDRESS.accountId, ADDRESS.productionId), { format: STUDIO_TITLE_FORMAT, title: "No queue on read" }); });
     let starts = 0;
     const rt = { ...runtimeOver(db, null), workDispatcher: { async dispatch() { starts++; } } };
-    const options = { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
+    const options = { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
     const before = await readAgentWorkIndex(db, ADDRESS);
     const view = await readStudioStageView(rt, ADDRESS, OWNER, "pages", options);
     expect(await readAgentWorkIndex(db, ADDRESS)).toEqual(before);

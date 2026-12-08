@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import type { StudioGateRelease } from "../../../core/src/studio/gate-release.ts";
 import type { StudioReviewChallenge } from "../../../core/src/studio/review.ts";
-import { getDefaultPipelineSpec } from "../../src/gates.ts";
+import { createSyntheticFactory } from "../../../core/test/synthetic-factory.ts";
+import { loadPipeline } from "../../src/load.ts";
 import type { BacklotRunState } from "../../src/run.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedAccountKey, hostedProductionPath, ProductionRepository, type Json, type StateDatabase } from "../../src/hosted/production-state.ts";
@@ -278,7 +279,11 @@ describe("the greenlight's run status through evaluateStudio (L98)", () => {
   // A recorded human decision on screening, bound to its live binding. No instrument has run on it.
   const human = { ...real, evidence: [...real.evidence, { ...humanRecord("screening"), binding: screening.binding }] };
   expect(withHumanGateRunStatus(run.run, studioUnitPolicies(policy), human.evidence)).toBe(run.run);
-  const evaluation = evaluateStudio({ state, run, human, policy, pipeline: getDefaultPipelineSpec(), productionId: PRODUCTION, confirmed: new Map() });
+  const factory = createSyntheticFactory();
+  const loaded = loadPipeline(factory.path);
+  factory.cleanup();
+  if (!loaded.ok) throw new Error(JSON.stringify(loaded.problems));
+  const evaluation = evaluateStudio({ state, run, human, policy, pipeline: loaded.spec, productionId: PRODUCTION, confirmed: new Map() });
   expect(gateIn(evaluation.graph, "screening")).toMatchObject({ status: "pending", reason: "Gate has not run" });
  });
 });

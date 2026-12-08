@@ -20,7 +20,7 @@ describe("the Mix stage view's loudness choice (L-EDIT 6.7)", () => {
     await seedStudioStarter(db, address, person, { clock: () => NOW });
     await ensureStudioTitle(db, address, "Loudness view");
     const rt = studioRuntimeOf(testDeps({ db, clock: { now: () => NOW } }));
-    const options = { hasPasskey: true, timeZone: "UTC", reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] } };
+    const options = { hasPasskey: true, timeZone: "UTC", reads: { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] } };
     const listed = STUDIO_LOUDNESS_STANDARDS.standards.map(({ id, name, targetLufs, maxTruePeakDbfs }) => ({ id, name, targetLufs, maxTruePeakDbfs }));
     const before = await readStudioStageView(rt, address, person, "mix", options);
     expect(before.loudness).toEqual({ standards: listed, chosen: null, canChoose: true });

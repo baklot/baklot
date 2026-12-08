@@ -150,7 +150,7 @@ export const releaseDecision: StudioStageDecisionHandler = {
   return { ready: round.ready, why: round.why, viewDigest: studioDigest({ round: round.viewDigest, stamps: readiness.stamps }), current: round.current };
  },
  async prepare(rt, address, input) {
-  const reads: StudioReads = { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] };
+  const reads: StudioReads = { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] };
   const readiness = await studioReleaseReadiness(rt, address, input.person, reads);
   assertReady(readiness);
   if (await readStudioRelease(rt.db, address) !== null) throw new StudioStageCallRefused("not_ready", ALREADY_RELEASED, ALREADY_RELEASED);
@@ -172,7 +172,7 @@ export const releaseDecision: StudioStageDecisionHandler = {
   if (await rt.db.get(studioReviewConsumedPath(address.accountId, address.productionId, input.challengeId)) !== null) {
    throw new StudioDecisionRefused("challenge_consumed", "the challenge was already consumed");
   }
-  const reads: StudioReads = { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] };
+  const reads: StudioReads = { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] };
   const challenge = await readStudioReviewChallenge(rt.db, address, input.challengeId);
   const approving = challenge?.challenge.decision === "approve";
   let fence: StudioReadFence | null = null;

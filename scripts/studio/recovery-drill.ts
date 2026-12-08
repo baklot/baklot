@@ -67,7 +67,7 @@ export async function runRecoveryDrillCommand(args: readonly string[], deps: Dri
   try {
     const result = await (deps.run ?? runStudioRecoveryDrill)({
       db: readOnlyStudioDatabase(stores.db), bytes: studioStoredBytesOf(stores.driver, parsed.bucket), accounts: stores.accounts,
-      release: deps.release ?? STUDIO_GATE_RELEASE, timeZone: parsed.timeZone, print,
+      release: deps.release ?? STUDIO_GATE_RELEASE(), timeZone: parsed.timeZone, print,
     });
     if (!result.ok) {
       print(`STUDIO DRILL FAILED: ${result.failed} of ${result.productions} productions did not verify`);

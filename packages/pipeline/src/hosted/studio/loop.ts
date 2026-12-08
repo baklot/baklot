@@ -86,8 +86,8 @@ const BRIEF_ARTIFACT = "brief";
 const INTENT_STATION = "intent";
 /** The station of the gates of a production's passages and bridges (production-policy.ts). */
 const JOIN_STATION = "produce";
-/** The graph's evidence nodes. The graph is a generated constant, so the element type is stated once here. */
-const EVIDENCE = STUDIO_DEPENDENCY_GRAPH.evidence as unknown as readonly StudioEvidenceNode[];
+/** The graph's evidence nodes. */
+function EVIDENCE(): readonly StudioEvidenceNode[] { return STUDIO_DEPENDENCY_GRAPH().evidence as readonly StudioEvidenceNode[]; }
 
 /** What the loop needs from the runtime: the measurability predicate, the catalog, the clock and the lease bounds. */
 export interface StudioAdvanceRuntime {
@@ -199,7 +199,7 @@ function resolve(runtime: StudioAdvanceRuntime): Resolved {
  if (defaultCatalog === undefined && (runtime.catalog === undefined || runtime.catalog === null)) defaultCatalog = loadProviderCatalog().entries;
  const catalog = runtime.catalog ?? defaultCatalog;
  return {
-  release: runtime.release ?? STUDIO_GATE_RELEASE,
+  release: runtime.release ?? STUDIO_GATE_RELEASE(),
   deps: { isProven: runtime.isProven, catalog, editJudge: runtime.editJudge },
   measure: runtime.measure,
   editorialEvidence: runtime.editorialEvidence,
@@ -228,13 +228,13 @@ async function requireStudio(db: StateDatabase, address: StudioAddress): Promise
 
 /** The intent gates the instrument path runs: a gate with at least one implemented instrument node (L51). */
 export function studioInstrumentGates(): readonly string[] {
- const gates = EVIDENCE.filter((node) => node.unitKind === INTENT_UNIT.kind && node.authority === "instrument" && Object.hasOwn(STUDIO_INSTRUMENTS, node.instrument)).map((node) => node.gate);
+ const gates = EVIDENCE().filter((node) => node.unitKind === INTENT_UNIT.kind && node.authority === "instrument" && Object.hasOwn(STUDIO_INSTRUMENTS(), node.instrument)).map((node) => node.gate);
  return [...new Set(gates)];
 }
 
 /** The intent gates with an agent evidence node. Whether a gate's policy lists the agent is checked at each pass. */
 export function studioAgentGates(): readonly string[] {
- return [...new Set(EVIDENCE.filter((node) => node.unitKind === INTENT_UNIT.kind && node.authority === "agent").map((node) => node.gate))];
+ return [...new Set(EVIDENCE().filter((node) => node.unitKind === INTENT_UNIT.kind && node.authority === "agent").map((node) => node.gate))];
 }
 
 /** Include the unresolved reference when the compiler names a field but omits its value. */
@@ -267,7 +267,7 @@ export interface StudioIntentContinuationProjection {
  * A subject builder that throws counts as measuring.
  */
 function measuresNow(state: StudioBindingState, node: StudioEvidenceNode): boolean {
- const entry = STUDIO_INSTRUMENTS[node.instrument];
+ const entry = STUDIO_INSTRUMENTS()[node.instrument];
  if (entry === undefined || entry.kind !== "media") return false;
  try {
   const subjects = entry.subject(state, INTENT_UNIT);
@@ -320,7 +320,7 @@ export async function prepareStudioIntentContinuation(rt: StudioRuntime, address
     if (typeof engine.planRevision !== "number" || !Number.isSafeInteger(engine.planRevision) || engine.planRevision < 1
      || typeof engine.planDigest !== "string" || !/^sha256:[a-f0-9]{64}$/.test(engine.planDigest)) throw new StateConflict("invalid intent engine");
    }
-   const release = rt.release ?? STUDIO_GATE_RELEASE;
+   const release = rt.release ?? STUDIO_GATE_RELEASE();
    const binding = await loadStudioBindingState(db, address, release);
    const compiled = compileStudioPlanFromState(binding);
    const effectivePlan = binding.artifacts.get("production-plan");
@@ -350,10 +350,10 @@ export async function prepareStudioIntentContinuation(rt: StudioRuntime, address
      if (payload?.cost === "judged") return false;
      const unit = typeof payload?.unitId === "string" ? studioUnitOf(payload.unitId) : null;
      return payload === null || unit === null || studioEvidenceNodes(binding).some((node) => node.unitKind === unit.kind
-      && node.gate === payload.gate && node.authority === "instrument" && STUDIO_INSTRUMENTS[node.instrument]?.kind === "media");
+      && node.gate === payload.gate && node.authority === "instrument" && STUDIO_INSTRUMENTS()[node.instrument]?.kind === "media");
     }) || instrumentGates.some((gate) => studioEvidenceNodes(binding).some((node) => node.unitKind === INTENT_UNIT.kind
      && node.gate === gate && node.authority === "instrument" && measuresNow(binding, node)
-     && studioInstrumentCost({ node, state: binding, unit: INTENT_UNIT, release, registry: STUDIO_INSTRUMENTS }) !== "judged")))) {
+     && studioInstrumentCost({ node, state: binding, unit: INTENT_UNIT, release, registry: STUDIO_INSTRUMENTS() }) !== "judged")))) {
      state = "unresolved";
     } else {
      const possible = studioAgentGates().filter((gate) => binding.policy.gates.some((record) =>
@@ -378,7 +378,8 @@ export async function prepareStudioIntentContinuation(rt: StudioRuntime, address
         const fixedMissing = studioEvidenceNodes(view.state).filter((node) => node.unitKind === INTENT_UNIT.kind && node.gate === gate)
          .some((node) => studioBoundInputs(view.state, node).some((input) => {
           const selector = parseStudioSelector(input.selector);
-          const slot = STUDIO_DEPENDENCY_GRAPH.projections[selector.projectionKey as keyof typeof STUDIO_DEPENDENCY_GRAPH.projections];
+          const projections = STUDIO_DEPENDENCY_GRAPH().projections;
+          const slot = projections[selector.projectionKey as keyof typeof projections];
           if (selector.qualifier !== undefined || (compiledPlanWillChange && selector.type === "production-plan")
            || slot?.source === "policy" || slot?.source === "release") return false;
           return "unavailable" in resolveStudioSelector(view.state, input.selector, INTENT_UNIT.params);
@@ -491,11 +492,11 @@ async function currentView(loop: Loop): Promise<StudioProductionView> {
 
 function nodesOfCost(state: StudioBindingState, unit: StudioUnitRef, gate: string, cost: "free" | "judged"): StudioEvidenceNode[] {
  return studioEvidenceNodes(state).filter((node) => node.unitKind === unit.kind && node.gate === gate && node.authority === "instrument"
-  && studioInstrumentCost({ node, state, unit, release: state.release, registry: STUDIO_INSTRUMENTS }) === cost);
+  && studioInstrumentCost({ node, state, unit, release: state.release, registry: STUDIO_INSTRUMENTS() }) === cost);
 }
 
 function requiredArtifactsCurrent(state: StudioBindingState, nodes: readonly StudioEvidenceNode[]): boolean {
- const needed = nodes.flatMap((node) => STUDIO_INSTRUMENTS[node.instrument]?.requiredArtifacts ?? []);
+ const needed = nodes.flatMap((node) => STUDIO_INSTRUMENTS()[node.instrument]?.requiredArtifacts ?? []);
  return !needed.some((type) => ![...state.artifacts.values()].some((artifact) => artifact.type === type && studioArtifactCurrency(state, artifact.artifactId).current));
 }
 
@@ -559,7 +560,7 @@ function refreshClock(loop: Loop): number {
 function gateLeaseMs(rt: Resolved, unit: StudioUnitRef | null, payload: { readonly gate: string; readonly authority: string } | null): number {
  const allowance = rt.measure?.deadlineMs ?? 0;
  if (allowance <= 0 || unit === null || payload === null || payload.authority !== "instrument") return rt.leaseMs;
- const measures = EVIDENCE.some((node) => node.unitKind === unit.kind && node.gate === payload.gate && node.authority === "instrument" && STUDIO_INSTRUMENTS[node.instrument]?.kind === "media");
+ const measures = EVIDENCE().some((node) => node.unitKind === unit.kind && node.gate === payload.gate && node.authority === "instrument" && STUDIO_INSTRUMENTS()[node.instrument]?.kind === "media");
  return measures ? rt.leaseMs + allowance : rt.leaseMs;
 }
 
@@ -983,7 +984,7 @@ export async function resumeStudioInstrumentGates(
 /** The free instrument gates a unit kind runs, in the graph's order. */
 function freeInstrumentGatesOf(state: StudioBindingState, unit: StudioUnitRef): string[] {
  return [...new Set(studioEvidenceNodes(state).filter((node) => node.unitKind === unit.kind && node.authority === "instrument"
-  && Object.hasOwn(STUDIO_INSTRUMENTS, node.instrument)).map((node) => node.gate))];
+  && Object.hasOwn(STUDIO_INSTRUMENTS(), node.instrument)).map((node) => node.gate))];
 }
 
 /**
@@ -1254,7 +1255,7 @@ export function instrumentOutcome(state: StudioBindingState, unit: UnitKind, gat
 export function instrumentOutcome(state: StudioBindingState, unit: StudioUnitRef, gate: string, actionId: string, release: StudioGateRelease, deps: StudioInstrumentDeps, options?: StudioInstrumentOutcomeOptions): StudioGateOutcome | Promise<StudioGateOutcome>;
 export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind | StudioUnitRef, gate: string, actionId: string, release: StudioGateRelease, deps: StudioInstrumentDeps, options: StudioInstrumentOutcomeOptions = {}): StudioGateOutcome | Promise<StudioGateOutcome> {
  const unit: StudioUnitRef = typeof unitInput === "string" ? { kind: unitInput, id: unitInput, params: {} } : unitInput;
- const registry = options.registry ?? STUDIO_INSTRUMENTS;
+ const registry = options.registry ?? STUDIO_INSTRUMENTS();
  const confirmed = options.confirmed ?? new Map();
  const catalog = deps.catalog ?? [];
  const form = formOf(state);

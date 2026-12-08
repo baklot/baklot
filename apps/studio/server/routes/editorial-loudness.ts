@@ -36,7 +36,7 @@ export function loudnessRoutes(rt: StudioRuntime): StudioRouteModule {
       if (typeof body.standard !== "string" || body.standard.length === 0 || body.standard.length > 200) throw new HttpError(400, "invalid_standard");
       const [agentGrants, passkey] = await Promise.all([listAgentGrants({ db: rt.db }, access.address.accountId), hasStudioPasskey(rt.db, access.person.accountId)]);
       const requested = ctx.url.searchParams.get("tz") ?? "";
-      const options = scopedStudioTimelineOptions(rt, access, { reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants }, hasPasskey: passkey !== false, timeZone: TIME_ZONE.test(requested) ? requested : "UTC" });
+      const options = scopedStudioTimelineOptions(rt, access, { reads: { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants }, hasPasskey: passkey !== false, timeZone: TIME_ZONE.test(requested) ? requested : "UTC" });
       const before = await readStudioStageCallView(rt, access.address, access.person, "mix", options);
       const page = await readScopedStudioStageView(rt, access, "mix", options, (accountId) => listAgentGrants({ db: rt.db }, accountId));
       const after = await readStudioStageCallView(rt, access.address, access.person, "mix", options);

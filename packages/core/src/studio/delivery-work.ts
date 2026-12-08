@@ -5,6 +5,7 @@ import { validateWithZod, type StudioValidationResult } from "./validation.ts";
 export const DELIVERY_WORK_SCHEMA_SHA256 = "17b678d931adebd6dbe24dd974ecf01c8c3b9e97cd8e44a98fc9329ae2c54db7";
 export const DELIVERY_FAILURE_CODES = ["program_missing", "spec_missing", "cannot_upscale", "aspect_differs", "rate_differs", "true_peak", "loudness", "loudness_range", "frames_differ", "format_differs", "worker_unavailable", "source_unreadable", "too_long", "produce_not_locked", "handoff_invalid", "handoff_too_large", "store_failed", "gate_unavailable", "export_too_large", "files_mismatch", "records_missing"] as const;
 export type DeliveryFailureCode = typeof DELIVERY_FAILURE_CODES[number];
+export type StudioExportState = "none" | "running" | "stale" | "failed" | "finished";
 const workId = z.string().regex(/^dw_[0-9a-f]{64}$/);
 const kind = z.enum(["masters", "package", "export"]);
 export function deliveryWorkId(productionId: string, kind: "masters" | "package" | "export", inputDigest: string, attempt: number, epoch: string | null = null): string {

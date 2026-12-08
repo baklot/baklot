@@ -8,16 +8,19 @@
 # time from Secret Manager or the environment. Port 8080 is the default; Cloud Run sets PORT itself.
 
 FROM oven/bun:1.4.4-slim AS install
+ARG PACK_DIR=packs/starter
 
 WORKDIR /app
 
 COPY package.json bun.lock tsconfig.json tsconfig.base.json ./
 COPY packages ./packages
-COPY manifests ./manifests
+COPY ${PACK_DIR} ./${PACK_DIR}
+COPY scripts/pack ./scripts/pack
 COPY contracts ./contracts
 COPY apps/studio ./apps/studio
 
-RUN test -f apps/studio/dist/provenance.json && bun install --frozen-lockfile
+RUN test -f apps/studio/dist/provenance.json && bun install --frozen-lockfile \
+    && bun scripts/pack/link.ts "$PACK_DIR" && bun "$PACK_DIR/release.ts" --check
 
 FROM oven/bun:1.4.4-slim AS final
 

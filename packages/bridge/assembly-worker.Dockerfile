@@ -2,6 +2,7 @@
 # Holds no service account keys, cloud credentials, or access to Secret Manager/Firestore.
 # All inputs are strictly authorized by content digest and passed explicitly.
 FROM oven/bun:1.4.4-slim AS assembler-root
+ARG PACK_DIR=packs/starter
 
 ENV DEBIAN_FRONTEND=noninteractive
 
@@ -53,11 +54,11 @@ WORKDIR /app
 COPY package.json bun.lock tsconfig.json tsconfig.base.json ./
 COPY packages ./packages
 COPY contracts ./contracts
-COPY factories ./factories
-COPY manifests ./manifests
+COPY ${PACK_DIR} ./${PACK_DIR}
+COPY scripts/pack ./scripts/pack
 COPY packages/identity/assets/fonts/*.woff2 packages/identity/assets/fonts/OFL-*.txt /opt/l-edit/fonts/
 
-RUN bun install
+RUN bun install && bun scripts/pack/link.ts "$PACK_DIR" && bun "$PACK_DIR/release.ts" --check
 RUN bun run packages/assembly/src/remotion/ensure-browser.ts
 
 FROM assembler-root AS service

@@ -40,7 +40,6 @@ import { answerStageNote, assertStageNotesCanAccept, assertStageNotesCanSendBack
 import { studioDecisionConsentError, studioDecisionReviewSource } from "./stage-calls.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioReviewChallenge, type StudioDecisionWritePreparation } from "./review.ts";
-import { STUDIO_STAGE_MODULES } from "./stages/index.ts";
 
 export interface StudioAgentCompletionInput {
   readonly output: StudioAgentOutput;
@@ -206,7 +205,11 @@ export async function completeAgentCandidate(rt: StudioRuntime, address: StudioA
     writeStudioDecision(cleared, address, clearance, staged.flush);
     return journalToken;
   }));
-  try { await STUDIO_STAGE_MODULES[work.stageId].candidateRecorded?.(rt, address, { candidateId, expectedEpoch: input.lease.workEpoch ?? null }); }
+  // Stage continuations are loaded only after a candidate is recorded, outside the front-door import closure.
+  try {
+    const { STUDIO_STAGE_MODULES } = await import("./stages/index.ts");
+    await STUDIO_STAGE_MODULES[work.stageId].candidateRecorded?.(rt, address, { candidateId, expectedEpoch: input.lease.workEpoch ?? null });
+  }
   catch (error) { console.error("Candidate render continuation failed", failureLabel(error)); }
   try { await deliverStudioJournalAct(rt, address, token, input.lease.workEpoch ?? null); }
   catch (error) { console.error("Agent result continuation failed", failureLabel(error)); }

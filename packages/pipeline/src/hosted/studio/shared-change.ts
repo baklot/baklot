@@ -280,7 +280,7 @@ export function studioSharedStageLinks(stale: readonly StudioStaleItem[]): Stage
   if (item.kind === "decision") {
    ids.add("storyboard");
   } else if (item.kind === "gate") {
-   for (const node of STUDIO_DEPENDENCY_GRAPH.evidence) if (item.name.startsWith(`${node.gate} gate evidence`)) ids.add(node.station);
+   for (const node of STUDIO_DEPENDENCY_GRAPH().evidence) if (item.name.startsWith(`${node.gate} gate evidence`)) ids.add(node.station);
   } else {
    const artifactId = item.name.endsWith(" is no longer current") ? item.name.slice(0, -" is no longer current".length) : null;
    if (artifactId !== null) for (const stage of loadStudioStageRegistry().inPhaseOrder) {
@@ -390,7 +390,7 @@ async function previewOf(rt: StudioRuntime, accountId: string, asset: StudioAsse
    }
   }
   if (blocked.some((item) => item.productionId === productionId) || blockers.some((item) => item.kind === "layer")) continue;
-  const before = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const before = await loadStudioBindingState(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   const override = { writes: relevant };
   const layers = await loadStudioLayers(rt.db, address, override);
   const effective = effectiveStudioArtifacts(own, layers, override);
@@ -790,7 +790,7 @@ export async function proposeStudioShareUp(rt: StudioRuntime, address: StudioAdd
  // The archive is read through the fenced reader, so an archive before the commit leaves no proposal behind.
  const archived = await readStudioArchived(observed.reader, address.accountId);
  if (archived.has(address.productionId)) throw new StudioSharedRefused("not_found", "Production not found.");
- const view = await readStudioStageView({ ...rt, db: observed.reader }, address, person, input.stageId, { reads: { release: rt.release ?? STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
+ const view = await readStudioStageView({ ...rt, db: observed.reader }, address, person, input.stageId, { reads: { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: true, timeZone: "UTC" });
  if (view.viewDigest !== input.viewDigest) throw new StudioSharedRefused("view_changed", "This changed. Reload and try again.");
  const projects = await readStudioProjects(rt.db, address.accountId);
  const placement = studioPlacementOf(projects, address.productionId);

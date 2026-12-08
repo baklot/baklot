@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "stage": "direction-book",
+  "make": {
+    "role": "art-director",
+    "returns": "document",
+    "targets": [
+      "direction-book"
+    ],
+    "task": "Complete the look & direction stage using its inputs and stated requirements.",
+    "maxOutputTokens": 2048,
+    "enabled": true,
+    "gate": false
+  },
+  "revise": null,
+  "reads": [
+    {
+      "role": "art-director",
+      "medium": "text",
+      "task": "Review the look & direction stage against its inputs and requirements.",
+      "maxOutputTokens": 2048,
+      "enabled": true,
+      "gate": false
+    }
+  ]
+}

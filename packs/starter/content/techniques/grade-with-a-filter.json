@@ -1,0 +1,40 @@
+{
+  "schemaVersion": 1,
+  "id": "grade-with-a-filter",
+  "name": "grade with a filter",
+  "sentence": "Apply grade with a filter to the selected production.",
+  "kind": "tools_only",
+  "steps": [
+    {
+      "does": "Carry out grade with a filter.",
+      "tool": null,
+      "command": null,
+      "operationClass": null,
+      "person": false
+    }
+  ],
+  "guarantees": [
+    {
+      "id": "one-filter-every-shot",
+      "checkedBy": {
+        "kind": "instrument",
+        "id": "starter-grade-with-a-filter"
+      }
+    }
+  ],
+  "inputs": [],
+  "stages": [
+    "cut",
+    "picture",
+    "mix"
+  ],
+  "neverFor": [],
+  "owner": "l-edit",
+  "implementation": {
+    "module": "checks/techniques/grade-with-a-filter.ts",
+    "export": "run",
+    "asks": [
+      "grade-with-a-filter"
+    ]
+  }
+}

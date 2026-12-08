@@ -45,7 +45,7 @@ const STRANGER = "acct_media_stranger";
 const PERSON = { kind: "person" as const, accountId: OWNER };
 const NOW = Date.UTC(2026, 10, 16, 12);
 const MADE_BY = { maker: { kind: "system" as const, label: "Studio" }, at: new Date(NOW).toISOString() };
-const OPTIONS = { reads: { release: STUDIO_GATE_RELEASE, agentGrants: [] }, hasPasskey: false, timeZone: "UTC" };
+const OPTIONS = { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: false, timeZone: "UTC" };
 const ownerAgentGrants = async (_accountId: string) => [];
 const BUCKET = "media-route-fixture";
 

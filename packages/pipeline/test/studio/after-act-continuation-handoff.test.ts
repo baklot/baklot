@@ -173,7 +173,7 @@ test("an unfinished agent batch retains and retries the same accepted act", asyn
   expect((await recompileStudioPlan(db, ADDRESS, { clock })).failures).toEqual([]);
   await startStudioIntent(db, ADDRESS, { clock });
   const options = { clock, maxClockSkewMs: 1_000 };
-  const gate = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, { ...options, release: STUDIO_GATE_RELEASE });
+  const gate = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, { ...options, release: STUDIO_GATE_RELEASE() });
   const lease = await new ProductionRepository(db, ADDRESS.accountId, options).claim(ADDRESS.productionId, gate.action.id, gate.production.revision, "test", "continuation-gate", 60_000);
   if (!lease) throw new Error("instrument claim failed");
   await finishStudioGateAction(db, ADDRESS, {

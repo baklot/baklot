@@ -45,9 +45,9 @@ const ref = (a: StudioArtifactSnapshot): ArtifactRef => ({ artifactId: a.artifac
 const stages = ["cut", "continuity", "sound-edit", "cut-review", "picture", "mix", "titles-captions", "qc"] as const satisfies readonly CreativeStation[];
 /** The package gate's action id, derived as controller.ts derives it for this binding. Null when the gate is not admitted on this state. */
 function packageGateActionId(rt: StudioRuntime, address: StudioAddress, state: StudioBindingState): string | null {
-  const release = rt.release ?? STUDIO_GATE_RELEASE;
+  const release = rt.release ?? STUDIO_GATE_RELEASE();
   const nodes = studioEvidenceNodes(state).filter((node) => node.unitKind === DELIVER_UNIT.kind && node.gate === "package" && node.authority === "instrument");
-  const group = nodes.length === 0 ? undefined : { cost: "free" as const, instruments: nodes.filter((node) => studioInstrumentCost({ node, state, unit: DELIVER_UNIT, release, registry: STUDIO_INSTRUMENTS }) === "free").map((node) => node.instrument) };
+  const group = nodes.length === 0 ? undefined : { cost: "free" as const, instruments: nodes.filter((node) => studioInstrumentCost({ node, state, unit: DELIVER_UNIT, release, registry: STUDIO_INSTRUMENTS() }) === "free").map((node) => node.instrument) };
   const bound = studioGateBinding(state, DELIVER_UNIT, "package", "instrument", group);
   return bound.ok ? hostedActionId(address.productionId, `gate/${DELIVER_UNIT.id}/package/instrument`, studioDigest(bound.binding)) : null;
 }
@@ -60,7 +60,7 @@ function settledGate(action: Action): PackageOutputs["gate"] {
 }
 
 async function packageInputs(rt: StudioRuntime, address: StudioAddress) {
-  const release = rt.release ?? STUDIO_GATE_RELEASE;
+  const release = rt.release ?? STUDIO_GATE_RELEASE();
   const { view, decision } = await finishingLock(rt, address);
   if (!decision) return null;
   const binding = await readStageBinding(rt.db, address, loadStudioStageRegistry().byId.qc, release);
@@ -118,7 +118,7 @@ type PackageLockPorts = { readonly readLockView?: typeof readStudioProductionVie
 export async function studioPackageStart(rt: StudioRuntime, address: StudioAddress, ports: PackageLockPorts = {}): Promise<{ inputDigest: string } | null> {
   const inputs = await packageInputs(rt, address);
   if (!inputs) return null;
-  const lockView = await (ports.readLockView ?? readStudioProductionView)(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const lockView = await (ports.readLockView ?? readStudioProductionView)(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   if (!await studioProduceLockCurrent(rt.db, address, lockView)) return null;
   const manifest = inputs.state.artifacts.has("delivery-manifest") ? await readStudioArtifact(rt.db, { ...address, artifactId: "delivery-manifest" }) : null;
   if (manifest && matchingManifest(inputs, manifest)) {
@@ -136,7 +136,7 @@ export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAdd
   const input = await packageInputs(rt, address);
   if (!input || input.digest !== record.inputDigest) throw new StudioDeliverySuperseded();
   await lease.assertHeld();
-  const lockView = await (ports.readLockView ?? readStudioProductionView)(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE);
+  const lockView = await (ports.readLockView ?? readStudioProductionView)(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   if (!await studioProduceLockCurrent(rt.db, address, lockView)) {
     const unit = lockView.evaluation?.graph.stations.find((station) => station.id === "produce")?.units.find((item) => item.status !== "passed");
     throw new StudioDeliveryFailure("produce_not_locked", `${unit?.id ?? "produce"} is ${unit?.status ?? "unlocked"}`);
@@ -326,7 +326,7 @@ export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAdd
       if (error instanceof StudioReviewWorkFullError || error instanceof StudioMediaRefused) throw new StudioDeliveryFailure("store_failed", "the handoff review copy could not be made");
       throw error;
     }
-    const options = { release: rt.release ?? STUDIO_GATE_RELEASE, ...(rt.clock ? { clock: rt.clock } : {}), maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: lease.epoch };
+    const options = { release: rt.release ?? STUDIO_GATE_RELEASE(), ...(rt.clock ? { clock: rt.clock } : {}), maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch: lease.epoch };
     const gateId = packageGateActionId(rt, address, (await readStudioProductionView(fenced, address, options.release)).state);
     let action = gateId === null ? null : await fenced.get<Action>(hostedActionPath(address.accountId, gateId));
     if (action === null) {

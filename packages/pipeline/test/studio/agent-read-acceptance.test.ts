@@ -145,12 +145,12 @@ async function gateReadFixture(): Promise<{ readonly db: StateDatabase; readonly
   await recompileStudioPlan(db, ADDRESS, { clock });
   await startStudioIntent(db, ADDRESS, { clock });
   const options = { clock, maxClockSkewMs: 1_000 };
-  const instrument = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, { ...options, release: STUDIO_GATE_RELEASE });
+  const instrument = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, { ...options, release: STUDIO_GATE_RELEASE() });
   const repository = new ProductionRepository(db, ADDRESS.accountId, options);
   const instrumentLease = await repository.claim(ADDRESS.productionId, instrument.action.id, instrument.production.revision, "test", "instrument", 60_000);
   if (!instrumentLease) throw new Error("instrument claim failed");
   await finishStudioGateAction(db, ADDRESS, { lease: instrumentLease, expectedRevision: instrument.production.revision, outcome: { result: "pass", evidenceId: "instrument", instrumentAvailable: true, detail: "Fixture" } }, options);
-  const gate = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "agent" }, { ...options, release: STUDIO_GATE_RELEASE });
+  const gate = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "agent" }, { ...options, release: STUDIO_GATE_RELEASE() });
   const work = studioAgentWorkRecordSchema.parse({
     ...workFixture, productionId: ADDRESS.productionId, stageId: "script-review", role: "story-editor", kind: "read",
     startedBy: { kind: "commission", stageId: "script-review", id: ADDRESS.productionId, at: new Date(CLOCK_MS).toISOString(), person: OWNER },
