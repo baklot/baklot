@@ -62,7 +62,7 @@ import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, stu
 import { studioCandidate, type StudioEvaluation } from "./evaluation.ts";
 import { studioStageRequiresRenderedGateInputs } from "./rendered-gate-inputs.ts";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentDeps, type StudioInstrumentRegistry } from "./instruments/index.ts";
-import type { StudioMediaSubjects, StudioMeasurePort, StudioMeasureScope } from "./instruments/media/port.ts";
+import { executeStudioMediaOperation, type StudioMediaSubjects, type StudioMeasurePort, type StudioMeasureScope } from "./instruments/media/port.ts";
 import type { EditJudge } from "./edit-judge.ts";
 import type { StudioGenerationClaim } from "./generation-claim.ts";
 import { loadStudioCheckCalls, studioAuthorityDecides, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioEmptyMeansNotApplicable, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks } from "./control-standing.ts";
@@ -1355,7 +1355,7 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
    const judge = checks.some((check) => entry.judged.includes(check)) ? arming?.judge ?? null : null;
    const scope: StudioMeasureScope | undefined = options.scope === undefined ? undefined
     : { ...options.scope, node, step: studioDigest({ actionId, instrument: node.instrument, medium, files: subject.files.map((file) => file.digest), checks }) };
-   parts.push(Promise.resolve().then(() => entry.operation(subject, { measure, checks, judge, ...(scope === undefined ? {} : { scope }) })).then((measured): StudioInstrumentCheck[] => {
+   parts.push(Promise.resolve().then(() => executeStudioMediaOperation(entry, subject, { measure, checks, judge, ...(scope === undefined ? {} : { scope }) })).then((measured): StudioInstrumentCheck[] => {
     if ("unavailable" in measured) {
      return [{
       instrument: node.instrument, check: "measure", medium, result: "held", reasons: [measured.unavailable],

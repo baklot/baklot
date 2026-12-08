@@ -95,6 +95,7 @@ export const fixtureInstruments: StudioPackCode["instruments"] = {
    },
   } },
   subject: () => ({ subjects: [] }),
+  expand: (subject, run) => [{ operation: "fixture-text", subject, checks: run.checks, judge: run.judge, meter: "gate-instrument" }],
   operation: (subject, run) => run.measure.measure({ operation: "fixture-text", subject, checks: run.checks, judge: run.judge, meter: "gate-instrument", scope: run.scope }),
  },
  "package-inspection": {
