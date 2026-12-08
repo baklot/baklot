@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { normalizedEmailSchema, opaqueAccountIdSchema } from "../../../../core/src/studio/common.ts";
-import type { StateTransaction } from "../production-state.ts";
+import type { StateDatabase, StateTransaction } from "../production-state.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
 
 export const STUDIO_OWNER_ROSTER_PATH = "studioAdmission/owners";
@@ -24,6 +24,11 @@ export interface StudioPersonAdmissionStamp {
 
 export interface StudioOwnerAdmissionStamp extends StudioPersonAdmissionStamp {
   readonly ownerTerm: number;
+}
+
+export interface StudioOwnerIdentity {
+  readonly accountId: string;
+  readonly email: string;
 }
 
 function positiveInteger(value: unknown): value is number {
@@ -128,13 +133,12 @@ export function studioPersonIdentityPath(email: string): string {
 }
 
 /**
- * The current owner term and person generation for one identity. The same reader may be a database or the transaction that
- * protects an operation. Unknown stored state throws; absent or mismatched authority grants nothing. Operator proof uses its
- * separate session-bound authority and must not use this person-only check.
+ * Read owner authority in the same snapshot that protects the operation. Unknown stored state throws; absent or mismatched
+ * authority grants nothing. Operator proof uses its separate session-bound authority and never uses this person-only check.
  */
 export async function studioOwnerAdmissionFrom(
-  reader: Pick<StateTransaction, "get">,
-  person: { readonly accountId: string; readonly email: string },
+  reader: StateTransaction,
+  person: StudioOwnerIdentity,
 ): Promise<StudioOwnerAdmissionStamp | null> {
   if (!opaqueAccountIdSchema.safeParse(person.accountId).success || !normalizedEmail(person.email)) return null;
   const [ownerTerm, account, identity] = await Promise.all([
@@ -162,8 +166,8 @@ export async function studioOwnerAdmissionFrom(
 
 /** A credential is current only in the owner term and person admission generation that authorized it. */
 export async function studioOwnerAdmissionMatches(
-  reader: Pick<StateTransaction, "get">,
-  person: { readonly accountId: string; readonly email: string },
+  reader: StateTransaction,
+  person: StudioOwnerIdentity,
   stamp: unknown,
 ): Promise<boolean> {
   if (stamp === null || typeof stamp !== "object" || Array.isArray(stamp)) return false;
@@ -171,4 +175,14 @@ export async function studioOwnerAdmissionMatches(
   if (!positiveInteger(recorded.ownerTerm) || !positiveInteger(recorded.admissionGeneration)) return false;
   const current = await studioOwnerAdmissionFrom(reader, person);
   return current !== null && current.ownerTerm === recorded.ownerTerm && current.admissionGeneration === recorded.admissionGeneration;
+}
+
+/** A standalone authority read uses one transaction, so roster, identity and account share a snapshot. */
+export function studioOwnerAdmissionOf(db: StateDatabase, person: StudioOwnerIdentity): Promise<StudioOwnerAdmissionStamp | null> {
+  return db.transaction((tx) => studioOwnerAdmissionFrom(tx, person));
+}
+
+/** A standalone credential check uses the same snapshot rule as a protected write. */
+export function studioOwnerAdmissionCurrent(db: StateDatabase, person: StudioOwnerIdentity, stamp: unknown): Promise<boolean> {
+  return db.transaction((tx) => studioOwnerAdmissionMatches(tx, person, stamp));
 }

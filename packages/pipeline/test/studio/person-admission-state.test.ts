@@ -4,7 +4,7 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { StateValueIntegrityError } from "../../src/hosted/state-values.ts";
 import {
   initialStudioOwnerRoster, nextStudioOwnerRoster, nextStudioPersonGeneration, parseStudioOwnerRoster,
-  STUDIO_OWNER_ROSTER_PATH, studioOwnerAdmissionFrom, studioOwnerAdmissionMatches, studioOwnerTermFrom, studioPersonGeneration,
+  STUDIO_OWNER_ROSTER_PATH, studioOwnerAdmissionCurrent, studioOwnerAdmissionMatches, studioOwnerAdmissionOf, studioOwnerTermFrom, studioPersonGeneration,
 } from "../../src/hosted/studio/person-admission-state.ts";
 
 const OWNER = "owner@example.com";
@@ -99,12 +99,12 @@ describe("owner authority snapshots", () => {
       tx.create(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([OWNER]));
       tx.set(ACCOUNT, { ...account, admissionGeneration: 1 });
     });
-    const stamp = await studioOwnerAdmissionFrom(db, person);
+    const stamp = await studioOwnerAdmissionOf(db, person);
     expect(stamp).toEqual({ ownerTerm: 1, admissionGeneration: 1 });
     if (stamp === null) throw new Error("owner was not admitted");
-    expect(await studioOwnerAdmissionMatches(db, person, stamp)).toBe(true);
-    expect(await studioOwnerAdmissionMatches(db, person, undefined)).toBe(false);
-    expect(await studioOwnerAdmissionMatches(db, person, { ownerTerm: 1 })).toBe(false);
+    expect(await studioOwnerAdmissionCurrent(db, person, stamp)).toBe(true);
+    expect(await studioOwnerAdmissionCurrent(db, person, undefined)).toBe(false);
+    expect(await studioOwnerAdmissionCurrent(db, person, { ownerTerm: 1 })).toBe(false);
 
     const writeAs = (value: string) => db.transaction(async (tx) => {
       if (!await studioOwnerAdmissionMatches(tx, person, stamp)) return false;
@@ -117,7 +117,7 @@ describe("owner authority snapshots", () => {
       tx.set(STUDIO_OWNER_ROSTER_PATH, nextStudioOwnerRoster(roster, []));
     });
     // The person generation is unchanged, as when another invitation keeps this person admitted.
-    expect(await studioOwnerAdmissionMatches(db, person, stamp)).toBe(false);
+    expect(await studioOwnerAdmissionCurrent(db, person, stamp)).toBe(false);
     expect(await writeAs("removed")).toBe(false);
     expect(await db.get("proof/result")).toEqual({ value: "allowed" });
 
@@ -125,9 +125,9 @@ describe("owner authority snapshots", () => {
       const roster = parseStudioOwnerRoster(await tx.get(STUDIO_OWNER_ROSTER_PATH));
       tx.set(STUDIO_OWNER_ROSTER_PATH, nextStudioOwnerRoster(roster, [OWNER]));
     });
-    expect(await studioOwnerAdmissionMatches(db, person, stamp)).toBe(false);
+    expect(await studioOwnerAdmissionCurrent(db, person, stamp)).toBe(false);
     expect(await writeAs("old grant")).toBe(false);
-    const fresh = await studioOwnerAdmissionFrom(db, person);
+    const fresh = await studioOwnerAdmissionOf(db, person);
     expect(fresh).toEqual({ ownerTerm: 2, admissionGeneration: 1 });
     if (fresh === null) throw new Error("owner was not readmitted");
     expect(await db.transaction(async (tx) => {
@@ -148,18 +148,18 @@ describe("owner authority snapshots", () => {
       tx.create(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([OWNER]));
       tx.set(ACCOUNT, { ...account, admissionGeneration: 1 });
     });
-    expect(await studioOwnerAdmissionFrom(db, person)).toEqual({ ownerTerm: 1, admissionGeneration: 1 });
+    expect(await studioOwnerAdmissionOf(db, person)).toEqual({ ownerTerm: 1, admissionGeneration: 1 });
     await db.transaction(async (tx) => {
       const account = await tx.get<Record<string, unknown>>(ACCOUNT);
       if (account === null) throw new Error("missing fixture account");
       tx.set(ACCOUNT, { ...account, proof: { kind: "operator-proof", email: OWNER } });
     });
-    expect(await studioOwnerAdmissionFrom(db, person)).toBeNull();
+    expect(await studioOwnerAdmissionOf(db, person)).toBeNull();
     await db.transaction(async (tx) => {
       tx.set(ACCOUNT, { format: "studio-account-v1", email: OWNER, createdAt: 100, admissionGeneration: 1 });
       tx.set(identityPath(OWNER), { format: "studio-identity-v1", accountId: "other", email: OWNER, createdAt: 100 });
     });
-    expect(await studioOwnerAdmissionFrom(db, person)).toBeNull();
+    expect(await studioOwnerAdmissionOf(db, person)).toBeNull();
   });
 
   test("an unknown roster refuses a write without changing the account or its credential", async () => {
