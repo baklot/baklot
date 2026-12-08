@@ -1,0 +1,19 @@
+{
+  "cutoff_marker": "355874D7-AF9C-4EDB-9FCB-6A13340AC634",
+  "repository": "baklot/baklot",
+  "setup_readback": {
+    "version_tags": 0,
+    "legacy_publisher": { "workflow_id": 444940529, "state": "disabled_manually" },
+    "tag_creation": {
+      "ruleset_id": 29000595,
+      "updated_at": "2026-12-08T00:42:07.800-07:00",
+      "bypass": { "actor_type": "User", "actor_id": 43164, "bypass_mode": "always" }
+    },
+    "tag_immutability": {
+      "ruleset_id": 29000594,
+      "updated_at": "2026-12-08T00:42:07.250-07:00",
+      "bypass": []
+    },
+    "immutable_releases": { "enabled": true, "enforced_by_owner": true }
+  }
+}

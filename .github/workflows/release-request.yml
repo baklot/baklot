@@ -5,7 +5,28 @@ on:
 permissions: {}
 jobs:
   request:
+    name: Authorize release request
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - run: echo 'Release requested; admission runs from the default branch.'
+      - name: Verify tag creation
+        env:
+          RELEASE_AUTHORIZED_ACTOR_LOGIN: jwaldrip
+          RELEASE_AUTHORIZED_ACTOR_ID: '43164'
+        run: |
+          set -euo pipefail
+          [[ "${GITHUB_EVENT_NAME:-}" == push ]]
+          [[ "${GITHUB_REF:-}" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "${RELEASE_AUTHORIZED_ACTOR_LOGIN:-}" =~ ^[A-Za-z0-9-]+$ ]]
+          [[ "${RELEASE_AUTHORIZED_ACTOR_ID:-}" =~ ^[1-9][0-9]*$ ]]
+          [[ "${GITHUB_ACTOR:-}" == "$RELEASE_AUTHORIZED_ACTOR_LOGIN" ]]
+          [[ "${GITHUB_ACTOR_ID:-}" == "$RELEASE_AUTHORIZED_ACTOR_ID" ]]
+          [[ "${GITHUB_TRIGGERING_ACTOR:-}" == "$RELEASE_AUTHORIZED_ACTOR_LOGIN" ]]
+          jq -e --arg ref "$GITHUB_REF" --arg repo "$GITHUB_REPOSITORY" --arg sha "$GITHUB_SHA" \
+            --arg login "$RELEASE_AUTHORIZED_ACTOR_LOGIN" --arg id "$RELEASE_AUTHORIZED_ACTOR_ID" '
+            .ref == $ref and .repository.full_name == $repo and
+            .created == true and .deleted == false and .forced == false and
+            .before == ("0" * 40) and
+            (.after | type == "string" and test("^[0-9a-f]{40}$") and . != ("0" * 40) and . == $sha) and
+            .sender.login == $login and (.sender.id | type == "number" and tostring == $id)
+          ' "$GITHUB_EVENT_PATH" >/dev/null

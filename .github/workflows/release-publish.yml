@@ -4,6 +4,16 @@ on:
     workflows: [Release request]
     types: [completed]
 permissions: {}
+env:
+  # Admin readback at the cutoff; timestamps detect visible drift only.
+  RELEASE_AUTHORIZED_ACTOR_LOGIN: jwaldrip
+  RELEASE_AUTHORIZED_ACTOR_ID: '43164'
+  RELEASE_TAG_CREATION_RULESET_ID: '29000595'
+  RELEASE_TAG_IMMUTABLE_RULESET_ID: '29000594'
+  RELEASE_TAG_CREATION_RULESET_UPDATED_AT: '2026-12-08T00:42:07.800-07:00'
+  RELEASE_TAG_IMMUTABLE_RULESET_UPDATED_AT: '2026-12-08T00:42:07.250-07:00'
+  RELEASE_TAG_CREATION_BYPASS_TYPE: User
+  RELEASE_TAG_CREATION_BYPASS_ID: '43164'
 jobs:
   gate:
     runs-on: ubuntu-latest
@@ -24,8 +34,6 @@ jobs:
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG_CREATION_RULESET_ID: ${{ vars.RELEASE_TAG_CREATION_RULESET_ID }}
-          RELEASE_TAG_IMMUTABLE_RULESET_ID: ${{ vars.RELEASE_TAG_IMMUTABLE_RULESET_ID }}
         run: bash scripts/ci/release-gate.sh
   studio-build:
     needs: gate
@@ -104,8 +112,6 @@ jobs:
           RELEASE_TAG: ${{ needs.gate.outputs.tag }}
           RELEASE_SHA: ${{ needs.gate.outputs.sha }}
           RELEASE_TAG_OBJECT: ${{ needs.gate.outputs.tag_object }}
-          RELEASE_TAG_CREATION_RULESET_ID: ${{ vars.RELEASE_TAG_CREATION_RULESET_ID }}
-          RELEASE_TAG_IMMUTABLE_RULESET_ID: ${{ vars.RELEASE_TAG_IMMUTABLE_RULESET_ID }}
         run: bash .release-gate/scripts/ci/release-gate.sh recheck
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         id: build
@@ -142,7 +148,8 @@ jobs:
     permissions:
       contents: read
       actions: read
-      packages: write
+      packages: read
+      attestations: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -158,25 +165,14 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Promote attested images
+      - name: Verify staged image attestations
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.gate.outputs.tag }}
           RELEASE_SHA: ${{ needs.gate.outputs.sha }}
           RELEASE_TAG_OBJECT: ${{ needs.gate.outputs.tag_object }}
-          RELEASE_TAG_CREATION_RULESET_ID: ${{ vars.RELEASE_TAG_CREATION_RULESET_ID }}
-          RELEASE_TAG_IMMUTABLE_RULESET_ID: ${{ vars.RELEASE_TAG_IMMUTABLE_RULESET_ID }}
         run: |
           bash scripts/ci/release-gate.sh recheck
-          names=(studio inspection-worker render-worker assembly-worker media-fetch-broker)
-          for name in "${names[@]}"; do
-            file="$RUNNER_TEMP/digests/release-digest-$name/digest"
-            test -f "$file"
-            digest="$(cat "$file")"
-            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
-          done
-          for name in "${names[@]}"; do
-            digest="$(cat "$RUNNER_TEMP/digests/release-digest-$name/digest")"
-            image="ghcr.io/baklot/$name"
-            docker buildx imagetools create --prefer-index=false --tag "$image:$RELEASE_TAG" --tag "$image:sha-$RELEASE_SHA" "$image@$digest"
-          done
+          bash scripts/ci/verify-release-images.sh "$RUNNER_TEMP/digests" staged
+          echo 'Promotion disabled: immutable completion and conflict-safe alias writes remain unproven' >&2
+          exit 1
