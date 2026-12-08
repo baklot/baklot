@@ -11,7 +11,7 @@ import { validateStudioPolicySnapshot, type StudioPolicySnapshot } from "../../.
 import { routingArtifactId, validateRoutingRecord, type ClassRoutingRecord } from "../../../../core/src/routing-record.ts";
 import { productionBudgetPath, type Budget } from "../budget-state.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
-import { canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
+import { bufferedTransaction, canonicalStateJson, StateValueIntegrityError } from "../state-values.ts";
 import { loadStudioArtifacts, readStudioArtifact, StudioArtifactConflict, writeStudioArtifact } from "./artifact-store.ts";
 import { studioDigest, studioPolicyPath } from "./contract.ts";
 import { isImportedState } from "./imported-kind.ts";
@@ -322,6 +322,8 @@ export interface AmendMembershipsInput {
   /** Paths read in the transaction before any write; their values are passed to writes. */
   readonly reads?: readonly string[];
   readonly writes?: (tx: StateTransaction, read: ReadonlyMap<string, Json | null>) => void;
+  /** Compare admission before and after the staged mutation, before any store write is committed. */
+  readonly prepareAdmission?: (reader: StateTransaction) => Promise<(staged: StateTransaction) => Promise<void>>;
 }
 
 /** Membership amendments cannot alter account grants or create another owner. */
@@ -421,7 +423,9 @@ export async function amendStudioMemberships(
   const outstanding = await db.listActions(accountKey, productionId);
   if (outstanding.some((action) => action.status === "running")) throw new StateConflict("work_running");
   const productionPath = hostedProductionPath(accountId, productionId);
-  const committed = await db.transaction(async (tx) => {
+  const committed = await db.transaction(async (raw) => {
+    const buffered = input.prepareAdmission === undefined ? undefined : bufferedTransaction(raw);
+    const tx = buffered?.tx ?? raw;
     const production = await tx.get<Production>(productionPath);
     const existing = await tx.get<Json>(nextPath);
     const currentPolicyValue = await tx.get<Json>(basePath);
@@ -448,11 +452,14 @@ export async function amendStudioMemberships(
     }
     const read = new Map<string, Json | null>();
     for (const path of input.reads ?? []) read.set(path, await tx.get<Json>(path));
+    const finishAdmission = input.prepareAdmission === undefined ? undefined : await input.prepareAdmission(tx);
     const state = production.state as { [key: string]: Json };
     const next: Production = { ...production, revision: production.revision + 1, state: { ...state, policyVersion: nextVersion }, updatedAtMs: nowMs };
     tx.create(nextPath, policy.value as unknown as Json);
     tx.set(productionPath, next);
     input.writes?.(tx, read);
+    if (finishAdmission !== undefined) await finishAdmission(tx);
+    buffered?.flush(raw);
     return next;
   });
   return { production: committed, policy: policy.value, replayed: false };

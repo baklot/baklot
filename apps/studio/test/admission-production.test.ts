@@ -3,6 +3,7 @@ import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memor
 import { StateValueIntegrityError } from "../../../packages/pipeline/src/hosted/state-values.ts";
 import { seedStarterFixture } from "../../../packages/pipeline/test/studio/fixtures/starter-production.ts";
 import { studioRuntimeOf } from "../server/app.ts";
+import { readIdentity } from "../server/identity.ts";
 import { sessionPath } from "../server/session.ts";
 import { AgentAccessLost, assertAgentAccessCurrent, consentView, decideConsent, tokenRequest, verifyAccessToken } from "../server/oauth.ts";
 import { strictAdmissionDatabase } from "../../../packages/pipeline/src/hosted/studio/admission-reader.ts";
@@ -32,6 +33,46 @@ describe("owner admission on mounted production routes", () => {
       const refused = await request(port, session, "GET", "/auth/session");
       expect(refused.status).toBe(500);
       expect(await db.get(sessionPath(session.token))).toEqual(before);
+    });
+  });
+
+  test("withdrawing the last invitation ends dormant sessions even after readmission", async () => {
+    const db = new MemoryStateDatabase();
+    const deps = testDeps({ db, databaseUid: UID });
+    const firstOwner = await signIn(deps, ACCOUNT);
+    const secondOwner = await signIn(deps, OTHER_ACCOUNT);
+    await db.transaction(async (tx) => { tx.create(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([OWNER_EMAIL, OTHER_EMAIL])); });
+    await withServer(deps, [], async (port) => {
+      const make = async (session: SignedIn, token: string) => {
+        const response = await request(port, session, "POST", "/api/studio/productions", commissionBody(token, token));
+        expect(response.status).toBe(200);
+        return fieldOf(parse(response), "productionId");
+      };
+      const first = await make(firstOwner, "member-first");
+      const second = await make(secondOwner, "member-second");
+      const email = "member@example.test";
+      const invite = async (session: SignedIn, id: string) => {
+        const response = await request(port, session, "POST", `/api/studio/productions/${id}/invitations`, { email, role: "approver" });
+        expect(response.status).toBe(200);
+        return fieldOf(parse(response), "invitationId");
+      };
+      const firstInvite = await invite(firstOwner, first);
+      const secondInvite = await invite(secondOwner, second);
+      const accountId = await readIdentity(db, email);
+      if (accountId === null) throw new Error("invited account missing");
+      const member = await signIn(deps, accountId, { listed: false });
+      expect((await request(port, member, "GET", "/auth/session")).status).toBe(200);
+      const withdraw = (session: SignedIn, id: string, invitationId: string) =>
+        request(port, session, "POST", `/api/studio/productions/${id}/invitations/${invitationId}/withdraw`, {});
+      expect((await withdraw(firstOwner, first, firstInvite)).status).toBe(200);
+      expect((await request(port, member, "GET", "/auth/session")).status).toBe(200);
+      expect((await db.get<{ admissionGeneration: number }>(`studioAccounts/${accountId}`))?.admissionGeneration).toBe(1);
+      expect((await withdraw(secondOwner, second, secondInvite)).status).toBe(200);
+      expect((await db.get<{ admissionGeneration: number }>(`studioAccounts/${accountId}`))?.admissionGeneration).toBe(2);
+      await invite(firstOwner, first);
+      expect((await request(port, member, "GET", "/auth/session")).status).toBe(401);
+      const fresh = await signIn(deps, accountId, { listed: false });
+      expect((await request(port, fresh, "GET", "/auth/session")).status).toBe(200);
     });
   });
 

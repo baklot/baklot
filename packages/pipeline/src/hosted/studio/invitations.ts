@@ -4,6 +4,8 @@ import { invitationSchema, type StudioInvitation, type StudioInvitedRole } from 
 import { validateStudioPolicySnapshot, type StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { canonicalStateJson } from "../state-values.ts";
+import { requiresStrictAdmission } from "./admission-reader.ts";
+import { nextStudioPersonGeneration, studioOwnerTermFrom, studioPersonGeneration } from "./person-admission-state.ts";
 import {
   StudioAccessRefused, studioAccessFrom, studioInvitationPath, studioInvitationWithdrawalPath,
   studioMemberEntries, studioMemberIndexPath, type StudioMemberEntry
@@ -308,6 +310,24 @@ function subjectHistory(snapshot: InvitationSnapshot, email: string): string {
     .map((invitation) => [invitation.id, invitation.withdrawn]));
 }
 
+/** Compare admission in the same transaction as an invitation mutation, including ambiguous production matches. */
+function prepareInvitationAdmission(email: string, accountId: string) {
+  return async (reader: StateTransaction): Promise<(staged: StateTransaction) => Promise<void>> => {
+    const account = await reader.get<Record<string, unknown>>(`studioAccounts/${accountId}`);
+    if (account === null || account.format !== "studio-account-v1" || account.email !== email || account.proof !== undefined) {
+      throw new StudioInvitationRefused("not_found");
+    }
+    const generation = studioPersonGeneration(account);
+    const admitted = async (source: StateTransaction) =>
+      await studioOwnerTermFrom(source, email) !== null || await studioInvitationAdmitsFrom(source, email, accountId);
+    const before = await admitted(reader);
+    return async (staged) => {
+      const next = nextStudioPersonGeneration(generation, before, await admitted(staged));
+      if (next !== generation) staged.set(`studioAccounts/${accountId}`, { ...account, admissionGeneration: next });
+    };
+  };
+}
+
 function invitationClock(rt: Pick<StudioRuntime, "clock">): { readonly now: number; readonly at: string } {
   const now = (rt.clock ?? Date.now)();
   if (!Number.isSafeInteger(now) || now < 0 || !Number.isFinite(new Date(now).getTime())) throw new Error("invalid server clock");
@@ -343,6 +363,7 @@ export async function inviteToStudioProduction(rt: Pick<StudioRuntime, "db" | "c
   try {
     const result = await amendStudioMemberships(rt.db, {
       address, expectedVersion: snapshot.policy.version, actor: input.owner, memberships: plan.memberships, reads,
+      ...(requiresStrictAdmission(rt.db) ? { prepareAdmission: prepareInvitationAdmission(email, accountId) } : {}),
       writes: (tx, current) => {
         assertSnapshotUnchanged(snapshot.values, current);
         const again = invitationSnapshot(current, address, email, accountId);
@@ -397,6 +418,7 @@ export async function withdrawStudioInvitation(rt: Pick<StudioRuntime, "db" | "c
     const result = await amendStudioMemberships(rt.db, {
       address, expectedVersion: snapshot.policy.version, actor: input.by, memberships: plan.memberships,
       reads: [...snapshot.values.keys()],
+      ...(requiresStrictAdmission(rt.db) ? { prepareAdmission: prepareInvitationAdmission(parsed.data.email, parsed.data.accountId) } : {}),
       writes: (tx, current) => {
         assertSnapshotUnchanged(snapshot.values, current);
         const again = invitationSnapshot(current, address, parsed.data.email, parsed.data.accountId);
