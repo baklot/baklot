@@ -77,7 +77,8 @@ describe("durable sign-in dispatch", () => {
           const wrapped: StateTransaction = {
             get: (path) => tx.get(path), create: (path, value) => tx.create(path, value), delete: (path) => tx.delete(path),
             set: (path, value) => {
-              if (path === SIGN_IN_OUTBOX_PATH && typeof value === "object" && value !== null && Array.isArray(Reflect.get(value, "tasks")) && Reflect.get(value, "tasks").length === 0) throw new Error("lost completion write");
+              const tasks: unknown = typeof value === "object" && value !== null ? Reflect.get(value, "tasks") : undefined;
+              if (path === SIGN_IN_OUTBOX_PATH && Array.isArray(tasks) && tasks.length === 0) throw new Error("lost completion write");
               tx.set(path, value);
             },
           };

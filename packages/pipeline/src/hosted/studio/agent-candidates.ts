@@ -209,20 +209,21 @@ export async function completeAgentCandidate(rt: StudioRuntime, address: StudioA
     writeStudioDecision(cleared, address, clearance, staged.flush);
     return journalToken;
   }));
+  const continuation = input.authority === undefined ? rt : { ...rt, db: resultDb };
   // Stage continuations are loaded only after a candidate is recorded, outside the front-door import closure.
   if (input.authority !== undefined) await rt.db.transaction(input.authority);
   try {
     const { STUDIO_STAGE_MODULES } = await import("./stages/index.ts");
-    await STUDIO_STAGE_MODULES[work.stageId].candidateRecorded?.(rt, address, { candidateId, expectedEpoch: input.lease.workEpoch ?? null });
+    await STUDIO_STAGE_MODULES[work.stageId].candidateRecorded?.(continuation, address, { candidateId, expectedEpoch: input.lease.workEpoch ?? null });
   }
   catch (error) { console.error("Candidate render continuation failed", failureLabel(error)); }
   if (input.authority !== undefined) await rt.db.transaction(input.authority);
-  try { await deliverStudioJournalAct(rt, address, token, input.lease.workEpoch ?? null); }
+  try { await deliverStudioJournalAct(continuation, address, token, input.lease.workEpoch ?? null); }
   catch (error) { console.error("Agent result continuation failed", failureLabel(error)); }
   // A request to make something again goes to the production, which checks it against what the stage makes and wakes the driver with it.
   if (candidate.kind === "generation_request" && candidate.generation !== null) {
     if (input.authority !== undefined) await rt.db.transaction(input.authority);
-    try { await studioProductionRevise(rt, address, { stageId: candidate.stageId, candidateId, generation: candidate.generation, noteIds: work.noteIds }); }
+    try { await studioProductionRevise(continuation, address, { stageId: candidate.stageId, candidateId, generation: candidate.generation, noteIds: work.noteIds }); }
     catch (error) { console.error("Generation request refused", error instanceof Error ? error.message : typeof error); }
   }
   return candidate;

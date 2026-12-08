@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { buildStudioDeployGeneration, STUDIO_DEPLOY_GENERATION_PATH } from "../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
+import { initialStudioOwnerRoster, STUDIO_OWNER_ROSTER_PATH } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
 import { startStudioLocalStack } from "../server/local-stack.ts";
 import { createLocalSweeper } from "../server/local-sweeper.ts";
 import { STUDIO_WORK_SWEEP_PATH } from "../server/routes/work.ts";
+import { SIGN_IN_DISPATCH_PATH } from "../server/sign-in-outbox.ts";
 import { testBundleDirectory } from "./bundle.ts";
 import { loopbackRequest } from "./support.ts";
 
@@ -37,6 +39,40 @@ describe("the local stack's sweep", () => {
     try {
       await expect(stack.sweep()).rejects.toThrow("mounts no sweep route");
       expect((await loopbackRequest(stack.port, { method: "POST", path: STUDIO_WORK_SWEEP_PATH })).status).toBe(404);
+    } finally {
+      await stack.close();
+    }
+  });
+
+  test("an authenticated sweep delivers a queued sign-in after the listener restarts", async () => {
+    const db = new MemoryStateDatabase();
+    const uid = "11111111-1111-4111-8111-111111111111";
+    const email = "reader@example.test";
+    await db.transaction(async (tx) => {
+      tx.set(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([email]));
+      tx.set(SIGN_IN_DISPATCH_PATH, { format: "studio-sign-in-dispatch-v1", databaseUid: uid, accepting: true, maxIdleMs: 120_000 });
+    });
+    const stack = await startStudioLocalStack({ db, accounts: [email], testOnlyDatabaseUid: uid, bundleDir: await testBundleDirectory() });
+    try {
+      await stack.sweep();
+      const request = (address: string) => loopbackRequest(stack.port, {
+        method: "POST", path: "/auth/code", headers: { origin: stack.origin, "content-type": "application/json" },
+        body: Buffer.from(JSON.stringify({ email: address })),
+      });
+      const owner = await request(email);
+      const stranger = await request("stranger@example.test");
+      expect(owner.status).toBe(202);
+      expect(stranger.status).toBe(202);
+      expect(JSON.parse(owner.body)).toEqual(JSON.parse(stranger.body));
+      expect(stack.resend.messages()).toHaveLength(0);
+      await stack.restartListener();
+      const refused = await loopbackRequest(stack.port, { method: "POST", path: STUDIO_WORK_SWEEP_PATH });
+      expect(refused.status).toBe(401);
+      expect(stack.resend.messages()).toHaveLength(0);
+      await stack.sweep();
+      expect(stack.resend.messages().map((message) => message.to)).toEqual([email]);
+      await stack.sweep();
+      expect(stack.resend.messages()).toHaveLength(1);
     } finally {
       await stack.close();
     }

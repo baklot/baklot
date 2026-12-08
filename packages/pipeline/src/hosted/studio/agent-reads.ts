@@ -170,7 +170,8 @@ export async function completeAgentRead(rt: StudioRuntime, address: StudioAddres
   }
   if (journalToken === undefined) throw new StateConflict("agent completion journal missing");
   if (input.authority !== undefined) await rt.db.transaction(input.authority);
-  try { await deliverStudioJournalAct(rt, address, journalToken, input.lease.workEpoch ?? null); }
+  const continuation = input.authority === undefined ? rt : { ...rt, db: fencedAgentResultDatabase(rt.db, address, input.lease.workEpoch ?? null, input.authority) };
+  try { await deliverStudioJournalAct(continuation, address, journalToken, input.lease.workEpoch ?? null); }
   catch (error) { console.error("Agent read continuation failed", error instanceof Error ? error.name : typeof error); }
   return read;
 }

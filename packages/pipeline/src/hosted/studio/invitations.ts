@@ -337,7 +337,7 @@ export async function prepareStudioProductionAdmissions(reader: StateTransaction
     if (previous !== undefined && previous !== invitation.email) throw new StudioInvitationRefused("not_found");
     subjects.set(invitation.accountId, invitation.email);
   }
-  const finishers = [];
+  const finishers: Array<(staged: StateTransaction) => Promise<void>> = [];
   for (const [accountId, email] of subjects) finishers.push(await prepareInvitationAdmission(email, accountId)(reader));
   return async (staged) => {
     for (const finish of finishers) await finish(staged);

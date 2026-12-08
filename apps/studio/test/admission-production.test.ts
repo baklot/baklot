@@ -10,7 +10,9 @@ import { readIdentity } from "../server/identity.ts";
 import { loadSession, sessionPath } from "../server/session.ts";
 import { AgentAccessLost, assertAgentAccessCurrent, consentView, decideConsent, tokenRequest, verifyAccessToken } from "../server/oauth.ts";
 import { strictAdmissionDatabase } from "../../../packages/pipeline/src/hosted/studio/admission-reader.ts";
-import { assertStudioAccessCurrent, studioAccessOf, StudioAccessRefused } from "../../../packages/pipeline/src/hosted/studio/access.ts";
+import { assertStudioAccessCurrent, studioAccessFrom, studioAccessOf, StudioAccessRefused } from "../../../packages/pipeline/src/hosted/studio/access.ts";
+import { fenceStudioWorkDatabase } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
+import { studioRefreshFencedDatabase } from "../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import { changeStudioOwnerRoster } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { initialStudioOwnerRoster, nextStudioOwnerRoster, parseStudioOwnerRoster, STUDIO_OWNER_ROSTER_PATH } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
 import { studioStageNotesHeadPath } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
@@ -236,6 +238,12 @@ describe("owner admission on mounted production routes", () => {
       expect(savedHead).not.toBeNull();
       await changeStudioOwnerRoster(db, { expectedRevision: 1, owners: [OTHER_EMAIL] });
       expect((await db.get<{ admissionGeneration: number }>(`studioAccounts/${ACCOUNT}`))?.admissionGeneration).toBe(1);
+      const strict = strictAdmissionDatabase(db);
+      const workFence = (await fenceStudioWorkDatabase(strict, address)).db;
+      const refreshFence = studioRefreshFencedDatabase(strict, async () => true);
+      for (const reader of [strict, workFence, refreshFence]) {
+        await expect(studioAccessFrom(reader, { accountId: ACCOUNT, email: OWNER_EMAIL }, ownId)).rejects.toBeInstanceOf(StudioAccessRefused);
+      }
       expect((await request(port, owner, "GET", ownRoot)).status).toBe(404);
       expect(await verifyAccessToken(deps, connected.access)).toBeNull();
       await expect(consentView(deps, unapprovedId, ACCOUNT)).rejects.toMatchObject({ code: "not_found" });

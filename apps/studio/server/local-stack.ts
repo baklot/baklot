@@ -18,6 +18,7 @@ import type { StudioAppComposition } from "./composition.ts";
 import { createStudioRequestListener, studioRuntimeOf } from "./app.ts";
 import { attachLocalReleaseScope, createLocalReleaseScope } from "./local-release.ts";
 import { readStudioConfig, type StudioProofEnvironment } from "./config.ts";
+import { validAuthDatabaseUid } from "./auth-database-uid.ts";
 import { createVendorFetchGuard, type StudioClock, type StudioProviderIo, type StudioServerDeps, type VendorFetchMount } from "./deps.ts";
 import type { StudioRouteModule } from "./http.ts";
 import { createCapturedResend, type CapturedResend } from "./mail.ts";
@@ -125,6 +126,8 @@ export interface StudioLocalStackOptions {
   readonly host?: string;
   /** Share one store between two instances to model a restart. Default: a new MemoryStateDatabase. */
   readonly db?: StateDatabase;
+  /** Exercise database-bound admission only against the in-memory local store. */
+  readonly testOnlyDatabaseUid?: string;
   /** Hooks used only by in-memory delivery proofs. */
   readonly testOnlyDelivery?: LocalDeliveryTestHooks;
   /** Explicit in-memory simulation for Archive and Restore tests; never deployment evidence. */
@@ -217,6 +220,9 @@ export async function startStudioLocalStack(options: StudioLocalStackOptions = {
   if (options.testOnlySimulatedHoldWriterCutover !== undefined && !(db instanceof MemoryStateDatabase)) {
     throw new Error("hold cutover simulation requires an in-memory store");
   }
+  if (options.testOnlyDatabaseUid !== undefined && (!(db instanceof MemoryStateDatabase) || !validAuthDatabaseUid(options.testOnlyDatabaseUid))) {
+    throw new Error("test database UID requires an in-memory store and a valid UID");
+  }
   if (options.recordings === "open") openStudioRecordingsForTest(db);
   else closeStudioRecordingsForTest(db);
   const releaseScope = createLocalReleaseScope(db, options.release);
@@ -233,6 +239,7 @@ export async function startStudioLocalStack(options: StudioLocalStackOptions = {
       config: readStudioConfig({ STUDIO_PUBLIC_ORIGIN: origin, STUDIO_ACCOUNTS: (options.accounts ?? []).join(","), STUDIO_SOURCE_REVISION: options.sourceRevision, STUDIO_IMAGE_DIGEST: options.imageDigest, STUDIO_ROLLOUT_ID: options.rolloutId }),
       db,
       databaseIdentity: STUDIO_LOCAL_DATABASE_IDENTITY,
+      ...(options.testOnlyDatabaseUid === undefined ? {} : { databaseUid: options.testOnlyDatabaseUid }),
       ...(options.testOnlySimulatedHoldWriterCutover === undefined ? {} : { testOnlySimulatedHoldWriterCutover: options.testOnlySimulatedHoldWriterCutover }),
       ...(options.holdAttestationPublicKey === undefined ? {} : { holdAttestationPublicKey: options.holdAttestationPublicKey }),
       ...(options.holdWriterInventory === undefined ? {} : { holdWriterInventory: options.holdWriterInventory }),

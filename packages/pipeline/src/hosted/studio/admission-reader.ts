@@ -1,6 +1,12 @@
 import type { StateDatabase, StateTransaction } from "../production-state.ts";
 
 const strictReaders = new WeakSet<object>();
+const strictDatabases = new WeakMap<StateDatabase, StateDatabase>();
+
+/** Recover the underlying store only for checks that compare local in-memory store identity. */
+export function strictAdmissionInner(db: StateDatabase): StateDatabase {
+  return strictDatabases.get(db) ?? db;
+}
 
 /** Carry the deployment's admission mode through database and transaction wrappers, never through persisted state. */
 export function inheritStrictAdmission<T extends object>(source: object, target: T): T {
@@ -24,6 +30,7 @@ export function strictAdmissionDatabase(db: StateDatabase): StateDatabase {
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
+  strictDatabases.set(wrapped, db);
   strictReaders.add(wrapped);
   return wrapped;
 }
