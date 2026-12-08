@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
 import { observeEditorialJobs, runWorkContinuation } from "../proof/fixtures/work-continuation.ts";
+import type { StudioServerDeps } from "../server/deps.ts";
+import { localEditorialJobs } from "../server/editorial-jobs.ts";
 import { testBundleDirectory } from "./bundle.ts";
 
 test("the exact candidate job waits for its continuation, independent of other renders", async () => {
@@ -35,6 +37,15 @@ test("only the exact render's completion settles and its failure is propagated",
   await expect(completion).rejects.toThrow("candidate job failed");
   expect(() => jobs.check(target)).toThrow("candidate job failed");
   await expect(jobs.settled({ ...target, accountId: "other" })).rejects.toThrow("No editorial job");
+});
+
+test("a local editorial launch exposes its job failure to the candidate waiter", async () => {
+  const jobs = observeEditorialJobs();
+  const target = { accountId: "account", productionId: "production", renderId: "render" };
+  const deps = { config: { sourceRevision: "local" } } as unknown as StudioServerDeps;
+  const launcher = localEditorialJobs(() => deps, undefined, jobs.observer);
+  expect(await launcher.start(target)).toBe(true);
+  await expect(jobs.settled(target)).rejects.toThrow("editorial runtime is unavailable");
 });
 
 test("a finished candidate render makes its review read eligible", async () => {
