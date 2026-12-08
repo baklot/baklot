@@ -332,7 +332,7 @@ describe("escalation application", () => {
    db: world.db, accountId: ACCOUNT, productionId: ADDRESS.productionId, actionId: enqueued.actionId, lease, clock,
    context: async (productionId: string) => {
     const current = await loadStudioGenerationContext(world.db, { accountId: ACCOUNT, productionId }, world.release);
-    return { state: current.state, run: current.run, review: current.review, applied: current.applied };
+    return { state: current.state, run: current.run, review: current.review, evaluation: current.evaluation, applied: current.applied };
    },
    transport: runtime.transport, quotes: runtime.quotes,
   };

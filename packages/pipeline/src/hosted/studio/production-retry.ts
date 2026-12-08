@@ -24,10 +24,11 @@ import { studioRetryHeldPrice } from "./production-price.ts";
 import { assertStudioPriceFence } from "./price-fence.ts";
 import { assertStudioPriceCeiling } from "./starts.ts";
 import { studioDigest, type StudioPerson, type StudioRuntime } from "./contract.ts";
-import { readStudioHead, type StudioAddress } from "./controller-core.ts";
+import { readStudioHead, sameStudioCommitFence, studioCommitFence, type StudioAddress } from "./controller-core.ts";
 import {
   STUDIO_RETRY_FORMAT, STUDIO_RETRY_STAGES, studioActPaths, studioAttemptHeld, studioLastAttempt, studioRetryId, studioRetryRecordOf, type StudioRetryRecord, type StudioRetryStage,
 } from "./production-authority.ts";
+import { studioRetryBlock } from "./retry-prerequisites.ts";
 import { isStudioProductionArchived } from "./production-listing.ts";
 import { readStudioProductionRead } from "./production-read.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
@@ -61,6 +62,7 @@ export async function studioRetryHeldStep(rt: StudioRuntime, address: StudioAddr
     throw error;
   });
   // The production the controller head names is read outside the transaction, which re-reads the head and refuses a moved one.
+  const readFence = await studioCommitFence(rt.db, address);
   const read = await readStudioProductionRead(rt, address, { release: rt.release ?? STUDIO_GATE_RELEASE(), agentGrants: [] });
   const headBefore = read.view.head;
   if (headBefore === null || read.view.run === null) throw new StudioStageCallRefused("not_open", "Nothing is held here.");
@@ -72,6 +74,8 @@ export async function studioRetryHeldStep(rt: StudioRuntime, address: StudioAddr
   if (inputDigest === null) throw new StudioStageCallRefused("not_open", "That step's inputs cannot be read now.");
   const retryId = studioRetryId({ stageId, shotId: input.shotId, kind, heldAt: held.attempt.at, tries: held.tries, inputDigest });
   if (retryId !== input.retryId) throw new StudioStageCallRefused("view_changed", "The step changed while you were looking at it.");
+  const prerequisite = studioRetryBlock(read.view, input.shotId, kind);
+  if (prerequisite !== null) throw new StudioStageCallRefused("not_ready", "The retry's approval is no longer current.", prerequisite === "storyboard" ? "Approve the current sketch on Storyboard before retrying." : "Approve the current still on Sources before retrying.");
   // Paid retries bind the displayed price. Local transforms have no provider price or budget.
   const price = await studioRetryHeldPrice(rt, address, read, input.shotId, kind, retryId);
   if (price.kind === "held") throw new StudioStageCallRefused("not_eligible", price.line);
@@ -86,6 +90,7 @@ export async function studioRetryHeldStep(rt: StudioRuntime, address: StudioAddr
   const token = await rt.db.transaction(async function retryHeldStepMutation(tx): Promise<StudioActToken> {
     if (await isStudioProductionArchived(tx, address)) throw new StudioStageCallRefused("not_found", NOT_FOUND);
     await assertStudioWorkActive(tx, address, workFence.epoch);
+    if (!sameStudioCommitFence(await studioCommitFence(tx, address), readFence)) throw new StudioStageCallRefused("view_changed", "The step changed while you were looking at it.");
     if (price.kind === "priced") {
       await assertStudioPriceFence(tx, address, price.fence);
       await assertStudioPriceCeiling(tx, rt, address, price.items, price.ceilingMicros);

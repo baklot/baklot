@@ -11,6 +11,7 @@ import { readStudioProductionRead } from "../production-read.ts";
 import { readStudioRendererWait } from "../renderer-wait.ts";
 import { dayMonthOf, failedWordsOf, heldLineOf, imageRefOf, notedShotsOf, openStillRoundOf, personNameOf, routeHoldLineOf, saysOf, stillApprovalOf, UNKNOWN_MAKER } from "../production-stage-support.ts";
 import { studioRetryOffer } from "../production-authority.ts";
+import { studioRetryBlock } from "../retry-prerequisites.ts";
 // production-price reaches the stage view and the starts, which load the stage modules: it is loaded where it is used.
 import { studioSourcesStartItems } from "../production-starts.ts";
 import { studioBoundShotStarts } from "../shot-starts.ts";
@@ -54,7 +55,7 @@ async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
     // A step that ended held started nothing and charged no try: only a person's Try again starts it again, named by the hold and by the inputs it would run under. An approved shot's first take is held, never its still.
     const approved = item.gates.still === "passed";
     const retryKind = approved ? "take" : "still";
-    const offer = read.view.run === null ? null
+    const offer = read.view.run === null || studioRetryBlock(read.view, shotId, retryKind, study) !== null ? null
       : studioRetryOffer(read.view.run, shotId, retryKind, item.attempts?.[retryKind].inputDigest ?? null);
     const priced = offer === null ? null : await (await import("../production-price.ts")).studioRetryHeldPrice(ctx.rt, ctx.address, read, shotId, retryKind, offer.retryId);
     // The amount stays on the server: the card shows the line and names the digest the press binds.

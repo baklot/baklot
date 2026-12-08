@@ -11,6 +11,7 @@ import { CHECK_WORDS } from "./check-words.ts";
 import { studioMediaRef } from "./media-store.ts";
 import { STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
 import { studioAttemptHeld, studioLastAttempt, studioRetryOffer } from "./production-authority.ts";
+import { studioRetryBlock } from "./retry-prerequisites.ts";
 import { studioShotAttempts } from "./attempts.ts";
 import { readStudioProductionChecks } from "./production-checks.ts";
 import { openStillRoundOf, stoppedOnOf } from "./production-stage-support.ts";
@@ -254,7 +255,7 @@ function depictedShot(context: ShotPhaseContext, shot: ShotContract, prices: rea
   return record.reason === "renderer_unavailable" ? "The still renderer is unavailable." : studioRouteHoldWords(record.routeHoldKind) ?? unitWait ?? "The last attempt was held. Open the stage to see what can start it again.";
  };
  const retry = (kind: "still" | "take") => {
-  if (view.run === null) return null;
+  if (view.run === null || studioRetryBlock(view, shotId, kind, currentStudy) !== null) return null;
   const attempts = studioShotAttempts({ state: view.state, run: view.run, review: view.review, policy: view.state.policy, shotId });
   return studioRetryOffer(view.run, shotId, kind, attempts[kind].inputDigest);
  };

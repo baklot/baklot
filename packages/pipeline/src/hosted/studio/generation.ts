@@ -34,6 +34,7 @@ import { StudioRightsHeld } from "./rights-ledger.ts";
 import { loadStudioAppliedEscalations } from "./applied-escalations.ts";
 import { studioShotAttempts } from "./attempts.ts";
 import { coverageKey, STUDIO_ACT_USE_FORMAT, studioActCoverage, studioActPaths, studioAttemptHeld, studioPersonsAct, studioRetryNamesHold, type StudioActUseRecord } from "./production-authority.ts";
+import { studioRetryBlock } from "./retry-prerequisites.ts";
 import { STUDIO_ROUTE_HOLD_SENTENCES, type StudioVisibleRouteHold } from "./production-words.ts";
 import { STUDIO_POLL_UNUSABLE_LIMIT_MS } from "./poll-limits.ts";
 import { readSavedSandPoll, savedSandPollStillBound, type UnverifiedHoldRoute } from "./settlement.ts";
@@ -363,6 +364,10 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
  if (kind === "still") {
   const approved = studioApprovedShotStudy(context, target.shotId);
   if (!approved.ok) refuse(`a still of ${target.shotId} needs its approved board study`, [approved.reason]);
+ }
+ if (kind === "take" && target.authority?.kind === "retry") {
+  const blocked = studioRetryBlock(context, target.shotId, kind);
+  if (blocked !== null) refuse(`a take retry of ${target.shotId} needs its current approvals`, [blocked]);
  }
  // A person's act that reaches a held step retries the hold the run is in now. This is the run the commit below is fenced on (the production
  // revision was read before it), so what the driver read earlier, however stale, cannot spend the act on a hold that has moved, or twice.
@@ -931,7 +936,7 @@ async function dispatchAdmitted(db: StateDatabase, address: StudioAddress, claim
    async (observed) => {
     if (operationTransportDigest(observed) !== prepared.transportDigest) throw new StateConflict("the submitted request differs from the transport its permit consumed");
     await assertClaimHeld(db, address, claim, runtime);
-    if (payload.artifact === "shot-still") {
+    if (payload.artifact === "shot-still" || (payload.artifact === "take" && payload.authority?.kind === "retry")) {
      try {
       const expected = (operation as ProviderOperation & Partial<StudioTrustedQuote>).studioFence;
       if (expected === undefined || !sameStudioCommitFence(await studioCommitFenceReviewLast(db, address), expected)) {
@@ -1381,6 +1386,10 @@ async function executeTransform(db: StateDatabase, address: StudioAddress, claim
   const latest = await loadStudioGenerationContext(db, address, runtime.release);
   if (latest.production.revision !== claim.expectedRevision || !sameStudioCommitFence(await studioCommitFence(db, address), fence)) {
    throw new StateConflict("the take's inputs moved before the transform");
+  }
+  if (payload.authority?.kind === "retry") {
+   const blocked = studioRetryBlock(latest, payload.shotId, "take");
+   if (blocked !== null) refuse(`a take retry of ${payload.shotId} needs its current approvals`, [blocked]);
   }
   const approved = approvedStartFrame(latest.state, payload.shotId);
   if ("unavailable" in approved) refuse(`a take of ${payload.shotId} needs its approved still`, [approved.unavailable]);

@@ -27,6 +27,7 @@ import { studioShotAttempts } from "./attempts.ts";
 import { graphStateOf, type StudioEvaluation } from "./evaluation.ts";
 import { studioApprovedShotStudy, studioArtifactInputDigest } from "./graph.ts";
 import { coverageKey, studioActCoverage, studioActPaths, studioActUseOf } from "./production-authority.ts";
+import { studioRetryBlock } from "./retry-prerequisites.ts";
 import { StudioControllerRefused, studioProduction, type StudioAddress } from "./controller-core.ts";
 import { shotUnit, studioArtifactPointerPath, studioGenerationInputDigest, studioReviewHeadPath, type StudioAdmissionHoldReason, type StudioBindingState, type StudioGenerateActionPayload, type StudioGenerationRequest, type StudioMediaTransport, type StudioPreparedTransport, type StudioPricing, type StudioQuoteSource, type StudioRunValue, type StudioStartFrame } from "./contract.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
@@ -456,6 +457,10 @@ export function studioStepInputs(context: StudioAdmissionContext, payload: Studi
   throw new StudioControllerRefused("invalid generation steering", [payload.shotId]);
  }
  studioBoundStillStudy(context, payload);
+ if (payload.artifact === "take" && payload.authority?.kind === "retry") {
+  const blocked = studioRetryBlock(context, payload.shotId, "take");
+  if (blocked !== null) throw new StudioControllerRefused(`a take retry of ${payload.shotId} needs its current approvals`, [blocked]);
+ }
  const attempts = studioShotAttempts({ state: context.state, run: context.run, review: context.review, policy: context.state.policy, shotId: payload.shotId, applied: context.applied });
  const counted = payload.artifact === "shot-still" ? attempts.still : attempts.take;
  let startFrame: StudioStartFrame | null = null;

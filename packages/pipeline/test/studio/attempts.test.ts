@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, test } from "bun:test";
+import shotContract from "../../../../contracts/studio/documents/shot-contract/valid-sample-ep01-in01.json";
 import type { ArtifactType } from "../../../core/src/studio/common.ts";
 import type { StudioEscalationApplied } from "../../../core/src/studio/escalation-applied.ts";
 import type { StudioPolicySnapshot } from "../../../core/src/studio/policy.ts";
@@ -58,7 +59,7 @@ const CANON: Json = {
     { key: "hall", domain: "environment", body: { name: "the hall" } },
   ],
 };
-const SHOT_S01: Json = { id: "s01", canonKeys: ["look", "hall"], performance: { source: { kind: "generated" }, characters: { kind: "present", ids: ["host"] } } };
+const SHOT_S01: Json = { ...shotContract, id: "s01", canonKeys: ["look", "hall"], performance: { source: { kind: "generated" }, characters: { kind: "present", ids: ["host"] }, audio: { mode: "native_joint", sceneIntent: "The host speaks.", dialogue: [] } } };
 const POLICY: StudioPolicySnapshot = {
   schemaVersion: 1,
   productionId: "film",
