@@ -10,6 +10,7 @@ const ociManifest = "application/vnd.oci.image.manifest.v1+json";
 const raw = "application/vnd.oci.image.layer.v1.tar";
 const gzip = `${raw}+gzip`;
 const zstd = `${raw}+zstd`;
+const packPath = (...parts: string[]) => ["app", "packs", "runtime-smoke", ...parts].join("/");
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
 
@@ -80,8 +81,8 @@ test("scans a nested OCI index with raw, gzip and zstd layers and skips an annot
 
 test("rejects a canary in a lower OCI layer even when a later layer whiteouts it", () => {
  const { root, archive } = fixture();
- const lower = blob(archive, tar(root, { "app/packs/runtime-smoke/runtime-canary.txt": "private" }), raw);
- const upper = blob(archive, tar(root, { "app/packs/runtime-smoke/.wh.runtime-canary.txt": "" }), raw);
+ const lower = blob(archive, tar(root, { [packPath("runtime-canary.txt")]: "private" }), raw);
+ const upper = blob(archive, tar(root, { [packPath(".wh.runtime-canary.txt")]: "" }), raw);
  index(archive, [image(archive, [lower, upper])]);
  fails(archive, /undeclared pack content.*runtime-canary\.txt/);
 });
@@ -93,7 +94,7 @@ test("scans all legacy Docker layers", () => {
  const clean = scan(archive);
  expect(clean.status).toBe(0);
  expect(clean.stdout).toContain("scanned 2 image layer(s)");
- legacy(archive, { "first/layer.tar": tar(root, { "app/packs/runtime-smoke/catalog/sources/example.json": "private" }), "second/layer.tar": Bun.gzipSync(bytes) });
+ legacy(archive, { "first/layer.tar": tar(root, { [packPath("catalog", "sources", "example.json")]: "private" }), "second/layer.tar": Bun.gzipSync(bytes) });
  fails(archive, /undeclared pack content.*catalog\/sources/);
 });
 
@@ -146,8 +147,8 @@ test("fails closed on broken OCI metadata even when a legacy manifest exists", (
 });
 
 test.each([
- "app/packs/runtime-smoke/release.ts",
- "app/packs/runtime-smoke/catalog/sources/provider.json",
+ packPath("release.ts"),
+ packPath("catalog", "sources", "provider.json"),
 ])("rejects undeclared pack file %s", (name) => {
  const { root, archive } = fixture();
  index(archive, [image(archive, [blob(archive, tar(root, { [name]: "private" }), raw)])]);
