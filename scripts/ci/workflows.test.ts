@@ -202,3 +202,48 @@ esac
     });
   }
 });
+
+describe("release request authorization", () => {
+  const request = object(Bun.YAML.parse(readFileSync(join(import.meta.dir, "../../.github/workflows/release-request.yml"), "utf8")));
+  const steps = object(object(request.jobs).request).steps as Record<string, unknown>[];
+  const script = steps.find((step) => step.name === "Verify tag creation")?.run as string;
+  const event = {
+    ref: "refs/tags/v1.2.3", repository: { full_name: "baklot/baklot" },
+    created: true, deleted: false, before: "0".repeat(40), after: "a".repeat(40),
+    sender: { login: "release-owner", id: 123 },
+  };
+  for (const [name, changes, envChanges, allowed] of [
+    ["authorized creation", {}, {}, true],
+    ["wrong creator", { sender: { login: "other", id: 123 } }, {}, false],
+    ["wrong creator id", { sender: { login: "release-owner", id: 124 } }, {}, false],
+    ["unauthorized rerun", {}, { GITHUB_TRIGGERING_ACTOR: "other" }, false],
+    ["wrong actor id", {}, { GITHUB_ACTOR_ID: "124" }, false],
+    ["missing configured identity", {}, { RELEASE_AUTHORIZED_ACTOR_ID: "" }, false],
+    ["tag update", { created: false, before: "b".repeat(40) }, {}, false],
+    ["tag deletion", { deleted: true, after: "0".repeat(40) }, {}, false],
+    ["missing created flag", { created: null }, {}, false],
+    ["branch ref", { ref: "refs/heads/v1.2.3" }, { GITHUB_REF: "refs/heads/v1.2.3" }, false],
+    ["mismatched ref", { ref: "refs/tags/v2.0.0" }, {}, false],
+    ["malformed tag", { ref: "refs/tags/v1.2.3-extra" }, { GITHUB_REF: "refs/tags/v1.2.3-extra" }, false],
+    ["foreign repository", { repository: { full_name: "other/fork" } }, {}, false],
+    ["non-push event", {}, { GITHUB_EVENT_NAME: "workflow_dispatch" }, false],
+  ] as const) {
+    test(name, () => {
+      const dir = mkdtempSync(join(tmpdir(), "baklot-release-request-"));
+      try {
+        const path = join(dir, "event.json");
+        writeFileSync(path, JSON.stringify({ ...event, ...changes }));
+        const result = spawnSync("bash", ["-c", script], {
+          env: { ...process.env, GITHUB_EVENT_PATH: path, GITHUB_EVENT_NAME: "push",
+            GITHUB_REF: event.ref, GITHUB_REPOSITORY: "baklot/baklot",
+            GITHUB_ACTOR: "release-owner", GITHUB_ACTOR_ID: "123", GITHUB_TRIGGERING_ACTOR: "release-owner",
+            RELEASE_AUTHORIZED_ACTOR_LOGIN: "release-owner", RELEASE_AUTHORIZED_ACTOR_ID: "123", ...envChanges },
+          encoding: "utf8",
+        });
+        expect(result.status).toBe(allowed ? 0 : 1);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+});
