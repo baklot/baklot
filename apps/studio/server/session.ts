@@ -142,7 +142,7 @@ export async function loadSession(deps: StudioServerDeps, token: string, now: nu
  * all read again). A first sign-in has no account yet (`accountId` null): only the owner list admits it.
  */
 export async function personAdmitted(
-  deps: Pick<StudioServerDeps, "config" | "proof">,
+  deps: Pick<StudioServerDeps, "config" | "proof" | "databaseUid">,
   reader: Pick<StateTransaction, "get">,
   input: { readonly email: string; readonly accountId: string | null; readonly account: StudioAccountRecord | null },
 ): Promise<boolean> {
@@ -153,7 +153,7 @@ export async function personAdmitted(
     if (account === null || account.format !== "studio-account-v1" || isProofMarked(account) || normalizeEmail(account.email) !== email) return false;
     if ((await readIdentity(reader, email)) !== input.accountId) return false;
   }
-  const owner = requiresStrictAdmission(reader) ? await studioOwnerTermFrom(reader, email) !== null : deps.config.accounts.includes(email);
+  const owner = deps.databaseUid !== undefined || requiresStrictAdmission(reader) ? await studioOwnerTermFrom(reader, email) !== null : deps.config.accounts.includes(email);
   return owner || (input.accountId !== null && await studioInvitationAdmitsFrom(reader, email, input.accountId));
 }
 
@@ -185,7 +185,7 @@ async function evaluate(deps: StudioServerDeps, reader: Pick<StateTransaction, "
   } else {
     if (!(await personAdmitted(deps, reader, { email: account?.email ?? "", accountId: record.accountId, account }))) return { kind: "inadmissible" };
     const email = normalizeEmail(account?.email ?? "");
-    const owner = requiresStrictAdmission(reader) ? await studioOwnerTermFrom(reader, email) !== null : deps.config.accounts.includes(email);
+    const owner = deps.databaseUid !== undefined || requiresStrictAdmission(reader) ? await studioOwnerTermFrom(reader, email) !== null : deps.config.accounts.includes(email);
     standing = owner ? "owner" : "member";
   }
   const at = readNow();

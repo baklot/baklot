@@ -48,7 +48,12 @@ describe("authentication database UID", () => {
     const db = new MemoryStateDatabase();
     const deps = testDeps({ db, databaseUid: ORIGINAL_UID });
     const session = await signIn(deps, ACCOUNT);
-    await db.transaction(async (tx) => { tx.create(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([`${ACCOUNT}@example.test`])); });
+    await db.transaction(async (tx) => {
+      const account = await tx.get<Record<string, unknown>>(`studioAccounts/${ACCOUNT}`);
+      if (account === null) throw new Error("fixture account missing");
+      tx.create(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([`${ACCOUNT}@example.test`]));
+      tx.set(`studioAccounts/${ACCOUNT}`, { ...account, admissionGeneration: 1 });
+    });
     await withServer(deps, [oauthRoutes], async (port) => {
       const clientId = await registeredClient(port);
       const verifier = verifierOf();

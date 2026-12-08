@@ -2,6 +2,8 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { isIPv6 } from "node:net";
 import type { StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioDayMonth } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { requiresStrictAdmission } from "../../../packages/pipeline/src/hosted/studio/admission-reader.ts";
+import { studioOwnerAdmissionFrom, type StudioOwnerAdmissionStamp } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
 import { authDatabaseUidMatches } from "./auth-database-uid.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { HttpError } from "./http.ts";
@@ -81,6 +83,10 @@ export interface AgentClientRecord {
   readonly expiresAt?: number;
 }
 
+interface AgentOwnerAdmission extends StudioOwnerAdmissionStamp {
+  readonly email: string;
+}
+
 interface AuthorizationRequestRecord {
   readonly format: "studio-agent-request-v1";
   readonly clientId: string;
@@ -92,6 +98,8 @@ interface AuthorizationRequestRecord {
   readonly expiresAt: number;
   readonly consumedAt: number | null;
   readonly databaseUid?: string;
+  readonly ownerAdmission?: AgentOwnerAdmission;
+  readonly operatorProof?: true;
 }
 
 interface CodeRecord {
@@ -104,6 +112,7 @@ interface CodeRecord {
   readonly expiresAt: number;
   readonly consumedAt: number | null;
   readonly databaseUid?: string;
+  readonly ownerAdmission?: AgentOwnerAdmission;
   /** The digest of the operator session that approved this code, when one did. The code is spent with that session (SR1-PROOF-OAUTH). */
   readonly proofSession?: string;
 }
@@ -118,6 +127,7 @@ export interface AgentGrantRecord {
   readonly createdAt: number;
   readonly revokedAt: number | null;
   readonly databaseUid?: string;
+  readonly ownerAdmission?: AgentOwnerAdmission;
   /** The digest of the operator session whose consent created this grant. The grant is honoured only while that session is live (SR1-PROOF-OAUTH). */
   readonly proofSession?: string;
 }
@@ -155,6 +165,15 @@ async function parentSessionLive(reader: Pick<StateTransaction, "get">, parent: 
     || now >= session.expiresAt || !authDatabaseUidMatches(databaseUid, session.databaseUid)) return false;
   const account = await reader.get<StudioAccountRecord>(accountPath(accountId));
   return account !== null && operatorProofVerified(proof, account);
+}
+
+async function ordinaryOwnerLive(reader: Pick<StateTransaction, "get">, accountId: string, admission: AgentOwnerAdmission | undefined, required = false): Promise<boolean> {
+  if (!required && !requiresStrictAdmission(reader)) return true;
+  if (admission === undefined || admission === null || typeof admission !== "object" || typeof admission.email !== "string"
+    || !Number.isSafeInteger(admission.ownerTerm) || admission.ownerTerm < 1
+    || !Number.isSafeInteger(admission.admissionGeneration) || admission.admissionGeneration < 1) return false;
+  const current = await studioOwnerAdmissionFrom(reader, { accountId, email: admission.email });
+  return current !== null && current.ownerTerm === admission.ownerTerm && current.admissionGeneration === admission.admissionGeneration;
 }
 
 function clientPath(clientId: string): string {
@@ -437,7 +456,19 @@ export async function openAuthorizationRequest(deps: StudioServerDeps, target: A
     ...(deps.databaseUid === undefined ? {} : { databaseUid: deps.databaseUid }),
   };
   await deps.db.transaction(async (tx) => {
-    tx.create<AuthorizationRequestRecord>(requestPath(requestId), record);
+    if (deps.databaseUid === undefined && !requiresStrictAdmission(tx)) {
+      tx.create<AuthorizationRequestRecord>(requestPath(requestId), record);
+      return;
+    }
+    const account = await tx.get<StudioAccountRecord>(accountPath(accountId));
+    if (account === null) throw new OAuthRefused("access_denied");
+    if (operatorProofVerified(deps.proof, account)) {
+      tx.create<AuthorizationRequestRecord>(requestPath(requestId), { ...record, operatorProof: true });
+      return;
+    }
+    const stamp = await studioOwnerAdmissionFrom(tx, { accountId, email: account.email });
+    if (stamp === null) throw new OAuthRefused("access_denied");
+    tx.create<AuthorizationRequestRecord>(requestPath(requestId), { ...record, ownerAdmission: { email: account.email, ...stamp } });
   });
   return requestId;
 }
@@ -491,6 +522,12 @@ export async function decideConsent(deps: StudioServerDeps, requestId: string, a
   const now = deps.clock.now();
   return deps.db.transaction(async (tx) => {
     const record = openRequest(await tx.get<AuthorizationRequestRecord>(requestPath(requestId)), accountId, now, deps.databaseUid);
+    if (decision === "allow" && (deps.databaseUid !== undefined || requiresStrictAdmission(tx))) {
+      const authorized = record.operatorProof === true
+        ? proofSession !== undefined && await parentSessionLive(tx, proofSession, accountId, now, deps.proof, deps.databaseUid)
+        : proofSession === undefined && await ordinaryOwnerLive(tx, accountId, record.ownerAdmission, true);
+      if (!authorized) throw new OAuthRefused("access_denied");
+    }
     tx.set<AuthorizationRequestRecord>(requestPath(requestId), { ...record, consumedAt: now });
     if (decision === "deny") return redirectWith(record.redirectUri, { error: "access_denied" }, record.state);
     const code = secret();
@@ -504,6 +541,7 @@ export async function decideConsent(deps: StudioServerDeps, requestId: string, a
       expiresAt: now + CODE_TTL_MS,
       consumedAt: null,
       ...(record.databaseUid === undefined ? {} : { databaseUid: record.databaseUid }),
+      ...(record.ownerAdmission === undefined ? {} : { ownerAdmission: record.ownerAdmission }),
       ...(proofSession === undefined ? {} : { proofSession }),
     });
     return redirectWith(record.redirectUri, { code }, record.state);
@@ -559,9 +597,10 @@ async function exchangeCode(deps: StudioServerDeps, form: URLSearchParams): Prom
       || !authDatabaseUidMatches(deps.databaseUid, record.databaseUid)) return refused("invalid_grant");
     const index = await tx.get<GrantIndexRecord>(grantIndexPath(record.accountId));
     const parentLive = await parentSessionLive(tx, record.proofSession, record.accountId, now, deps.proof, deps.databaseUid);
+    const ownerLive = record.proofSession !== undefined || await ordinaryOwnerLive(tx, record.accountId, record.ownerAdmission, deps.databaseUid !== undefined);
     // The presentation spends the code whatever its verifier says, so a guessed verifier gets one try per code.
     tx.set<CodeRecord>(codePath(code), { ...record, consumedAt: now });
-    if (!parentLive) return refused("invalid_grant");
+    if (!parentLive || !ownerLive) return refused("invalid_grant");
     if (!sameText(pkceChallengeOf(verifier), record.codeChallenge)) return refused("invalid_grant");
     const grantId = identifier("studio-grant");
     tx.create<AgentGrantRecord>(grantPath(grantId), {
@@ -573,6 +612,7 @@ async function exchangeCode(deps: StudioServerDeps, form: URLSearchParams): Prom
       scope: record.scope,
       createdAt: now,
       ...(record.databaseUid === undefined ? {} : { databaseUid: record.databaseUid }),
+      ...(record.ownerAdmission === undefined ? {} : { ownerAdmission: record.ownerAdmission }),
       ...(record.proofSession === undefined ? {} : { proofSession: record.proofSession }),
       revokedAt: null,
     });
@@ -611,6 +651,7 @@ async function refreshTokens(deps: StudioServerDeps, form: URLSearchParams): Pro
       || !authDatabaseUidMatches(deps.databaseUid, grant.databaseUid)) return refused("invalid_grant");
     if (scope !== null && scope !== "" && scope !== grant.scope) return refused("invalid_scope");
     if (!(await parentSessionLive(tx, grant.proofSession, grant.accountId, now, deps.proof, deps.databaseUid))) return refused("invalid_grant");
+    if (grant.proofSession === undefined && !await ordinaryOwnerLive(tx, grant.accountId, grant.ownerAdmission, deps.databaseUid !== undefined)) return refused("invalid_grant");
     // Rotation: the presented refresh token is spent, and the new pair replaces it.
     tx.set<TokenRecord>(tokenPath(token), { ...record, rotatedAt: now });
     return { ok: true, tokens: issueTokens(tx, { grantId: record.grantId, clientId, accountId: record.accountId, now,
@@ -655,6 +696,7 @@ export interface AgentAccess {
   readonly scope: string;
   readonly expiresAt: number;
   readonly databaseUid?: string;
+  readonly ownerAdmissionRequired?: true;
 }
 
 export class AgentAccessLost extends Error {
@@ -664,25 +706,26 @@ export class AgentAccessLost extends Error {
   }
 }
 
-async function agentAccessFrom(reader: Pick<StateTransaction, "get">, token: string, now: number, proof: AgentProofGate, databaseUid: string | undefined): Promise<AgentAccess | null> {
+async function agentAccessFrom(reader: Pick<StateTransaction, "get">, token: string, now: number, proof: AgentProofGate, databaseUid: string | undefined, required = false): Promise<AgentAccess | null> {
   const record = await reader.get<TokenRecord>(tokenPath(token));
   if (record === null || record.kind !== "access" || now >= record.expiresAt || !authDatabaseUidMatches(databaseUid, record.databaseUid)) return null;
   const grant = await reader.get<AgentGrantRecord>(grantPath(record.grantId));
   if (grant === null || grant.revokedAt !== null || grant.grantId !== record.grantId ||
       grant.accountId !== record.accountId || grant.clientId !== record.clientId || !authDatabaseUidMatches(databaseUid, grant.databaseUid)) return null;
   if (!(await parentSessionLive(reader, grant.proofSession, grant.accountId, now, proof, databaseUid))) return null;
+  if (grant.proofSession === undefined && !await ordinaryOwnerLive(reader, grant.accountId, grant.ownerAdmission, required)) return null;
   return { token, accountId: record.accountId, clientId: record.clientId, grantId: record.grantId, scope: grant.scope, expiresAt: record.expiresAt,
-    ...(databaseUid === undefined ? {} : { databaseUid }) };
+    ...(databaseUid === undefined ? {} : { databaseUid }), ...((required || requiresStrictAdmission(reader)) ? { ownerAdmissionRequired: true as const } : {}) };
 }
 
 /** The access token's grant when the token is live: unexpired, an access token, its grant not revoked and, for a proof grant, its parent session live. Otherwise null. */
 export async function verifyAccessToken(deps: StudioServerDeps, token: string): Promise<AgentAccess | null> {
-  return agentAccessFrom(deps.db, token, deps.clock.now(), deps.proof, deps.databaseUid);
+  return deps.db.transaction((tx) => agentAccessFrom(tx, token, deps.clock.now(), deps.proof, deps.databaseUid, deps.databaseUid !== undefined));
 }
 
 /** Recheck the authenticated token through the transaction that protects its operation. `proof` is the studio's proof configuration; without it a proof-derived grant fails closed. */
 export async function assertAgentAccessCurrent(reader: Pick<StateTransaction, "get">, agent: AgentAccess, now: number, proof?: AgentProofGate): Promise<void> {
-  const current = await agentAccessFrom(reader, agent.token, now, proof, agent.databaseUid);
+  const current = await agentAccessFrom(reader, agent.token, now, proof, agent.databaseUid, agent.ownerAdmissionRequired === true);
   if (current === null || current.accountId !== agent.accountId || current.clientId !== agent.clientId ||
       current.grantId !== agent.grantId || current.scope !== agent.scope || current.expiresAt !== agent.expiresAt) {
     throw new AgentAccessLost();

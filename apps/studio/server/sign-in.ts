@@ -204,7 +204,7 @@ async function issueCode(deps: StudioServerDeps, mail: StudioMail, email: string
     // SR1-PROOF-HUMAN-LOGIN: an identity that names a marked account is reserved whether or not the switch is on, so no code
     // is issued for it after the switch is turned off. The caller answers as it does for every address that gets no code.
     if (await proofIdentityReserved(tx, email)) return false;
-    if (requiresStrictAdmission(tx)) {
+    if (deps.databaseUid !== undefined || requiresStrictAdmission(tx)) {
       if (await studioOwnerTermFrom(tx, email) === null && !(await studioInvitationAdmitsFrom(tx, email))) return false;
     } else if (invited && !(await studioInvitationAdmitsFrom(tx, email))) return false;
     tx.set<StudioEmailCodeRecord>(codePath(email), record);

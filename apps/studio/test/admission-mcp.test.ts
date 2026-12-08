@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
-import type { StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import type { StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioRuntimeOf } from "../server/app.ts";
 import { mcpRoutes } from "../server/mcp.ts";
 import { oauthRoutes } from "../server/routes/oauth.ts";
@@ -32,16 +32,16 @@ describe("MCP work response admission", () => {
     const release = Promise.withResolvers<void>();
     let pause = false;
     const db: StateDatabase = {
-      get: async <T>(path: string) => {
-        const value = await inner.get<T>(path);
-        if (pause && path.startsWith("studioAgentGrants/")) {
+      get: inner.get.bind(inner),
+      transaction: async <T>(body: (tx: StateTransaction) => Promise<T>) => {
+        const value = await inner.transaction(body);
+        if (pause && value !== null && typeof value === "object" && "grantId" in value && "token" in value) {
           pause = false;
           entered.resolve();
           await release.promise;
         }
         return value;
       },
-      transaction: inner.transaction.bind(inner),
       listActions: inner.listActions.bind(inner),
     };
     const deps = testDeps({ db });
