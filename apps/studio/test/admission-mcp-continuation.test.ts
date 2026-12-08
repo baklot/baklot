@@ -4,6 +4,8 @@ import type { StateTransaction } from "../../../packages/pipeline/src/hosted/pro
 import { initialStudioOwnerRoster, STUDIO_OWNER_ROSTER_PATH } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
 import { changeStudioOwnerRoster } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { studioActJournalPath } from "../../../packages/pipeline/src/hosted/studio/act-journal-store.ts";
+import { readStudioWorkFence } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
+import { MemoryArtifacts } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import { startStudioLocalStack } from "../server/local-stack.ts";
 import { ACCOUNT, connectAgent, fieldOf, form, json, member, parse, registeredClient, signIn, verifierOf } from "./agent-support.ts";
 import { testBundleDirectory } from "./bundle.ts";
@@ -51,7 +53,14 @@ function resultOf(response: LoopbackResponse): Record<string, unknown> {
 async function setup() {
   const db = new ContinuationRaceDatabase();
   await db.transaction(async (tx) => { tx.create(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([EMAIL])); });
-  const stack = await startStudioLocalStack({ db, accounts: [EMAIL], testOnlyDatabaseUid: UID, bundleDir: await testBundleDirectory() });
+  const stack = await startStudioLocalStack({
+    db, accounts: [EMAIL], testOnlyDatabaseUid: UID, bundleDir: await testBundleDirectory(),
+    providerIo: () => ({
+      content: new MemoryArtifacts(),
+      sign: async () => { throw new Error("unexpected provider signing"); },
+      fetch: async () => { throw new Error("unexpected provider fetch"); },
+    }),
+  });
   const session = await signIn(stack.deps, ACCOUNT);
   const created = await loopbackRequest(stack.port, { method: "POST", path: "/api/studio/productions", headers: {
     cookie: session.cookie, origin: stack.origin, "x-csrf-token": session.csrf, "content-type": "application/json",
@@ -110,15 +119,20 @@ describe("connected result continuation", () => {
       if (entries === null || typeof entries !== "object" || Array.isArray(entries)) throw new Error("journal entries missing");
       const saved = Object.values(entries).find((entry) => member(member(entry, "act"), "kind") === "work_finished");
       if (saved === undefined) throw new Error("work-finished token missing");
+      const fence = await readStudioWorkFence(w.db, { accountId: ACCOUNT, productionId: w.productionId });
+      expect(fence.state).toBe("active");
       const work = w.stack.composition().work;
       if (work?.deliverJournalAct === undefined) throw new Error("scheduler has no journal delivery");
       const deliver = work.deliverJournalAct;
-      const delivered: { readonly key: string; readonly tokenId: string; readonly outcome: string }[] = [];
+      const delivered: { readonly key: string; readonly tokenId: string; readonly epoch: string | null; readonly outcome: string }[] = [];
       work.deliverJournalAct = async (address, token, epoch) => {
         const outcome = await deliver(address, token, epoch);
-        delivered.push({ ...token, outcome });
+        delivered.push({ ...token, epoch, outcome });
         return outcome;
       };
+      const logs: string[] = [];
+      const log = work.log;
+      work.log = (line) => { logs.push(line); log(line); };
       w.db.release.resolve();
       const response = await pending;
       expect(response.status === 401 || response.body.includes("invalid_token")).toBe(true);
@@ -126,7 +140,8 @@ describe("connected result continuation", () => {
       const repeated = await w.submit();
       expect(repeated.status === 401 || repeated.body.includes("invalid_token")).toBe(true);
       await w.stack.sweep();
-      expect(delivered).toContainEqual({ key: fieldOf(saved, "key"), tokenId: fieldOf(saved, "tokenId"), outcome: "delivered" });
+      expect(delivered).toContainEqual({ key: fieldOf(saved, "key"), tokenId: fieldOf(saved, "tokenId"), epoch: fence.epoch, outcome: "delivered" });
+      expect(logs.some((line) => line.includes("studio work failed"))).toBe(false);
       expect(await w.db.get(path)).toBeNull();
     } finally {
       w.db.release.resolve();
