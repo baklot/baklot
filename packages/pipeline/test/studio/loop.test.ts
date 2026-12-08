@@ -10,7 +10,7 @@ import { loadStudioArtifacts, writeStudioArtifact } from "../../src/hosted/studi
 import { gateStatusOf, enqueueStudioGateAction, loadStudioBindingState, readStudioWorkflow, recompileStudioPlan, replanStudioProduction, startStudioIntent, StudioControllerRefused, StudioIntentBindingChanged } from "../../src/hosted/studio/controller.ts";
 import { loadStudioRun, outstandingStudioActions, readStudioHead, readStudioPlanPointer } from "../../src/hosted/studio/controller-core.ts";
 import { studioArtifactInputDigest, studioGateBinding } from "../../src/hosted/studio/graph.ts";
-import { advanceStudio, prepareStudioIntentContinuation, refreshStudioChecks, resumeStudioInstrumentGates, runStudioGate, type StudioAdvance, type StudioAdvancedAction, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
+import { advanceStudio, instrumentOutcome, prepareStudioIntentContinuation, refreshStudioChecks, resumeStudioInstrumentGates, runStudioGate, type StudioAdvance, type StudioAdvancedAction, type StudioAdvanceRuntime } from "../../src/hosted/studio/loop.ts";
 import { readStudioLayerArtifact, SERIES_BIBLE_ID, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
 import { STUDIO_STARTER, seedStudioStarter, studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
@@ -776,4 +776,25 @@ describe("reviewed free intent bindings", () => {
     await advanceStudio(recording(db, writes), ADDRESS, { ...RUNTIME, expectedEpoch: holdId, scope: { release, source: { kind: "journal", ...roots[1]! } } });
     expect(writes).toEqual([]);
   });
+});
+
+test("an unarmed optional all-judged instrument sends nothing and records no held check", async () => {
+ const db = await seededStarter();
+ const state = await loadStudioBindingState(db, ADDRESS, STUDIO_GATE_RELEASE());
+ const node = { station: "shot-plan", unitKind: "intent", unit: "intent", gate: "plan",
+  instrument: "unarmed-read", authority: "instrument", decides: "when_armed" as const, media: ["image" as const], inputs: [] };
+ let sent = 0;
+ const registry: Record<string, StudioInstrumentEntry> = {
+  "unarmed-read": { kind: "media", name: "Optional", labels: { inspect: "Inspect" }, judged: ["inspect"], meter: "gate-instrument",
+   subject: () => ({ subjects: [{ medium: "image", files: [], input: {}, documents: [] }] }),
+   expand: (_subject, _run) => [],
+   operation: async () => { throw new Error("unarmed callback must not run"); } },
+ };
+ for (const measure of [undefined, { async measure() { sent++; return { checks: [] }; } }]) {
+  const outcome = await instrumentOutcome(state, INTENT_UNIT, "plan", "unarmed-action", STUDIO_GATE_RELEASE(), { isProven },
+   { nodes: [node], registry, ...(measure === undefined ? {} : { measure }) });
+  expect(outcome.result).toBe("pass");
+  expect(outcome.checks).toEqual([]);
+ }
+ expect(sent).toBe(0);
 });

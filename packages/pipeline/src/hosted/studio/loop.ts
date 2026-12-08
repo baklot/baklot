@@ -1336,14 +1336,6 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
     parts.push([{ instrument: node.instrument, check: "release", medium, result: "held", reasons: [`${standing.holds}: ${node.instrument}`] }]);
     continue;
    }
-   const measure = options.measure;
-   if (measure === undefined) {
-    parts.push([{
-     instrument: node.instrument, check: "measure", medium, result: "held", reasons: ["measure_unavailable: the measurement port is not configured"],
-     ...(standing.decides === false ? { decides: false as const } : {})
-    }]);
-    continue;
-   }
    const arming = studioCheckArming({ node, medium, release, confirmed, catalog });
    if (node.decides === "required" && arming !== null && arming.judge === null
     && arming.checks.some((check) => entry.judged.includes(check))) {
@@ -1352,6 +1344,16 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
    }
    const checks = Object.keys(entry.labels).filter((check) => !entry.judged.includes(check)
     || (node.decides !== "never" && arming?.judge != null && arming.checks.includes(check)));
+   // An unarmed optional judged check has no request. It is not an instrument failure.
+   if (checks.length === 0) continue;
+   const measure = options.measure;
+   if (measure === undefined) {
+    parts.push([{
+     instrument: node.instrument, check: "measure", medium, result: "held", reasons: ["measure_unavailable: the measurement port is not configured"],
+     ...(standing.decides === false ? { decides: false as const } : {})
+    }]);
+    continue;
+   }
    const judge = checks.some((check) => entry.judged.includes(check)) ? arming?.judge ?? null : null;
    const scope: StudioMeasureScope | undefined = options.scope === undefined ? undefined
     : { ...options.scope, node, step: studioDigest({ actionId, instrument: node.instrument, medium, files: subject.files.map((file) => file.digest), checks }) };
