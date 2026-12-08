@@ -12,9 +12,8 @@ import { createGeminiWireFake, GEMINI_FAKE_API_KEY, GEMINI_HOST } from "../../..
 import { assembleAgentContext } from "../../../../packages/pipeline/src/hosted/studio/agent-context.ts";
 import { readAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
 import { loadStudioAgentTasks } from "../../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
-import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, readAgentWork, readAgentWorkIndex, readAgentWorkOpen, readStageAgentReadHead, readStageAgentState } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
+import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, readAgentWork, readAgentWorkIndex, readAgentWorkOpen, readStageAgentReadHead } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
 import { requestAgentWorkDispatch } from "../../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
-import { studioReviewMediaFor } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { advanceAgentWork } from "../../../../packages/pipeline/src/hosted/studio/agent-work.ts";
 import { advanceEditorial } from "../../../../packages/pipeline/src/hosted/studio/editorial/advance.ts";
 import { editorialRenderFor } from "../../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
@@ -28,6 +27,7 @@ import { advanceStudioProduction } from "../../../../packages/pipeline/src/hoste
 import { studioAgentReviewSource } from "../../server/agent-review-source.ts";
 import { studioRuntimeOf } from "../../server/app.ts";
 import { startStudioLocalStack, type StudioLocalStack, type StudioLocalStackOptions } from "../../server/local-stack.ts";
+import type { LocalEditorialJobObserver } from "../../server/editorial-jobs.ts";
 import { SIGN_IN_SUBJECT } from "../../server/sign-in-mail.ts";
 import { bindDeployedAgentWork } from "../../server/work-main.ts";
 import { SoftwareAuthenticator } from "../../test/software-authenticator.ts";
@@ -47,6 +47,40 @@ const OWNER_EMAIL = "owner@continuation.example";
 const REVIEWER_EMAIL = "reviewer@continuation.example";
 const SHOT_FRAMES = { SH001: 29, SH002: 32, SH003: 29 } as const;
 const CUT_FRAMES = SHOT_FRAMES.SH001 + SHOT_FRAMES.SH002 + SHOT_FRAMES.SH003;
+type EditorialTarget = Parameters<LocalEditorialJobObserver>[0];
+
+/** Keeps each local job's completion and failure under its full render address. */
+export function observeEditorialJobs() {
+  const jobs = new Map<string, { readonly settled: Promise<void>; readonly failure: () => { readonly error: unknown } | null }>();
+  const key = (target: EditorialTarget) => JSON.stringify([target.accountId, target.productionId, target.renderId]);
+  const observer: LocalEditorialJobObserver = (target, completion) => {
+    const id = key(target);
+    let failure: { readonly error: unknown } | null = null;
+    const settled = completion.then(() => {}, (error: unknown) => { failure = { error }; });
+    jobs.set(id, { settled, failure: () => failure });
+  };
+  const check = (target: EditorialTarget) => {
+    const failure = jobs.get(key(target))?.failure();
+    if (failure != null) throw failure.error;
+  };
+  return {
+    observer,
+    check,
+    async settled(target: EditorialTarget): Promise<void> {
+      const id = key(target);
+      for (;;) {
+        const job = jobs.get(id);
+        if (job === undefined) throw new Error(`No editorial job was launched for render ${target.renderId}`);
+        await job.settled;
+        if (jobs.get(id) === job) {
+          check(target);
+          return;
+        }
+      }
+    },
+  };
+}
+
 
 export interface WorkContinuationOptions {
   /** False removes the editorial group from the work job's environment: the negative control. Default true. */
@@ -280,8 +314,7 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
     answers: [],
   });
   let local: StudioLocalStack;
-  const diagnosticStarted = performance.now();
-  let traceAfterClose: (() => Promise<void>) | undefined;
+  const editorialJobs = observeEditorialJobs();
   try {
   local = await startStudioLocalStack({
     accounts: [OWNER_EMAIL, REVIEWER_EMAIL],
@@ -290,6 +323,7 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
     routes: [renderRouteTripwire],
     ...(options.bundleDir === undefined ? {} : { bundleDir: options.bundleDir }),
     ...(options.stack ?? {}),
+    testOnlyEditorialJobObserver: editorialJobs.observer,
     wireFakes: [
       { host: GEMINI_HOST, fetch: (input, init) => (settledCandidate === null ? createGeminiWireFake({ answerText: answerText() }) : readFake).fetch(input, init) },
     ],
@@ -447,7 +481,13 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
     let missingFeed: readonly string[] = [];
     let terminalWrites = 0;
     if (options.editorialGroup !== false) {
-      render = await until(async () => { const found = await editorialRenderFor(db, address, "cut", candidateId); return found?.state === "finished" || found?.state === "failed" ? found : null; }, "the candidate's render");
+      render = await until(async () => {
+        const found = await editorialRenderFor(db, address, "cut", candidateId);
+        if (found !== null) editorialJobs.check({ ...address, renderId: found.renderId });
+        return found?.state === "finished" || found?.state === "failed" ? found : null;
+      }, "the candidate's render");
+      await editorialJobs.settled({ ...address, renderId: render.renderId });
+      if (render.state !== "finished") throw new Error(`The candidate render ${render.renderId} failed`);
       // The terminal write is the one the page needs: the render's record settled, and the feed owes the owner an entry for that very write.
       // Only what ran under the editorial job's own call chain is counted, on both sides: another job's feed entry cannot stand in for it.
       const settled = render;
@@ -455,12 +495,7 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
         const record = write.value as { readonly renderId?: string; readonly state?: string } | undefined;
         return write.path.includes("/editorialRenders/") && record?.renderId === settled.renderId && (record?.state === "finished" || record?.state === "failed");
       }, EDITORIAL_TAG).length;
-      const deadline = Date.now() + 30_000;
-      for (;;) {
-        missingFeed = missingLiveEntries(logged.log, address, EDITORIAL_TAG);
-        if (missingFeed.length === 0 || Date.now() >= deadline) break;
-        await pause(300);
-      }
+      missingFeed = missingLiveEntries(logged.log, address, EDITORIAL_TAG);
     } else {
       render = await editorialRenderFor(db, address, "cut", candidateId);
     }
@@ -477,39 +512,7 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
       }
       return null;
     };
-    let eligibleRead = await readOfCandidate();
-    if (options.editorialGroup !== false) {
-      const foundBy = Date.now() + 30_000;
-      while (eligibleRead === null && Date.now() < foundBy) { await pause(300); eligibleRead = await readOfCandidate(); }
-    }
-    if (options.editorialGroup !== false && eligibleRead === null) {
-      const trace = async (phase: string): Promise<void> => {
-        try {
-          const [index, stage, reads, decision] = await Promise.all([
-            readAgentWorkIndex(db, address), readStageAgentState(db, address, "cut"), readStageAgentReadHead(db, address, "cut"),
-            readStudioArtifact(db, { ...address, artifactId: "edit-decision" }),
-          ]);
-          const version = (decision?.revision.revision ?? 0) + 1;
-          const media = await studioReviewMediaFor(db, address, "cut", version);
-          const writes = logged.log.transactions().flatMap((transaction, position) => transaction.writes
-            .filter((write) => /\/(?:agentWork|agentWorkIndex|agentWorkOpen|reviewMedia|editorialRenders)\//.test(write.path))
-            .map((write) => {
-              const value = write.value && typeof write.value === "object" ? write.value as Record<string, unknown> : {};
-              return { position, tag: transaction.tag, op: write.op, path: write.path, state: value["state"], kind: value["kind"], subject: value["subject"] };
-            })).slice(-50);
-          console.error(`work-continuation missing read: ${JSON.stringify({
-            phase, elapsedMs: Math.round(performance.now() - diagnosticStarted), candidateId, render: render?.state,
-            candidate: stage.candidate === null ? null : { id: stage.candidate.candidateId, state: stage.candidate.state, kind: stage.candidate.kind },
-            open: index.open, launch: index.launch ?? null, reads: reads.reads, media: media === null ? null : { id: media.record.id, state: media.state.state, failure: media.state.failure },
-            eligibleRead: await readOfCandidate(), writes,
-          })}`);
-        } catch (error) {
-          console.error(`work-continuation diagnostic failed: ${error instanceof Error ? error.message : String(error)}`);
-        }
-      };
-      await trace("read-deadline");
-      traceAfterClose = () => trace("jobs-settled");
-    }
+    const eligibleRead = await readOfCandidate();
     let successor: WorkSuccessorFacts | null = null;
     if (options.successor !== undefined) {
       if (eligibleRead === null) throw new Error("the render made no read eligible, so there is nothing for a successor to claim");
@@ -590,7 +593,6 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
   } finally {
     try {
       await local.close();
-      await traceAfterClose?.();
     } finally {
       outbound?.restore();
       await rm(dir, { recursive: true, force: true });
