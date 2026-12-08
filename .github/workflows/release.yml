@@ -13,6 +13,7 @@ jobs:
     outputs:
       sha: ${{ steps.gate.outputs.sha }}
       tag: ${{ steps.gate.outputs.tag }}
+      tag_object: ${{ steps.gate.outputs.tag_object }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -23,9 +24,35 @@ jobs:
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG_CREATION_RULESET_ID: ${{ vars.RELEASE_TAG_CREATION_RULESET_ID }}
+          RELEASE_TAG_IMMUTABLE_RULESET_ID: ${{ vars.RELEASE_TAG_IMMUTABLE_RULESET_ID }}
+          RELEASE_TAG_CREATOR_ROLE_ID: ${{ vars.RELEASE_TAG_CREATOR_ROLE_ID }}
         run: bash scripts/ci/release-gate.sh
-  images:
+  studio-build:
     needs: gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.gate.outputs.sha }}
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.4
+      - run: bun install --frozen-lockfile && bun run studio:build
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        id: upload
+        with:
+          name: studio-bundle
+          path: apps/studio/dist/
+          if-no-files-found: error
+          retention-days: 1
+  images:
+    needs: [gate, studio-build]
     environment: release
     runs-on: ubuntu-latest
     permissions:
@@ -59,13 +86,11 @@ jobs:
           ref: ${{ needs.gate.outputs.sha }}
           path: source
           persist-credentials: false
-      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         if: matrix.name == 'studio'
         with:
-          bun-version: 1.4.4
-      - if: matrix.name == 'studio'
-        working-directory: source
-        run: bun install --frozen-lockfile && bun run studio:build
+          artifact-ids: ${{ needs.studio-build.outputs.artifact_id }}
+          path: source/apps/studio/dist
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
@@ -77,20 +102,81 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.gate.outputs.tag }}
           RELEASE_SHA: ${{ needs.gate.outputs.sha }}
+          RELEASE_TAG_OBJECT: ${{ needs.gate.outputs.tag_object }}
+          RELEASE_TAG_CREATION_RULESET_ID: ${{ vars.RELEASE_TAG_CREATION_RULESET_ID }}
+          RELEASE_TAG_IMMUTABLE_RULESET_ID: ${{ vars.RELEASE_TAG_IMMUTABLE_RULESET_ID }}
+          RELEASE_TAG_CREATOR_ROLE_ID: ${{ vars.RELEASE_TAG_CREATOR_ROLE_ID }}
         run: bash .release-gate/scripts/ci/release-gate.sh recheck
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         id: build
         with:
           build-args: STUDIO_SOURCE_REVISION=${{ needs.gate.outputs.sha }}
           context: source
+          labels: org.opencontainers.image.revision=${{ needs.gate.outputs.sha }}
           file: source/${{ matrix.file }}
           push: true
           sbom: true
-          tags: |
-            ghcr.io/baklot/${{ matrix.name }}:${{ needs.gate.outputs.tag }}
-            ghcr.io/baklot/${{ matrix.name }}:sha-${{ needs.gate.outputs.sha }}
+          tags: ghcr.io/baklot/${{ matrix.name }}:stage-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-name: ghcr.io/baklot/${{ matrix.name }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
+      - name: Record attested digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '%s\n' "$DIGEST" > "$RUNNER_TEMP/digest"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-digest-${{ matrix.name }}
+          path: ${{ runner.temp }}/digest
+          if-no-files-found: error
+          retention-days: 1
+  promote:
+    needs: [gate, images]
+    environment: release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-digest-*
+          path: ${{ runner.temp }}/digests
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Promote attested images
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.gate.outputs.tag }}
+          RELEASE_SHA: ${{ needs.gate.outputs.sha }}
+          RELEASE_TAG_OBJECT: ${{ needs.gate.outputs.tag_object }}
+          RELEASE_TAG_CREATION_RULESET_ID: ${{ vars.RELEASE_TAG_CREATION_RULESET_ID }}
+          RELEASE_TAG_IMMUTABLE_RULESET_ID: ${{ vars.RELEASE_TAG_IMMUTABLE_RULESET_ID }}
+          RELEASE_TAG_CREATOR_ROLE_ID: ${{ vars.RELEASE_TAG_CREATOR_ROLE_ID }}
+        run: |
+          bash scripts/ci/release-gate.sh recheck
+          names=(studio inspection-worker render-worker assembly-worker media-fetch-broker)
+          for name in "${names[@]}"; do
+            file="$RUNNER_TEMP/digests/release-digest-$name/digest"
+            test -f "$file"
+            digest="$(cat "$file")"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          done
+          for name in "${names[@]}"; do
+            digest="$(cat "$RUNNER_TEMP/digests/release-digest-$name/digest")"
+            image="ghcr.io/baklot/$name"
+            docker buildx imagetools create --prefer-index=false --tag "$image:$RELEASE_TAG" --tag "$image:sha-$RELEASE_SHA" "$image@$digest"
+          done

@@ -5,8 +5,28 @@ fail() { echo "$*" >&2; exit 1; }
 api() { gh api "$@" || fail 'GitHub API read failed'; }
 repo="${GITHUB_REPOSITORY:?}"
 
+check_rules() {
+  local create_id="${RELEASE_TAG_CREATION_RULESET_ID:?}" immutable_id="${RELEASE_TAG_IMMUTABLE_RULESET_ID:?}"
+  local role_id="${RELEASE_TAG_CREATOR_ROLE_ID:?}" create immutable
+  [[ "$create_id" =~ ^[0-9]+$ && "$immutable_id" =~ ^[0-9]+$ && "$role_id" =~ ^[0-9]+$ && "$create_id" != "$immutable_id" ]] || fail 'Invalid tag ruleset configuration'
+  create="$(api "repos/$repo/rulesets/$create_id")"
+  immutable="$(api "repos/$repo/rulesets/$immutable_id")"
+  printf '%s' "$create" | jq -e --argjson role "$role_id" '
+    .target == "tag" and .enforcement == "active" and
+    .conditions.ref_name.include == ["refs/tags/v*.*.*"] and .conditions.ref_name.exclude == [] and
+    any(.rules[]; .type == "creation") and
+    .bypass_actors == [{"actor_id": $role, "actor_type": "RepositoryRole", "bypass_mode": "always"}]
+  ' >/dev/null || fail 'Tag creation policy missing or unsafe'
+  printf '%s' "$immutable" | jq -e '
+    .target == "tag" and .enforcement == "active" and
+    .conditions.ref_name.include == ["refs/tags/v*.*.*"] and .conditions.ref_name.exclude == [] and
+    any(.rules[]; .type == "update") and any(.rules[]; .type == "deletion") and
+    .bypass_actors == []
+  ' >/dev/null || fail 'Tag immutability policy missing or unsafe'
+}
+
 resolve_tag() {
-  local tag="$1" ref obj type sha n
+  local tag="$1" ref obj type sha raw n
   [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail 'Invalid version tag'
   # workflow_run exposes head_branch without a ref type. A same-named branch
   # makes the original push ambiguous, even if a matching tag also exists.
@@ -15,10 +35,11 @@ resolve_tag() {
   ref="$(api "repos/$repo/git/ref/tags/$tag")"
   printf '%s' "$ref" | jq -e --arg name "refs/tags/$tag" '.ref == $name' >/dev/null || fail 'Tag ref missing or ambiguous'
   obj="$(printf '%s' "$ref" | jq -ce '.object | select(type == "object")')" || fail 'Invalid tag object'
+  raw="$(printf '%s' "$obj" | jq -er '.sha | select(test("^[0-9a-f]{40}$"))')" || fail 'Invalid raw tag object'
   for n in 1 2 3 4 5; do
     type="$(printf '%s' "$obj" | jq -er '.type')" || fail 'Invalid object type'
     sha="$(printf '%s' "$obj" | jq -er '.sha | select(test("^[0-9a-f]{40}$"))')" || fail 'Invalid object SHA'
-    if [ "$type" = commit ]; then printf '%s\n' "$sha"; return; fi
+    if [ "$type" = commit ]; then printf '%s:%s\n' "$raw" "$sha"; return; fi
     [ "$type" = tag ] || fail 'Tag does not resolve to a commit'
     obj="$(api "repos/$repo/git/tags/$sha" | jq -ce '.object | select(type == "object")')" || fail 'Invalid annotated tag'
   done
@@ -26,7 +47,8 @@ resolve_tag() {
 }
 
 if [ "${1:-}" = recheck ]; then
-  [ "$(resolve_tag "${RELEASE_TAG:?}")" = "${RELEASE_SHA:?}" ] || fail 'Tag moved before publication'
+  check_rules
+  [ "$(resolve_tag "${RELEASE_TAG:?}")" = "${RELEASE_TAG_OBJECT:?}:${RELEASE_SHA:?}" ] || fail 'Tag moved before publication'
   echo 'Tag still points to admitted commit'
   exit 0
 fi
@@ -41,8 +63,12 @@ printf '%s' "$request" | jq -e --arg repo "$repo" --argjson id "$workflow_id" '
 ' >/dev/null || fail 'Untrusted release request'
 tag="$(printf '%s' "$request" | jq -er '.head_branch | select(type == "string")')" || fail 'Missing request ref'
 request_sha="$(printf '%s' "$request" | jq -er '.head_sha | select(test("^[0-9a-f]{40}$"))')" || fail 'Missing request SHA'
-sha="$(resolve_tag "$tag")"
+check_rules
+identity="$(resolve_tag "$tag")"
+raw="${identity%%:*}"
+sha="${identity#*:}"
 [ "$sha" = "$request_sha" ] || fail 'Tag moved since request'
+[ "$sha" = "${GITHUB_SHA:?}" ] || fail 'Publisher revision differs from admitted source'
 git merge-base --is-ancestor "$sha" origin/main || fail 'Tagged commit is not reachable from main'
 
 runs="$(api --paginate --slurp "repos/$repo/actions/workflows/ci.yml/runs?head_sha=$sha&event=push&branch=main&per_page=100")"
@@ -57,6 +83,6 @@ printf '%s' "$jobs" | jq -e '
   ($jobs | length) == ($expected | length) and
   all($expected[]; . as $name | [$jobs[] | select(.name == $name and .status == "completed" and .conclusion == "success")] | length == 1)
 ' >/dev/null || fail 'CI jobs are missing or unsuccessful'
-[ "$(resolve_tag "$tag")" = "$sha" ] || fail 'Tag moved during admission'
-printf 'sha=%s\ntag=%s\n' "$sha" "$tag" >> "${GITHUB_OUTPUT:?}"
+[ "$(resolve_tag "$tag")" = "$raw:$sha" ] || fail 'Tag moved during admission'
+printf 'sha=%s\ntag=%s\ntag_object=%s\n' "$sha" "$tag" "$raw" >> "${GITHUB_OUTPUT:?}"
 echo 'CI gate passed'
