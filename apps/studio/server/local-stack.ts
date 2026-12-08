@@ -26,7 +26,7 @@ import { STUDIO_DIST_DIR } from "../build.ts";
 import { loadStudioBundle, studioAssetRoutes, studioShellRoutes } from "./static.ts";
 import { localStudioMediaRuntime, localStudioMediaStorage, STUDIO_ARTIFACT_CACHE } from "./media-runtime.ts";
 import { localDeliverySigner } from "./local-delivery-signer.ts";
-import { localEditorialJobs } from "./editorial-jobs.ts";
+import { localEditorialJobs, type LocalEditorialJobObserver } from "./editorial-jobs.ts";
 import { localDeliveryJobs, studioMasterToolOf, type LocalDeliveryTestHooks } from "./delivery-jobs.ts";
 import { closeLocalJobs, localWorkDispatcher, type LocalWorkDispatcher, type LocalWorkOptions } from "./local-jobs.ts";
 import { createGeminiWireFake, GEMINI_HOST } from "../../../packages/providers/test/wire-fakes/gemini.ts";
@@ -183,6 +183,8 @@ export interface StudioLocalStackOptions {
   readonly inProcessWork?: true | LocalWorkOptions;
   /** Test-only: the local editorial launcher refuses this many starts before it starts one, as a deployed launch that Cloud Run refused. */
   readonly testOnlyEditorialLaunchRefusals?: number;
+  /** Observe one local editorial job through its continuation, for an in-memory proof. */
+  readonly testOnlyEditorialJobObserver?: LocalEditorialJobObserver;
 }
 
 export interface StudioLocalStack {
@@ -266,7 +268,7 @@ export async function startStudioLocalStack(options: StudioLocalStackOptions = {
       ...(options.checks ?? {}),
     });
     const editorialWorker = localProgramRunner();
-    const localEditorial = localEditorialJobs(() => deps, studioAnimaticWake(() => studioRuntimeOf(deps)));
+    const localEditorial = localEditorialJobs(() => deps, studioAnimaticWake(() => studioRuntimeOf(deps)), options.testOnlyEditorialJobObserver);
     let refusals = options.testOnlyEditorialLaunchRefusals ?? 0;
     const editorialJobs: StudioEditorialRuntime["jobs"] = {
       start: async (target) => {
