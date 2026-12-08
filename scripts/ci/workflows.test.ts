@@ -42,6 +42,13 @@ function violations(name: string, source: string): string[] {
     const upload = actions.findIndex((step) => typeof step.uses === "string" && step.uses.startsWith("actions/upload-artifact@"));
     if (attest < 0 || upload <= attest) errors.push("image attestation missing or skipped");
     if (upload >= 0 && object(actions[upload].with)["retention-days"] !== 90) errors.push("staged digests must remain available for retries");
+    const rerunGuard = actions.findIndex((step) => step.run === 'test "$GITHUB_RUN_ATTEMPT" = 1' && !step.if && !step["continue-on-error"]);
+    const buildImage = actions.findIndex((step) => typeof step.uses === "string" && step.uses.startsWith("docker/build-push-action@"));
+    if (rerunGuard < 0 || buildImage <= rerunGuard) errors.push("image rerun guard missing");
+    const studioDownload = actions.findIndex((step) => typeof step.run === "string" &&
+      step.run.includes("download-release-artifact.sh") && object(step.env).ARTIFACT_ID === "${{ needs.studio-build.outputs.artifact_id }}" &&
+      object(step.env).ARTIFACT_DIGEST === "sha256:${{ needs.studio-build.outputs.artifact_digest }}" && !step["continue-on-error"]);
+    if (studioDownload < 0 || buildImage <= studioDownload) errors.push("verified studio handoff missing");
     const concurrency = object(object(jobs.promote).concurrency);
     if (concurrency.group !== "baklot-release-promotion" || concurrency["cancel-in-progress"] !== false || concurrency.queue !== "max") errors.push("promotion concurrency");
     const gateSteps = object(jobs.gate).steps;
@@ -49,8 +56,8 @@ function violations(name: string, source: string): string[] {
     const promotion = object(jobs.promote).steps;
     const promotionSteps = Array.isArray(promotion) ? promotion.map((step) => object(step)) : [];
     const selectDigests = promotionSteps.findIndex((step) => step.id === "staged" && step.run === "bash scripts/ci/select-release-digests.sh" && !step.if && !step["continue-on-error"]);
-    const downloadDigests = promotionSteps.findIndex((step) => typeof step.uses === "string" &&
-      step.uses.startsWith("actions/download-artifact@") && object(step.with)["artifact-ids"] === "${{ steps.staged.outputs.ids }}" &&
+    const downloadDigests = promotionSteps.findIndex((step) => typeof step.run === "string" &&
+      step.run.includes("bash scripts/ci/download-release-digests.sh") && object(step.env).STAGED_ARTIFACTS === "${{ steps.staged.outputs.artifacts }}" &&
       !step.if && !step["continue-on-error"]);
     if (selectDigests < 0 || downloadDigests <= selectDigests) errors.push("staged artifact identity check missing");
     const manifestAttest = promotionSteps.findIndex((step) => typeof step.uses === "string" &&
@@ -63,7 +70,7 @@ function violations(name: string, source: string): string[] {
       gate: { contents: "read", actions: "read" },
       "studio-build": { contents: "read" },
       images: { contents: "read", actions: "read", packages: "write", "id-token": "write", attestations: "write" },
-      promote: { contents: "write", actions: "read", packages: "write", attestations: "write", "id-token": "write" },
+      promote: { contents: "write", actions: "read", packages: "read", attestations: "write", "id-token": "write" },
     })) {
       const actual = object(object(jobs[job]).permissions);
       if (JSON.stringify(Object.entries(actual).sort()) !== JSON.stringify(Object.entries(expected).sort())) errors.push(`release ${job} permissions`);
@@ -85,7 +92,7 @@ function violations(name: string, source: string): string[] {
             !(name === "ci.yml" && job && key === "id-token") &&
             !(name === "pages.yml" && job === "deploy" && (key === "pages" || key === "id-token")) &&
             !(name === "release-publish.yml" && job === "images" && ["packages", "id-token", "attestations"].includes(key)) &&
-            !(name === "release-publish.yml" && job === "promote" && ["contents", "packages", "attestations", "id-token"].includes(key)))) errors.push("write permission");
+            !(name === "release-publish.yml" && job === "promote" && ["contents", "attestations", "id-token"].includes(key)))) errors.push("write permission");
     }
     for (const child of Object.values(record)) check(child, job);
   };
@@ -137,7 +144,16 @@ describe("workflow policy", () => {
   test("requires the immutable release policy check", () => expect(violations("release-publish.yml", realRelease.replace("bash scripts/ci/check-release-immutability.sh", "echo skipped"))).toContain("immutable release policy check missing"));
   test("requires the manifest attestation", () => expect(violations("release-publish.yml", realRelease.replace("subject-path: ${{ runner.temp }}/release-manifest.json", "subject-path: other"))).toContain("manifest attestation or publication missing"));
   test("requires retryable digest retention", () => expect(violations("release-publish.yml", realRelease.replace("retention-days: 90", "retention-days: 1"))).toContain("staged digests must remain available for retries"));
-  test("requires exact staged artifact identities", () => expect(violations("release-publish.yml", realRelease.replace("artifact-ids: ${{ steps.staged.outputs.ids }}", "pattern: release-digest-*"))).toContain("staged artifact identity check missing"));
+  test("requires verified staged archives", () => expect(violations("release-publish.yml", realRelease.replace("bash scripts/ci/download-release-digests.sh", "echo skipped"))).toContain("staged artifact identity check missing"));
+  test("rejects image rebuilds on rerun", () => expect(violations("release-publish.yml", realRelease.replace('test "$GITHUB_RUN_ATTEMPT" = 1', "true"))).toContain("image rerun guard missing"));
+  test("permits only the initial image build attempt", () => {
+    const releaseWorkflow = object(Bun.YAML.parse(realRelease));
+    const steps = object(object(releaseWorkflow.jobs).images).steps as Record<string, unknown>[];
+    const guard = steps.find((step) => step.name === "Reject image builds on reruns")?.run as string;
+    expect(spawnSync("bash", ["-c", guard], { env: { ...process.env, GITHUB_RUN_ATTEMPT: "1" } }).status).toBe(0);
+    expect(spawnSync("bash", ["-c", guard], { env: { ...process.env, GITHUB_RUN_ATTEMPT: "2" } }).status).toBe(1);
+  });
+  test("requires a verified studio bundle", () => expect(violations("release-publish.yml", realRelease.replace("download-release-artifact.sh", "unverified.sh"))).toContain("verified studio handoff missing"));
   const pages = `on:\n  push:\n    branches: [main]\npermissions:\n  contents: read\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    permissions:\n      pages: write\n      id-token: write\n    steps:\n      - uses: actions/deploy-pages@0123456789012345678901234567890123456789\n`;
   test("allows the Pages deploy job to write Pages", () => expect(violations("pages.yml", pages)).toEqual([]));
   test("rejects Pages write outside the deploy job", () => expect(violations("pages.yml", pages.replace("  deploy:", "  build:"))).toContain("write permission"));
@@ -159,7 +175,13 @@ describe("pack-dependent images", () => {
 });
 
 describe("release admission", () => {
-  const sha = "a".repeat(40);
+  const git = Bun.which("git");
+  if (!git) throw new Error("git is required for cutoff ancestry tests");
+  const root = join(import.meta.dir, "../..");
+  const cutoff = "74a3ae97cd31ff8805c20e312ac6b3f4902958c5";
+  const current = spawnSync(git, ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" });
+  const before = spawnSync(git, ["rev-parse", `${cutoff}^`], { cwd: root, encoding: "utf8" });
+  if (current.status !== 0 || before.status !== 0) throw new Error("cutoff history is unavailable");
   const other = "b".repeat(40);
   const names = ["boundary", "workflow-lint", "typecheck", "test (ubuntu-latest, 1)", "test (ubuntu-latest, 2)", "test (ubuntu-latest, 3)", "test (ubuntu-latest, 4)", "test (macos-latest, mac)", "pack-verify", "path", "images", "verify"];
   for (const [scenario, succeeds] of [
@@ -177,6 +199,7 @@ describe("release admission", () => {
   ] as const) {
     test(scenario, () => {
       const dir = mkdtempSync(join(tmpdir(), "baklot-release-gate-"));
+      const sha = scenario === "pre-cutoff" || scenario === "recheck-pre-cutoff" ? before.stdout.trim() : current.stdout.trim();
       try {
         const write = (name: string, value: unknown) => writeFileSync(join(dir, name), JSON.stringify(value));
         const repo = { full_name: "baklot/baklot" };
@@ -223,11 +246,15 @@ describe("release admission", () => {
           name, status: "completed", conclusion: scenario === "failed" && name === "verify" ? "failure" : "success",
         })) }]);
         writeFileSync(join(dir, "git"), `#!/bin/bash
-if [[ "$*" = *74a3ae97cd31ff8805c20e312ac6b3f4902958c5* ]]; then
-  [[ "$SCENARIO" != pre-cutoff && "$SCENARIO" != recheck-pre-cutoff ]]
-else
-  [[ "$SCENARIO" != off-main ]]
-fi
+set -eu
+test "$#" = 6
+test "$1" = -C
+test "$3" = merge-base
+test "$4" = --is-ancestor
+if [ "$5" = "$CUTOFF" ]; then exec "$REAL_GIT" "$@"; fi
+test "$5" = "$EXPECTED_SHA"
+test "$6" = origin/main
+test "$SCENARIO" != off-main
 `);
         writeFileSync(join(dir, "gh"), `#!/bin/bash
 case "$*" in
@@ -256,6 +283,7 @@ esac
         const result = spawnSync("bash", [join(import.meta.dir, "release-gate.sh"), ...(recheck ? ["recheck"] : [])], {
           env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, FIXTURES: dir, SCENARIO: scenario,
             GITHUB_REPOSITORY: "baklot/baklot", GITHUB_EVENT_PATH: join(dir, "event.json"), GITHUB_OUTPUT: output,
+            REAL_GIT: git, CUTOFF: cutoff, EXPECTED_SHA: sha,
             GITHUB_TRIGGERING_ACTOR: scenario === "publisher-rerun" || scenario === "recheck-rerun" ? "other" : "release-owner",
             RELEASE_AUTHORIZED_ACTOR_LOGIN: "release-owner", RELEASE_AUTHORIZED_ACTOR_ID: "123",
             RELEASE_TAG: "v1.2.3", RELEASE_SHA: sha, RELEASE_TAG_OBJECT: sha,
@@ -496,16 +524,15 @@ esac
   }
 });
 
-describe("release image promotion", () => {
+describe("release image manifest preparation", () => {
   const names = ["studio", "inspection-worker", "render-worker", "assembly-worker", "media-fetch-broker"];
   const sha = "a".repeat(40);
-  const digests: Record<string, string> = Object.fromEntries(names.map((name, index) => [name, `sha256:${String(index + 1).repeat(64)}`]));
+  const bodies: Record<string, string> = Object.fromEntries(names.map((name) => [name, JSON.stringify({ schemaVersion: 2, name })]));
+  const digests: Record<string, string> = Object.fromEntries(names.map((name) => [name, `sha256:${createHash("sha256").update(bodies[name]!).digest("hex")}`]));
   for (const [scenario, allowed] of [
-    ["new", true], ["all-existing", true], ["partial-retry", false],
-    ["gate-refuse", false], ["policy-refuse", false], ["attestation-refuse", false],
-    ["token-denied", false], ["registry-denied", false], ["untrusted-absence", false],
-    ["malformed-header", false], ["staged-missing", false], ["conflict", false],
-    ["raced-conflict", false], ["readback-conflict", false], ["stale-manifest", false],
+    ["success", true], ["gate-refuse", false], ["policy-refuse", false], ["attestation-refuse", false],
+    ["token-denied", false], ["registry-denied", false], ["registry-missing", false], ["registry-failure", false],
+    ["malformed-header", false], ["header-mismatch", false], ["body-mismatch", false], ["stale-manifest", false],
   ] as const) {
     test(scenario, () => {
       const dir = mkdtempSync(join(tmpdir(), "baklot-promote-test-"));
@@ -514,6 +541,7 @@ describe("release image promotion", () => {
           const path = join(dir, `release-digest-${name}`);
           mkdirSync(path);
           writeFileSync(join(path, "digest"), `${digests[name]}\n`);
+          writeFileSync(join(dir, `body-${name}`), bodies[name]!);
         }
         const trace = join(dir, "trace");
         const manifest = join(dir, "release-manifest.json");
@@ -559,79 +587,39 @@ case "$url" in
     name="\${tail%%/*}"
     reference="\${tail#*/"$resource"/}"
     digest="$(cat "$FIXTURES/release-digest-$name/digest")"
-    state="$FIXTURES/registry/$name/$reference"
-    countfile="$FIXTURES/count-$name-$reference"
-    count=0
-    if [ -f "$countfile" ]; then count="$(cat "$countfile")"; fi
-    count=$((count + 1))
-    printf '%s' "$count" > "$countfile"
+    test "$reference" = "$digest"
     printf 'read %s %s\\n' "$name" "$reference" >> "$TRACE"
-    if [[ "$SCENARIO" = registry-denied && "$reference" = v1.2.3 ]]; then
-      printf '{}' > "$body"; printf '403'
-    elif [[ "$SCENARIO" = untrusted-absence && "$reference" = v1.2.3 ]]; then
-      printf '{"errors":[{"code":"NAME_UNKNOWN"}]}' > "$body"; printf '404'
-    elif [[ "$SCENARIO" = staged-missing && "$reference" = sha256:* ]]; then
-      printf '{"errors":[{"code":"MANIFEST_UNKNOWN"}]}' > "$body"; printf '404'
-    elif [[ "$SCENARIO" = malformed-header && "$reference" = sha256:* ]]; then
-      printf 'HTTP/1.1 200 OK\\r\\n\\r\\n' > "$headers"; printf '{}' > "$body"; printf '200'
-    elif [[ "$SCENARIO" = conflict && "$name" = media-fetch-broker && "$reference" = v1.2.3 ]] ||
-         [[ "$SCENARIO" = raced-conflict && "$name" = studio && "$reference" = v1.2.3 && "$count" -eq 2 ]] ||
-         [[ "$SCENARIO" = readback-conflict && "$name" = studio && "$reference" = v1.2.3 && -f "$state" ]]; then
-      printf 'Docker-Content-Digest: sha256:%064d\\r\\n' 0 > "$headers"; printf '{}' > "$body"; printf '200'
-    elif [[ "$reference" = "$digest" || "$SCENARIO" = all-existing || -f "$state" ]]; then
-      printf 'Docker-Content-Digest: %s\\r\\n' "$digest" > "$headers"; printf '{}' > "$body"; printf '200'
+    if [ "$SCENARIO" = registry-failure ]; then exit 1
+    elif [ "$SCENARIO" = registry-denied ]; then printf '403'
+    elif [ "$SCENARIO" = registry-missing ]; then printf '404'
     else
-      printf '{"errors":[{"code":"MANIFEST_UNKNOWN"}]}' > "$body"; printf '404'
+      if [ "$SCENARIO" = malformed-header ]; then printf 'HTTP/1.1 200 OK\\r\\n\\r\\n' > "$headers"
+      elif [ "$SCENARIO" = header-mismatch ]; then printf 'Docker-Content-Digest: sha256:%064d\\r\\n' 0 > "$headers"
+      else printf 'Docker-Content-Digest: %s\\r\\n' "$digest" > "$headers"; fi
+      if [ "$SCENARIO" = body-mismatch ]; then printf '{}' > "$body"
+      else cat "$FIXTURES/body-$name" > "$body"; fi
+      printf '200'
     fi ;;
   *) exit 1 ;;
 esac
 `);
-        writeFileSync(join(dir, "docker"), `#!/bin/bash
-set -eu
-test "$#" = 7
-test "$1" = buildx
-test "$2" = imagetools
-test "$3" = create
-test "$4" = --prefer-index=false
-test "$5" = --tag
-ref="\${6#ghcr.io/baklot/}"
-name="\${ref%%:*}"
-alias="\${ref#*:}"
-digest="$(cat "$FIXTURES/release-digest-$name/digest")"
-test "$7" = "ghcr.io/baklot/$name@$digest"
-printf 'write %s %s\\n' "$name" "$alias" >> "$TRACE"
-if [[ "$SCENARIO" = partial-retry && "$name" = media-fetch-broker && "$alias" = v1.2.3 ]]; then exit 1; fi
-mkdir -p "$FIXTURES/registry/$name"
-printf '%s' "$digest" > "$FIXTURES/registry/$name/$alias"
-`);
+        writeFileSync(join(dir, "docker"), '#!/bin/bash\nprintf "docker-write\\n" >> "$TRACE"\nexit 1\n');
         for (const file of ["bash", "curl", "docker"]) chmodSync(join(dir, file), 0o755);
         const env = { ...process.env, PATH: `${dir}:${process.env.PATH}`, SCENARIO: scenario, TRACE: trace, FIXTURES: dir,
           GITHUB_REPOSITORY: "baklot/baklot", GITHUB_ACTOR: "release-owner", GITHUB_SHA: sha, RELEASE_SHA: sha,
           RELEASE_TAG: "v1.2.3", GH_TOKEN: "synthetic-token", RUNNER_TEMP: dir };
-        const invoke = (selectedEnv: typeof env) => spawnSync("/bin/bash", [join(import.meta.dir, "promote-release-images.sh"), dir, manifest], { env: selectedEnv, encoding: "utf8" });
-        const result = invoke(env);
+        const result = spawnSync("/bin/bash", [join(import.meta.dir, "promote-release-images.sh"), dir, manifest], { env, encoding: "utf8" });
         expect(result.status).toBe(allowed ? 0 : 1);
         const calls = existsSync(trace) ? readFileSync(trace, "utf8").split("\n") : [];
+        expect(calls).not.toContain("docker-write");
         if (allowed) {
           const data = JSON.parse(readFileSync(manifest, "utf8"));
           expect(data).toEqual({ schema: "baklot.release-manifest.v1", repository: "baklot/baklot", tag: "v1.2.3",
             source_sha: sha, images: names.map((name) => ({ name, image: `ghcr.io/baklot/${name}`, digest: digests[name] })) });
-          expect(calls.filter((line) => line.startsWith("write "))).toHaveLength(scenario === "all-existing" ? 0 : 10);
+          expect(calls.filter((line) => line.startsWith("read "))).toEqual(names.map((name) => `read ${name} ${digests[name]}`));
         } else {
           expect(existsSync(manifest)).toBe(scenario === "stale-manifest");
           if (scenario === "stale-manifest") expect(readFileSync(manifest, "utf8")).toBe("previous");
-          if (["gate-refuse", "policy-refuse", "attestation-refuse", "token-denied", "registry-denied", "untrusted-absence",
-            "malformed-header", "staged-missing", "conflict", "raced-conflict", "stale-manifest"].includes(scenario)) {
-            expect(calls.some((line) => line.startsWith("write "))).toBe(false);
-          }
-        }
-        if (scenario === "partial-retry") {
-          const retry = invoke({ ...env, SCENARIO: "resume" });
-          expect(retry.status).toBe(0);
-          const data = JSON.parse(readFileSync(manifest, "utf8"));
-          expect(data.images.map((image: { digest: string }) => image.digest)).toEqual(names.map((name) => digests[name]));
-          const writes = readFileSync(trace, "utf8").split("\n");
-          expect(writes.filter((line) => line === "write studio v1.2.3")).toHaveLength(1);
         }
       } finally {
         rmSync(dir, { recursive: true, force: true });
@@ -648,7 +636,7 @@ describe("signed release manifest publication", () => {
     ["new", true], ["resume-empty", true], ["resume-uploaded", true], ["published", true],
     ["manifest-invalid", false], ["attestation-refuse", false], ["gate-refuse", false], ["policy-refuse", false],
     ["policy-drifts", false], ["list-failure", false], ["duplicate-release", false], ["mutable", false],
-    ["asset-conflict", false], ["asset-read-failure", false], ["upload-failure", false],
+    ["asset-conflict", false], ["asset-read-failure", false], ["upload-failure", false], ["starter", false], ["incomplete-upload", false],
     ["upload-readback-conflict", false], ["publish-failure", false], ["unimmutable-result", false], ["native-refuse", false],
   ] as const) {
     test(scenario, () => {
@@ -661,16 +649,17 @@ describe("signed release manifest publication", () => {
         }
         const data = { schema: "baklot.release-manifest.v1", repository: "baklot/baklot", tag: "v1.2.3", source_sha: sha,
           images: names.map((name) => ({ name, image: `ghcr.io/baklot/${name}`, digest: digests[name] })) };
-        if (scenario === "manifest-invalid") data.images[0].digest = digests["render-worker"];
+        if (scenario === "manifest-invalid") data.images[0]!.digest = digests["render-worker"]!;
         const manifest = join(dir, "release-manifest.json");
         const content = JSON.stringify(data);
         writeFileSync(manifest, content);
         const assetDigest = `sha256:${createHash("sha256").update(content).digest("hex")}`;
         const trace = join(dir, "trace");
-        if (["resume-empty", "resume-uploaded", "asset-conflict"].includes(scenario)) writeFileSync(join(dir, "release-state"), "draft");
+        if (["resume-empty", "resume-uploaded", "asset-conflict", "starter"].includes(scenario)) writeFileSync(join(dir, "release-state"), "draft");
         if (["published", "mutable"].includes(scenario)) writeFileSync(join(dir, "release-state"), "published");
         if (["resume-uploaded", "published", "mutable"].includes(scenario)) writeFileSync(join(dir, "asset"), assetDigest);
         if (scenario === "asset-conflict") writeFileSync(join(dir, "asset"), `sha256:${"0".repeat(64)}`);
+        if (scenario === "starter") writeFileSync(join(dir, "asset"), "starter");
         writeFileSync(join(dir, "bash"), `#!/bin/bash
 set -eu
 case "\${1##*/}" in
@@ -725,7 +714,11 @@ elif [[ "$1" = api && "$2" = --paginate && "$3" = --slurp ]]; then
     test "$SCENARIO" != asset-read-failure
     if [ -f "$FIXTURES/asset" ]; then
       digest="$(cat "$FIXTURES/asset")"
-      jq -nc --arg digest "$digest" '[[{name:"release-manifest.json",state:"uploaded",digest:$digest}]]'
+      if [ "$digest" = starter ]; then
+        printf '[[{"name":"release-manifest.json","state":"starter","size":0,"digest":null}]]\\n'
+      else
+        jq -nc --arg digest "$digest" '[[{name:"release-manifest.json",state:"uploaded",digest:$digest}]]'
+      fi
     else
       printf '[[]]\\n'
     fi
@@ -749,6 +742,7 @@ elif [[ "$1" = api && "$2" = --method && "$3" = POST ]]; then
   test "$8" = 'https://uploads.github.com/repos/baklot/baklot/releases/101/assets?name=release-manifest.json'
   printf 'upload\\n' >> "$TRACE"
   test "$SCENARIO" != upload-failure
+  if [ "$SCENARIO" = incomplete-upload ]; then printf starter > "$FIXTURES/asset"; exit 1; fi
   if [ "$SCENARIO" = upload-readback-conflict ]; then printf 'sha256:%064d' 0 > "$FIXTURES/asset"
   else printf '%s' "$ASSET_DIGEST" > "$FIXTURES/asset"; fi
   jq -nc --arg digest "$ASSET_DIGEST" '{name:"release-manifest.json",state:"uploaded",digest:$digest}'
@@ -756,6 +750,8 @@ elif [[ "$1" = api && "$2" = --method && "$3" = PATCH ]]; then
   test "$4" = repos/baklot/baklot/releases/101
   test "$5" = -F
   test "$6" = draft=false
+  test "$7" = -f
+  test "$8" = make_latest=false
   printf 'publish\\n' >> "$TRACE"
   test "$SCENARIO" != publish-failure
   printf published > "$FIXTURES/release-state"
@@ -790,6 +786,15 @@ fi
           expect(calls.some((line) => ["create draft", "upload", "publish"].includes(line))).toBe(false);
         }
         if (!allowed && scenario !== "native-refuse") expect(calls).not.toContain("native verify");
+        if (scenario === "starter") expect(result.stderr).toContain("empty starter manifest remains");
+        if (scenario === "incomplete-upload") {
+          const retry = invoke({ ...env, SCENARIO: "resume" });
+          expect(retry.status).toBe(1);
+          expect(retry.stderr).toContain("empty starter manifest remains");
+          const retried = readFileSync(trace, "utf8").split("\n");
+          expect(retried.filter((line) => line === "upload")).toHaveLength(1);
+          expect(retried).not.toContain("publish");
+        }
         if (scenario === "publish-failure" || scenario === "native-refuse") {
           const retry = invoke({ ...env, SCENARIO: "resume" });
           expect(retry.status).toBe(0);
@@ -809,6 +814,7 @@ describe("staged digest selection", () => {
   const sha = "a".repeat(40);
   for (const [scenario, allowed] of [
     ["success", true], ["duplicate", false], ["duplicate-id", false], ["expired", false], ["missing", false],
+    ["missing-archive-digest", false], ["invalid-archive-digest", false],
     ["wrong-run", false], ["wrong-repository", false], ["wrong-source", false], ["incomplete", false],
     ["malformed", false], ["fetch-failure", false], ["wrong-publisher-sha", false],
   ] as const) {
@@ -818,11 +824,13 @@ describe("staged digest selection", () => {
         const artifacts = names.map((name, index) => ({
           id: scenario === "duplicate-id" && index === 4 ? 1 : index + 1,
           name: `release-digest-${name}`, expired: scenario === "expired" && index === 0,
+          digest: index === 0 && scenario === "missing-archive-digest" ? null :
+            index === 0 && scenario === "invalid-archive-digest" ? "sha256:bad" : `sha256:${String(index + 1).repeat(64)}`,
           workflow_run: { id: scenario === "wrong-run" && index === 0 ? 998 : 999,
             repository_id: scenario === "wrong-repository" && index === 0 ? 149 : 148,
             head_repository_id: 148, head_sha: scenario === "wrong-source" && index === 0 ? "b".repeat(40) : sha },
         }));
-        if (scenario === "duplicate") artifacts.push({ ...artifacts[0], id: 6 });
+        if (scenario === "duplicate") artifacts.push({ ...artifacts[0]!, id: 6 });
         if (scenario === "missing") artifacts.pop();
         const pages = scenario === "malformed" ? [{ artifacts: null, total_count: 5 }] :
           [{ artifacts, total_count: scenario === "incomplete" ? artifacts.length + 1 : artifacts.length }];
@@ -846,8 +854,110 @@ cat "$FIXTURES/pages.json"
           encoding: "utf8",
         });
         expect(result.status).toBe(allowed ? 0 : 1);
-        if (allowed) expect(readFileSync(output, "utf8")).toBe("ids=1,2,3,4,5\n");
+        if (allowed) expect(JSON.parse(readFileSync(output, "utf8").trim().slice("artifacts=".length))).toEqual(
+          names.map((name, index) => ({ id: index + 1, name: `release-digest-${name}`, digest: `sha256:${String(index + 1).repeat(64)}` })),
+        );
         else expect(existsSync(output)).toBe(false);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+describe("verified release artifact download", () => {
+  for (const [scenario, allowed] of [
+    ["studio", true], ["digest-mismatch", false], ["corrupt-archive", false], ["download-failure", false],
+    ["traversal", false], ["symlink", false], ["empty", false], ["existing-destination", false],
+  ] as const) {
+    test(scenario, () => {
+      const dir = mkdtempSync(join(tmpdir(), "baklot-artifact-download-"));
+      try {
+        const archive = join(dir, "fixture.zip");
+        const makeZip = spawnSync("python3", ["-c", `import stat,sys,zipfile
+p,case=sys.argv[1:]
+with zipfile.ZipFile(p,"w") as z:
+ if case=="traversal": z.writestr("../escape","bad")
+ elif case=="symlink":
+  info=zipfile.ZipInfo("link")
+  info.external_attr=(stat.S_IFLNK|0o777)<<16
+  z.writestr(info,"../escape")
+ elif case!="empty":
+  z.writestr("provenance.json","trusted")
+  z.writestr("assets/app.js","app")
+`, archive, scenario], { encoding: "utf8" });
+        expect(makeZip.status).toBe(0);
+        const actual = `sha256:${createHash("sha256").update(readFileSync(archive)).digest("hex")}`;
+        const expected = scenario === "digest-mismatch" ? `sha256:${"0".repeat(64)}` : actual;
+        if (scenario === "corrupt-archive") writeFileSync(archive, Buffer.concat([readFileSync(archive), Buffer.from("tampered")]));
+        const destination = join(dir, "source/apps/studio/dist");
+        if (scenario === "existing-destination") {
+          mkdirSync(destination, { recursive: true });
+          writeFileSync(join(destination, "existing"), "untouched");
+        }
+        writeFileSync(join(dir, "gh"), `#!/bin/bash
+set -eu
+test "$#" = 2
+test "$1" = api
+test "$2" = repos/baklot/baklot/actions/artifacts/123/zip
+test "$SCENARIO" != download-failure
+cat "$FIXTURES/fixture.zip"
+`);
+        chmodSync(join(dir, "gh"), 0o755);
+        const result = spawnSync("bash", [join(import.meta.dir, "download-release-artifact.sh"), "123", expected, destination], {
+          env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, SCENARIO: scenario, FIXTURES: dir,
+            GITHUB_REPOSITORY: "baklot/baklot", RUNNER_TEMP: dir }, encoding: "utf8",
+        });
+        expect(result.status).toBe(allowed ? 0 : 1);
+        if (allowed) {
+          expect(readFileSync(join(destination, "provenance.json"), "utf8")).toBe("trusted");
+          expect(readFileSync(join(destination, "assets/app.js"), "utf8")).toBe("app");
+          expect(existsSync(join(destination, "studio-bundle"))).toBe(false);
+        } else if (scenario === "existing-destination") {
+          expect(readFileSync(join(destination, "existing"), "utf8")).toBe("untouched");
+        } else {
+          expect(existsSync(destination)).toBe(false);
+          expect(existsSync(join(dir, "escape"))).toBe(false);
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+describe("verified staged digest downloads", () => {
+  const names = ["studio", "inspection-worker", "render-worker", "assembly-worker", "media-fetch-broker"];
+  for (const [scenario, allowed] of [
+    ["success", true], ["duplicate-name", false], ["duplicate-id", false], ["invalid-digest", false],
+    ["injected-name", false], ["download-failure", false],
+  ] as const) {
+    test(scenario, () => {
+      const dir = mkdtempSync(join(tmpdir(), "baklot-digest-download-"));
+      try {
+        const artifacts = names.map((name, index) => ({ id: index + 1, name: `release-digest-${name}`, digest: `sha256:${String(index + 1).repeat(64)}` }));
+        if (scenario === "duplicate-name") artifacts[4]!.name = artifacts[0]!.name;
+        if (scenario === "duplicate-id") artifacts[4]!.id = artifacts[0]!.id;
+        if (scenario === "invalid-digest") artifacts[0]!.digest = "sha256:bad";
+        if (scenario === "injected-name") artifacts[0]!.name = "../escape";
+        const trace = join(dir, "trace");
+        writeFileSync(join(dir, "bash"), `#!/bin/bash
+set -eu
+test "\${1##*/}" = download-release-artifact.sh
+printf '%s %s %s\\n' "$2" "$3" "$4" >> "$TRACE"
+if [[ "$SCENARIO" = download-failure && "$2" = 3 ]]; then exit 1; fi
+`);
+        chmodSync(join(dir, "bash"), 0o755);
+        const destination = join(dir, "digests");
+        const result = spawnSync("/bin/bash", [join(import.meta.dir, "download-release-digests.sh"), destination], {
+          env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, SCENARIO: scenario, TRACE: trace,
+            STAGED_ARTIFACTS: JSON.stringify(artifacts) }, encoding: "utf8",
+        });
+        expect(result.status).toBe(allowed ? 0 : 1);
+        const calls = existsSync(trace) ? readFileSync(trace, "utf8").trim().split("\n") : [];
+        if (allowed) expect(calls).toEqual(artifacts.map((item) => `${item.id} ${item.digest} ${destination}/${item.name}`));
+        else if (scenario === "download-failure") expect(calls).toHaveLength(3);
+        else expect(calls).toEqual([]);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

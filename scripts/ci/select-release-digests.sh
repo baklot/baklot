@@ -10,7 +10,7 @@ sha="${RELEASE_SHA:?}"
 [[ "$repo_id" =~ ^[1-9][0-9]*$ && "$run_id" =~ ^[1-9][0-9]*$ ]] || fail 'Invalid workflow identity'
 [[ "$sha" =~ ^[0-9a-f]{40}$ && "${GITHUB_SHA:?}" = "$sha" ]] || fail 'Publisher revision differs from admitted source'
 pages="$(gh api --paginate --slurp "repos/$repo/actions/runs/$run_id/artifacts?per_page=100")" || fail 'Cannot list staged artifacts'
-ids="$(printf '%s' "$pages" | jq -er --argjson run "$run_id" --argjson repo "$repo_id" --arg sha "$sha" '
+artifacts="$(printf '%s' "$pages" | jq -ec --argjson run "$run_id" --argjson repo "$repo_id" --arg sha "$sha" '
   if type != "array" or length == 0 or any(.[]; (.artifacts | type) != "array" or (.total_count | type) != "number") then
     error("invalid artifact pages")
   else
@@ -20,11 +20,12 @@ ids="$(printf '%s' "$pages" | jq -er --argjson run "$run_id" --argjson repo "$re
       map(. as $name | [$artifacts[] | select(.name == "release-digest-" + $name)] |
         if length != 1 then error("missing or duplicate staged digest") else .[0] end |
         select(.expired == false and .workflow_run.id == $run and .workflow_run.repository_id == $repo and
-          .workflow_run.head_repository_id == $repo and .workflow_run.head_sha == $sha) |
-        .id | select(type == "number" and . > 0 and floor == .) | tostring) |
-      if length == 5 and (unique | length) == 5 then join(",") else error("untrusted staged artifact") end
+          .workflow_run.head_repository_id == $repo and .workflow_run.head_sha == $sha and
+          (.digest | type == "string" and test("^sha256:[0-9a-f]{64}$"))) |
+        select(.id | type == "number" and . > 0 and floor == .) |
+        {id, name, digest}) |
+      if length == 5 and ([.[].id] | unique | length) == 5 then . else error("untrusted staged artifact") end
     end
   end
 ')" || fail 'Staged digests are missing, duplicated, or untrusted'
-[[ "$ids" =~ ^[1-9][0-9]*(,[1-9][0-9]*){4}$ ]] || fail 'Invalid staged artifact IDs'
-printf 'ids=%s\n' "$ids" >> "${GITHUB_OUTPUT:?}"
+printf 'artifacts=%s\n' "$artifacts" >> "${GITHUB_OUTPUT:?}"

@@ -54,6 +54,7 @@ find_asset() {
     if type != "array" or any(.[]; type != "array") then error("invalid asset list") else
       [ .[][] ] |
       if length == 0 then "absent"
+      elif length == 1 and .[0].name == "release-manifest.json" and .[0].state == "starter" and .[0].size == 0 and (.[0] | has("digest")) and .[0].digest == null then "incomplete"
       elif length == 1 and .[0].name == "release-manifest.json" and .[0].state == "uploaded" and .[0].digest == $digest then "matching"
       else error("conflicting release asset") end
     end
@@ -77,6 +78,9 @@ if [ "$draft" = false ]; then
 fi
 
 asset="$(find_asset "$id")" || fail 'Cannot inspect release asset'
+if [ "$asset" = '"incomplete"' ]; then
+  fail 'An empty starter manifest remains in the draft; inspect and remove it only after confirming no upload is active'
+fi
 if [ "$asset" = '"absent"' ]; then
   check_write
   uploaded="$(gh api --method POST -H 'Content-Type: application/octet-stream' --input "$manifest" \
@@ -87,7 +91,7 @@ if [ "$asset" = '"absent"' ]; then
 fi
 [ "$(find_asset "$id")" = '"matching"' ] || fail 'Release manifest readback failed'
 check_write
-gh api --method PATCH "repos/$repo/releases/$id" -F draft=false >/dev/null || fail 'Cannot publish release'
+gh api --method PATCH "repos/$repo/releases/$id" -F draft=false -f make_latest=false >/dev/null || fail 'Cannot publish release'
 release="$(gh api "repos/$repo/releases/$id")" || fail 'Cannot read published release'
 printf '%s' "$release" | jq -e --arg tag "$tag" '.tag_name == $tag and .draft == false and .immutable == true' >/dev/null || fail 'Published release is not immutable'
 [ "$(find_asset "$id")" = '"matching"' ] || fail 'Published manifest readback failed'
