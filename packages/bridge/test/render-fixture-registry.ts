@@ -9,7 +9,7 @@ import { validateStudioTool, type StudioTool } from "../../core/src/studio/tool.
 import type { StudioToolCommand } from "../../core/src/studio/tool-command.ts";
 import type { StudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
 
-/** Test-only commands. The public starter's production registry remains empty. */
+/** Test-only commands used by the worker boundary tests. */
 export function renderFixtureRegistry(): StudioToolRegistry {
  const checked = validateStudioTool(ffmpegFixture);
  if (!checked.valid) throw new Error("invalid ffmpeg test fixture");
@@ -36,7 +36,7 @@ export function renderFixtureRegistry(): StudioToolRegistry {
   transcriptionFixture.commands[0] as StudioToolCommand,
   ...agentCommands.commands.filter((command) => ["audio-duration", "contact-sheet", "trim", "speed", "crop", "reframe", "colour", "normalize-model"].includes(command.id)) as StudioToolCommand[],
   ...assetCommands.commands.filter((command) => ["shared-mark-scale", "shared-picture-frame", "shared-product-duration", "shared-product-reference", "shared-product-samples"].includes(command.id)) as StudioToolCommand[],
-  ...productionCommands.commands.filter((command) => ["reel-picture-segment", "reel-audio-segment"].includes(command.id)) as StudioToolCommand[],
+  ...productionCommands.commands.filter((command) => ["reel-picture-segment", "reel-audio-segment", "still-hold", "source-conform"].includes(command.id)) as StudioToolCommand[],
  ];
  const tools = [tool, probe, blender, imagemagick, potrace];
  return { tools, commands, byId: Object.fromEntries(tools.map((item) => [item.id, item])), commandsById: Object.fromEntries(commands.map((command) => [`${command.tool}/${command.id}`, command])) };

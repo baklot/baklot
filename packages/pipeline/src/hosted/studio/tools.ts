@@ -14,6 +14,18 @@ export interface StudioToolRegistry {
   readonly commandsById: Readonly<Record<string, StudioToolCommand>>;
 }
 
+/** The same admission rule is used when a command is offered and when the worker runs it. */
+export function studioRenderCommandAvailable(
+  id: string,
+  registry: StudioToolRegistry,
+  render: Readonly<Record<string, unknown>>,
+): boolean {
+  if (id === "ffmpeg/encode-turntable" || !Object.hasOwn(render, id)) return false;
+  const command = registry.commandsById[id];
+  const tool = command && registry.byId[command.tool];
+  return !!command && !!tool && tool.kind === "installed" && tool.runsOn.includes("render");
+}
+
 const CONTRACTS = fileURLToPath(new URL("../../../../../contracts/studio/", import.meta.url));
 const RESEARCH = "docs/plans/studio-application/research/tools/";
 

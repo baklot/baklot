@@ -15,6 +15,16 @@ import { resumedHold } from "./fixtures/hold.ts";
 import { interposed } from "./fixtures/produce-production.ts";
 import { openStudioEscalation } from "../../src/hosted/studio/controller.ts";
 import { applyStudioEscalationOutcome, prepareStudioEscalationChoice, prepareStudioEscalationSelection, studioEscalationAttemptBoundary, studioEscalationChoices, studioEscalationChoicesDigest, studioEscalationConsentAuthority, studioEscalationConsentPath, studioEscalationOutcomeOf, type StudioEscalationApplyOptions, type StudioEscalationChoice, type StudioEscalationConsent } from "../../src/hosted/studio/escalation.ts";
+import { readStudioProductionView } from "../../src/hosted/studio/controller.ts";
+import { makeStudioTransformTake, studioTransformClosed, STUDIO_TRANSFORM_WORDS } from "../../src/hosted/studio/production-transforms.ts";
+import { openStudioTakeRound } from "../../src/hosted/studio/controller.ts";
+import { shotUnit } from "../../src/hosted/studio/contract.ts";
+import { recordStudioRights } from "../../src/hosted/studio/rights-ledger.ts";
+import { sourceGrantFor } from "./fixtures/source-grant.ts";
+import { prepareStudioDecision } from "../../src/hosted/studio/review.ts";
+import { createOwnedArtifactStore } from "../../src/hosted/artifact-registry-v2.ts";
+import { MemoryArtifacts } from "./fixtures/produce-flow.ts";
+import { loadStudioPack } from "../../src/hosted/studio/pack/load.ts";
 import { prepareStudioAdmission } from "../../src/hosted/studio/admission.ts";
 import { studioShotAttempts } from "../../src/hosted/studio/attempts.ts";
 import { enqueueStudioGeneration, loadStudioGenerationContext } from "../../src/hosted/studio/generation.ts";
@@ -26,7 +36,7 @@ import { challengeIdOf, loadStudioReviewState, type StudioReviewChallengeRecord,
 import type { StudioReviewVersionState } from "../../src/hosted/studio/review-records.ts";
 import type { StudioReads } from "../../src/hosted/studio/views.ts";
 import { fixedAgentReadiness } from "./fixtures/readiness-port.ts";
-import { ACCOUNT, ADDRESS, CLOCK_MS, OPTIONS, OWNER, claimAction, clock, decide, generate, judgeStillGate, lockIntent, opening, reviewStills, runtimeOf, seedWorld, type Spend } from "./fixtures/produce-flow.ts";
+import { ACCOUNT, ADDRESS, APPROVER, CLOCK_MS, OPTIONS, OWNER, SCREENER, claimAction, clock, decide, generate, judgeStillGate, lockIntent, opening, reviewStills, runGate, runtimeOf, seedWorld, type Spend } from "./fixtures/produce-flow.ts";
 
 const spend: Spend = (run) => withSpendGrant(grantTestSpend(), run);
 const choice = (id: string, enabled = true, maximumMicros: number | null = null): StudioEscalationChoice => ({ id, enabled, maximumMicros, label: id, line: "line", why: enabled ? null : "unavailable", link: null });
@@ -112,6 +122,77 @@ describe("escalation choice authority", () => {
   const original = [choice("model:atlasCloud/other", true, 1_000_000)];
   expect(studioEscalationChoicesDigest(original)).not.toBe(studioEscalationChoicesDigest([choice(original[0]!.id, true, 2_000_000)]));
   expect(studioEscalationChoicesDigest(original)).not.toBe(studioEscalationChoicesDigest([choice(original[0]!.id, false, 1_000_000)]));
+ });
+ test("a held still requires both the transform and the probe before offering or rendering", async () => {
+  const { db, release } = await seedWorld({ substitutions: { SH03: [{ kind: "still_frame", note: "Hold the still" }, { kind: "stock", licensedSource: "clip" }] } });
+  await lockIntent(db, release);
+  const generation = runtimeOf(release, spend);
+  await generate(db, generation, "SH03", "shot-still");
+  await judgeStillGate(db, generation, release, "SH03");
+  await reviewStills(db, release, ["SH03"], { SH03: "approve" });
+  const rt = { db, release, clock, tools: {}, media: {} } as unknown as StudioRuntime;
+  const state = (await readStudioProductionView(db, ADDRESS, release)).state;
+  const render = loadStudioPack().code.render as Record<string, { scripts: readonly string[] }>;
+  expect((await studioTransformClosed(rt, db, ADDRESS, state, "SH03", { sourceSeconds: null }, CLOCK_MS)).still_frame).toBeNull();
+  for (const id of ["ffmpeg/still-hold", "ffmpeg/source-conform", "ffprobe/streams"]) {
+   const entry = render[id]!;
+   delete render[id];
+   try {
+    const closed = await studioTransformClosed(rt, db, ADDRESS, state, "SH03", { sourceSeconds: null }, CLOCK_MS);
+    if (id !== "ffmpeg/source-conform") {
+     expect(closed.still_frame).toBe(STUDIO_TRANSFORM_WORDS.stillToolUnavailable);
+     await expect(makeStudioTransformTake(rt, ADDRESS, { kind: "still_frame", shotId: "SH03", afterAttempt: 0, decisionId: "missing", expectedEpoch: null })).rejects.toThrow("transform tool is unavailable");
+    }
+    if (id !== "ffmpeg/still-hold") {
+     expect(closed.stock).toBe(STUDIO_TRANSFORM_WORDS.stockToolUnavailable);
+     await expect(makeStudioTransformTake(rt, ADDRESS, { kind: "stock", shotId: "SH03", afterAttempt: 0, decisionId: "missing", expectedEpoch: null })).rejects.toThrow("transform tool is unavailable");
+    }
+   } finally { render[id] = entry; }
+  }
+ });
+ test("only current eligible substitutions can be prepared for consent", async () => {
+  const { db, release } = await seedWorld({ reviewRoute: "human", substitutions: { SH03: [{ kind: "still_frame", note: "Hold" }, { kind: "stock", licensedSource: "clip" }] } });
+  const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: ADDRESS.productionId, unitId: "source", operation: "fixture" }, state: db, store: new MemoryArtifacts() });
+  const sourceDigest = (await owned.put("licensed footage fixture", "video/mp4")).digest;
+  await writeStudioArtifact(db, { lineage: { from: "no_recording_content" }, ...ADDRESS, artifactId: "source/clip", type: "source", baseRevision: null, content: null, digest: sourceDigest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Licensed source", inputs: [], inputDigest: studioDigest({ source: true }) }, { clock });
+  await recordStudioRights(db, ACCOUNT, { kind: "production", productionId: ADDRESS.productionId }, { ...sourceGrantFor(ACCOUNT, sourceDigest, CLOCK_MS), scope: "shot", scopeId: "SH03" });
+  await lockIntent(db, release);
+  const generation = runtimeOf(release, spend);
+  await generate(db, generation, "SH03", "shot-still");
+  await judgeStillGate(db, generation, release, "SH03");
+  await reviewStills(db, release, ["SH03"], { SH03: "approve" });
+  for (let n = 0; n < 2; n++) {
+   await generate(db, generation, "SH03", "take");
+   await runGate(db, release, shotUnit("SH03"), "technical", "instrument");
+   const version = await openStudioTakeRound(db, ADDRESS, { ...opening(release), shotIds: ["SH03"] }, OPTIONS);
+   await decide(db, release, APPROVER, version.version, { vector: [{ shotId: "SH03", decision: "reject", reason: "Wrong motion." }] });
+  }
+  let renders = 0;
+  const rt = { db, release, clock, leaseMs: 60_000, maxClockSkewMs: 0, isProven: () => false, interpreter: null, agentReadiness: fixedAgentReadiness(), tools: { run: async () => { renders++; throw new Error("unexpected render"); } }, media: { store: { stat: async () => ({ digest: sourceDigest, bytes: 100, mediaType: "video/mp4", durationSeconds: 100 }) } } } as unknown as StudioRuntime;
+  const reads = { release, agentGrants: [] };
+  const choices = await studioEscalationChoices(rt, ADDRESS, "SH03", reads);
+  for (const id of ["still_frame", "stock"]) {
+   expect(choices.find((choice) => choice.id === id)?.enabled).toBe(true);
+   expect((await prepareStudioEscalationChoice(rt, ADDRESS, "SH03", id, reads, studioEscalationChoicesDigest(choices))).choice.id).toBe(id);
+  }
+  const render = loadStudioPack().code.render as Record<string, { scripts: readonly string[] }>;
+  for (const [command, choice] of [["ffmpeg/still-hold", "still_frame"], ["ffmpeg/source-conform", "stock"], ["ffprobe/streams", "still_frame"], ["ffprobe/streams", "stock"]] as const) {
+   const entry = render[command]!;
+   delete render[command];
+   try {
+    const closed = await studioEscalationChoices(rt, ADDRESS, "SH03", reads);
+    expect(closed.find((item) => item.id === choice)?.enabled).toBe(false);
+    await expect(prepareStudioEscalationChoice(rt, ADDRESS, "SH03", choice, reads, studioEscalationChoicesDigest(closed))).rejects.toMatchObject({ code: "choice_unavailable" });
+    await expect(prepareStudioEscalationChoice(rt, ADDRESS, "SH03", choice, reads, studioEscalationChoicesDigest(choices))).rejects.toMatchObject({ code: "view_changed" });
+   } finally { render[command] = entry; }
+  }
+  const selected = await prepareStudioEscalationChoice(rt, ADDRESS, "SH03", "still_frame", reads, studioEscalationChoicesDigest(choices));
+  const version = await openStudioEscalation(db, ADDRESS, "SH03", opening(release), OPTIONS);
+  await expect(prepareStudioDecision(db, ADDRESS, { actor: SCREENER, version: version.version, outcome: selected.outcome }, { clock })).rejects.toMatchObject({ code: "not_found" });
+  await reviewStills(db, release, ["SH03"], { SH03: "reject" }, "The still is no longer approved.");
+  await expect(db.transaction(selected.guard)).rejects.toMatchObject({ code: "view_changed" });
+  await expect(makeStudioTransformTake(rt, ADDRESS, { kind: "still_frame", shotId: "SH03", afterAttempt: 2, decisionId: "stale", expectedEpoch: null })).rejects.toThrow(STUDIO_TRANSFORM_WORDS.noApprovedStill);
+  expect(renders).toBe(0);
  });
  test("model-less new substitutions and unavailable transforms cannot be prepared", async () => {
   const world = await exhaustedWorld();
