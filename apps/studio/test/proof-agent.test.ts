@@ -41,7 +41,7 @@ describe("the connected proof agent", () => {
       expect(port.listCalls).toEqual([{ principal, productionId: "prod_0001" }]);
       expect(port.readCalls).toEqual([{ principal, workId: result.workId, authority: expect.any(Function) }]);
       expect(port.readSubmissions).toEqual([{
-        principal, workId: result.workId, challengeId: result.challengeId,
+        principal, workId: result.workId, challengeId: result.challengeId, authority: expect.any(Function),
         answer: { outcome: "no_concerns", text: result.summary, evidence: result.evidence },
       }]);
       expect(port.workSubmissions).toEqual([]);

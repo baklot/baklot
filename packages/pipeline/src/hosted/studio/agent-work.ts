@@ -2460,9 +2460,10 @@ export async function holdAgentWork(rt: StudioRuntime, address: StudioAddress, i
 /** Count only a semantic failure made against the still-current served claim and inputs. */
 export async function recordConnectedAgentFailure(
   rt: StudioRuntime, address: StudioAddress,
-  input: { readonly workId: string; readonly lease: AgentWorkLease; readonly challengeId: string; readonly fence: StudioAgentInputFence; readonly detail: string },
+  input: { readonly workId: string; readonly lease: AgentWorkLease; readonly challengeId: string; readonly fence: StudioAgentInputFence; readonly detail: string; readonly authority?: (tx: StateTransaction) => Promise<void> },
 ): Promise<{ readonly failures: 1 | 2; readonly work: StudioAgentWorkRecord }> {
   return rt.db.transaction(async (tx) => {
+    if (input.authority !== undefined) await input.authority(tx);
     if (input.fence.workId !== input.workId) throw new StateConflict("stale_challenge");
     await assertAgentWorkFenceInTransaction(tx, rt, address, input.fence, input.lease);
     const [work, index, open] = await Promise.all([readAgentWork(tx, address, input.workId), readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId)]);

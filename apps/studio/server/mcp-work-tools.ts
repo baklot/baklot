@@ -123,11 +123,11 @@ async function dispatch(port: StudioAgentWorkPort, principal: StudioAgentPrincip
     const hasGeneration = Object.hasOwn(args, "generation");
     if (hasDocuments && hasEffects && !hasGeneration) {
       const { documents, expectedEffects } = args;
-      return run(name, async () => response(await port.submitWork({ principal, workId, challengeId, answer: { kind: "made", documents, expectedEffects, answers } })));
+      return run(name, async () => response(await port.submitWork({ principal, workId, challengeId, authority, answer: { kind: "made", documents, expectedEffects, answers } })));
     }
     if (hasGeneration && !hasDocuments && !hasEffects && closed(args.generation, ["unit", "steeringNote", "requirements"])) {
       const generation = args.generation;
-      return run(name, async () => response(await port.submitWork({ principal, workId, challengeId, answer: { kind: "generation", generation, answers } })));
+      return run(name, async () => response(await port.submitWork({ principal, workId, challengeId, authority, answer: { kind: "generation", generation, answers } })));
     }
     return failure("invalid_arguments");
   }
@@ -135,7 +135,7 @@ async function dispatch(port: StudioAgentWorkPort, principal: StudioAgentPrincip
     if (!closed(args, ["workId", "challengeId", "outcome", "text", "evidence"]) || !validId(args.workId) || !validId(args.challengeId)
       || !Object.hasOwn(args, "outcome") || !Object.hasOwn(args, "text") || !Object.hasOwn(args, "evidence")) return failure("invalid_arguments");
     const { workId, challengeId, outcome, text, evidence } = args;
-    return run(name, async () => response(await port.submitRead({ principal, workId, challengeId, answer: { outcome, text, evidence } })));
+    return run(name, async () => response(await port.submitRead({ principal, workId, challengeId, authority, answer: { outcome, text, evidence } })));
   }
   return failure("unknown_tool");
 }

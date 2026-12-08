@@ -11,6 +11,7 @@ import { hostedProductionPath, type Production, type StateDatabase, type StateTr
 import type { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import type { StudioPerson } from "../../src/hosted/studio/contract.ts";
 import { listAgentWorkForExecutor, readAgentExecutor, reholdUnconfirmedEditorialWork, setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
+import { fencedAgentResultDatabase } from "../../src/hosted/studio/agent-candidates.ts";
 import { agentExecutorPath, agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, closeProductionAgentWork, emptyAgentWorkIndex, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "../../src/hosted/studio/agent-records.ts";
 import { claimAgentRunner, claimAgentWork, finishAgentWork, holdAgentWork, releaseAgentWorkClaim, supersedeAgentWork, type AgentRunnerLease } from "../../src/hosted/studio/agent-work.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
@@ -126,6 +127,8 @@ describe("account executor choice", () => {
       const claimed = await claimAgentWork(rt, address, { workId: works[0]!.workId, owner: `assistant:${clientId}`, taskFor, authority });
       expect(claimed?.state).toBe("running");
       if (!claimed?.lease) throw new Error("work was not claimed");
+      const resultDb = fencedAgentResultDatabase(db, address, null, authority);
+      await resultDb.transaction(async (tx) => { tx.set("proof/result", { value: "allowed" }); });
       await revokeToken(deps, new URLSearchParams({ token: issued.access, client_id: clientId }));
       const before = db.exportDocuments();
       await expect(claimAgentWork(rt, address, { workId: works[1]!.workId, owner: `assistant:${clientId}`, taskFor, authority })).rejects.toBeInstanceOf(AgentAccessLost);
@@ -133,6 +136,7 @@ describe("account executor choice", () => {
       await expect(holdAgentWork(rt, address, { ...transition, reason: "binding_unavailable", detail: "held" })).rejects.toBeInstanceOf(AgentAccessLost);
       await expect(supersedeAgentWork(rt, address, transition)).rejects.toBeInstanceOf(AgentAccessLost);
       await expect(releaseAgentWorkClaim(rt, address, transition)).rejects.toBeInstanceOf(AgentAccessLost);
+      await expect(resultDb.transaction(async (tx) => { tx.set("proof/result", { value: "denied" }); })).rejects.toBeInstanceOf(AgentAccessLost);
       expect(db.exportDocuments()).toEqual(before);
     });
   });

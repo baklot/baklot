@@ -20,6 +20,6 @@ export interface StudioReadSubmitted { readonly workId: string; readonly result:
 export interface StudioAgentWorkPort {
   list(input: { readonly principal: StudioAgentPrincipal; readonly productionId?: string }): Promise<{ readonly items: readonly StudioWorkListItem[] }>;
   read(input: { readonly principal: StudioAgentPrincipal; readonly workId: string; readonly authority: StudioAgentAuthorityFence }): Promise<StudioWorkRead>;
-  submitWork(input: { readonly principal: StudioAgentPrincipal; readonly workId: string; readonly challengeId: string; readonly answer: StudioWorkAnswer }): Promise<StudioWorkSubmitted>;
-  submitRead(input: { readonly principal: StudioAgentPrincipal; readonly workId: string; readonly challengeId: string; readonly answer: StudioReadAnswer }): Promise<StudioReadSubmitted>;
+  submitWork(input: { readonly principal: StudioAgentPrincipal; readonly workId: string; readonly challengeId: string; readonly answer: StudioWorkAnswer; readonly authority: StudioAgentAuthorityFence }): Promise<StudioWorkSubmitted>;
+  submitRead(input: { readonly principal: StudioAgentPrincipal; readonly workId: string; readonly challengeId: string; readonly answer: StudioReadAnswer; readonly authority: StudioAgentAuthorityFence }): Promise<StudioReadSubmitted>;
 }

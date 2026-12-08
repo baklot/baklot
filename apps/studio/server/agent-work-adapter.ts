@@ -76,11 +76,11 @@ export function createStudioAgentWorkAdapter(options: {
     catch (error) { if (!(error instanceof StateConflict)) logRequestFailure("POST", "/mcp work claim release", error); }
   }
 
-  async function releaseGate(address: StudioAddress, repository: ProductionRepository, lease: Lease): Promise<void> {
+  async function releaseGate(address: StudioAddress, repository: ProductionRepository, lease: Lease, authority: StudioAgentAuthorityFence): Promise<void> {
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const production = await studioProduction(rt.db, address);
-        await repository.release(address.productionId, production.revision, lease);
+        await repository.release(address.productionId, production.revision, lease, authority);
         return;
       } catch (error) {
         if (error instanceof StateConflict && error.message === "stale or expired lease") return;
@@ -91,7 +91,7 @@ export function createStudioAgentWorkAdapter(options: {
     }
   }
 
-  async function claimGate(address: StudioAddress, work: StudioAgentWorkRecord, lease: AgentWorkLease): Promise<{ repository: ProductionRepository; lease: Lease }> {
+  async function claimGate(address: StudioAddress, work: StudioAgentWorkRecord, lease: AgentWorkLease, authority: StudioAgentAuthorityFence): Promise<{ repository: ProductionRepository; lease: Lease }> {
     const subject = work.subject;
     if (subject?.kind !== "gate") throw new StateConflict("binding_moved");
     const repository = new ProductionRepository(rt.db, address.accountId, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), maxClockSkewMs: rt.maxClockSkewMs });
@@ -103,7 +103,7 @@ export function createStudioAgentWorkAdapter(options: {
       const payload = action?.payload as unknown as StudioGateActionPayload | undefined;
       if (!action || action.id !== subject.actionId || action.productionId !== address.productionId || action.kind !== STUDIO_GATE_ACTION_KIND || action.paid || payload?.format !== STUDIO_GATE_ACTION_FORMAT || payload.authority !== "agent") throw new StateConflict("binding_moved");
       try {
-        const claimed = await repository.claim(address.productionId, action.id, production.revision, lease.owner, lease.claimId, AGENT_STUDIO_LEASE_MS, lease.workEpoch ?? null);
+        const claimed = await repository.claim(address.productionId, action.id, production.revision, lease.owner, lease.claimId, AGENT_STUDIO_LEASE_MS, lease.workEpoch ?? null, authority);
         if (claimed === null) {
           const fence = await readStudioWorkFence(rt.db, address);
           if (fence.state !== "active" || fence.epoch !== (lease.workEpoch ?? null)) throw new StudioWorkStopped(fence);
@@ -250,7 +250,7 @@ export function createStudioAgentWorkAdapter(options: {
     }
   }
 
-  async function submit(input: { readonly principal: StudioAgentPrincipal; readonly workId: string; readonly challengeId: string } & ({ readonly tool: "work"; readonly answer: StudioWorkAnswer } | { readonly tool: "read"; readonly answer: StudioReadAnswer })): Promise<StudioWorkSubmitted | StudioReadSubmitted> {
+  async function submit(input: { readonly principal: StudioAgentPrincipal; readonly workId: string; readonly challengeId: string; readonly authority: StudioAgentAuthorityFence } & ({ readonly tool: "work"; readonly answer: StudioWorkAnswer } | { readonly tool: "read"; readonly answer: StudioReadAnswer })): Promise<StudioWorkSubmitted | StudioReadSubmitted> {
     const { address, work, epoch } = await resolve(input.principal, input.workId);
     const lease = work.lease;
     if (work.state !== "running" || work.executor !== "assistant" || !lease || lease.owner !== `assistant:${input.principal.clientId}`) throw new StudioAgentWorkRefused("not_claimed");
@@ -272,7 +272,7 @@ export function createStudioAgentWorkAdapter(options: {
       let fence = await prepareAgentWorkFence(rt, address, work.workId);
       const assembled = await assembleAgentContext(rt, address, work, { reviewSource }, { expectedEpoch: lease.workEpoch ?? null });
       if (assembled.kind === "held" && assembled.refusal !== undefined) {
-        await holdAgentWork(rt, address, { workId: work.workId, lease, reason: "binding_unavailable", detail: studioConsentWorkHeldDetail(assembled.refusal.reason, true) });
+        await holdAgentWork(rt, address, { workId: work.workId, lease, authority: input.authority, reason: "binding_unavailable", detail: studioConsentWorkHeldDetail(assembled.refusal.reason, true) });
         throw new StudioAgentWorkRefused("review_not_ready");
       }
       if (assembled.kind !== "ready" || work.context === null || canonicalStateJson(assembled.context) !== canonicalStateJson(work.context) || studioDigest(assembled.sourceFence) !== studioDigest(fence.source)) throw new StateConflict("binding_moved");
@@ -282,7 +282,7 @@ export function createStudioAgentWorkAdapter(options: {
           : await validateAgentMade(rt, address, work, answer, work.context);
       if (!checked.valid) {
         const detail = checked.failures.map((failure) => `${failure.field}: ${failure.reason}`).join("; ").slice(0, 2000);
-        const recorded = await recordConnectedAgentFailure(rt, address, { workId: work.workId, lease, challengeId: input.challengeId, fence, detail });
+        const recorded = await recordConnectedAgentFailure(rt, address, { workId: work.workId, lease, challengeId: input.challengeId, fence, detail, authority: input.authority });
         return { workId: work.workId, result: "refused", refusal: { code: recorded.failures === 2 ? "work_unusable" : "invalid_answer", detail } };
       }
       const output = {
@@ -291,17 +291,18 @@ export function createStudioAgentWorkAdapter(options: {
       } satisfies StudioAgentOutput;
       if (work.subject?.kind === "gate") {
         await rt.db.transaction(async (tx) => {
+          await input.authority(tx);
           await assertAgentWorkFenceInTransaction(tx, rt, address, fence, lease);
           const current = await readAgentWork(tx, address, work.workId);
           if (!current || agentWorkChallenge(current) !== input.challengeId) throw new StateConflict("stale_challenge");
         });
-        gate = await claimGate(address, work, lease);
+        gate = await claimGate(address, work, lease, input.authority);
       }
-      await completeStudioAgentOutput(rt, address, work, output, { work: lease }, { reviewSource });
+      await completeStudioAgentOutput(rt, address, work, output, { work: lease }, { reviewSource }, input.authority);
     } catch (error) {
-      if (gate !== null) await releaseGate(address, gate.repository, gate.lease);
+      if (gate !== null) await releaseGate(address, gate.repository, gate.lease, input.authority);
       if (error instanceof StudioConsentHeld) {
-        await holdAgentWork(rt, address, { workId: work.workId, lease, reason: "binding_unavailable", detail: studioConsentWorkHeldDetail(error.reason, true) });
+        await holdAgentWork(rt, address, { workId: work.workId, lease, authority: input.authority, reason: "binding_unavailable", detail: studioConsentWorkHeldDetail(error.reason, true) });
         throw new StudioAgentWorkRefused("review_not_ready");
       }
       return refusal(error);

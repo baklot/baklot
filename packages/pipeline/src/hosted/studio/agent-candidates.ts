@@ -46,6 +46,7 @@ export interface StudioAgentCompletionInput {
   readonly lease: AgentWorkLease;
   readonly runner?: AgentRunnerLease;
   readonly ports?: StudioAgentWorkPorts;
+  readonly authority?: (tx: StateTransaction) => Promise<void>;
 }
 
 export interface PreparedAgentCompletion {
@@ -57,6 +58,7 @@ export interface PreparedAgentCompletion {
 
 /** Prepare the exact served material again; the transaction subsequently fences every source read. */
 export async function prepareAgentCompletion(rt: StudioRuntime, address: StudioAddress, input: StudioAgentCompletionInput): Promise<PreparedAgentCompletion> {
+  if (input.authority !== undefined) await rt.db.transaction(input.authority);
   await assertStudioWorkActive(rt.db, address, input.lease.workEpoch ?? null);
   if (!digestSchema.safeParse(input.output.answerDigest).success) throw new StateConflict("the received answer digest is missing or invalid");
   const work = await readAgentWork(rt.db, address, input.output.workId);
@@ -88,6 +90,7 @@ export async function prepareAgentCompletion(rt: StudioRuntime, address: StudioA
 }
 
 export async function assertAgentCompletion(tx: StateTransaction, rt: StudioRuntime, address: StudioAddress, input: StudioAgentCompletionInput, prepared: PreparedAgentCompletion): Promise<void> {
+  if (input.authority !== undefined) await input.authority(tx);
   await assertAgentWorkFenceInTransaction(tx, rt, address, prepared.fence, input.lease, input.runner);
   const current = await readAgentWork(tx, address, prepared.work.workId);
   if (canonicalStateJson(current) !== canonicalStateJson(prepared.work)) throw new StateConflict("work changed after its result was prepared");
@@ -96,11 +99,12 @@ export async function assertAgentCompletion(tx: StateTransaction, rt: StudioRunt
 }
 
 /** Fence every publication transaction, including immutable pages staged before the result commit. */
-export function fencedAgentResultDatabase(db: StateDatabase, address: StudioAddress, epoch: string | null): StateDatabase {
+export function fencedAgentResultDatabase(db: StateDatabase, address: StudioAddress, epoch: string | null, authority?: (tx: StateTransaction) => Promise<void>): StateDatabase {
   return studioRecordingsThrough<StateDatabase>({
     get: db.get.bind(db),
     listActions: db.listActions.bind(db),
     transaction: (body) => db.transaction(async (tx) => {
+      if (authority !== undefined) await authority(tx);
       await assertStudioWorkActive(tx, address, epoch);
       return body(tx);
     }),
@@ -149,7 +153,7 @@ export async function completeAgentCandidate(rt: StudioRuntime, address: StudioA
   const consentFence = await prepareStudioConsentFence(rt, address, prepared.fence.consent?.scope ?? { refs: [], digests: [] });
   const candidateId = `cand_${randomBytes(16).toString("hex")}`;
   const scope = studioProductionScope(address.accountId, address.productionId);
-  const resultDb = fencedAgentResultDatabase(rt.db, address, input.lease.workEpoch ?? null);
+  const resultDb = fencedAgentResultDatabase(rt.db, address, input.lease.workEpoch ?? null, input.authority);
   const documents: StudioAgentCandidate["documents"] = [];
   let expectedEffects: string[] = [];
   let generation: NonNullable<StudioAgentOutput["generation"]> | null = null;
@@ -206,15 +210,18 @@ export async function completeAgentCandidate(rt: StudioRuntime, address: StudioA
     return journalToken;
   }));
   // Stage continuations are loaded only after a candidate is recorded, outside the front-door import closure.
+  if (input.authority !== undefined) await rt.db.transaction(input.authority);
   try {
     const { STUDIO_STAGE_MODULES } = await import("./stages/index.ts");
     await STUDIO_STAGE_MODULES[work.stageId].candidateRecorded?.(rt, address, { candidateId, expectedEpoch: input.lease.workEpoch ?? null });
   }
   catch (error) { console.error("Candidate render continuation failed", failureLabel(error)); }
+  if (input.authority !== undefined) await rt.db.transaction(input.authority);
   try { await deliverStudioJournalAct(rt, address, token, input.lease.workEpoch ?? null); }
   catch (error) { console.error("Agent result continuation failed", failureLabel(error)); }
   // A request to make something again goes to the production, which checks it against what the stage makes and wakes the driver with it.
   if (candidate.kind === "generation_request" && candidate.generation !== null) {
+    if (input.authority !== undefined) await rt.db.transaction(input.authority);
     try { await studioProductionRevise(rt, address, { stageId: candidate.stageId, candidateId, generation: candidate.generation, noteIds: work.noteIds }); }
     catch (error) { console.error("Generation request refused", error instanceof Error ? error.message : typeof error); }
   }
