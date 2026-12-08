@@ -12,6 +12,7 @@ import type { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import type { StudioPerson } from "../../src/hosted/studio/contract.ts";
 import { listAgentWorkForExecutor, readAgentExecutor, reholdUnconfirmedEditorialWork, setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
 import { fencedAgentResultDatabase } from "../../src/hosted/studio/agent-candidates.ts";
+import { initialStudioOwnerRoster, nextStudioOwnerRoster, parseStudioOwnerRoster, STUDIO_OWNER_ROSTER_PATH } from "../../src/hosted/studio/person-admission-state.ts";
 import { agentExecutorPath, agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, closeProductionAgentWork, emptyAgentWorkIndex, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "../../src/hosted/studio/agent-records.ts";
 import { claimAgentRunner, claimAgentWork, finishAgentWork, holdAgentWork, releaseAgentWorkClaim, supersedeAgentWork, type AgentRunnerLease } from "../../src/hosted/studio/agent-work.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
@@ -111,6 +112,35 @@ function conflictingSnapshots(db: StateDatabase, winner: "claim" | "switch") {
 }
 
 describe("account executor choice", () => {
+  test("removing owner standing prevents an authenticated agent's work claim and result write", async () => {
+    const db = await startedProduction();
+    const works = await seed(db, 2, 1);
+    const address = { accountId: ADDRESS.accountId, productionId: works[0]!.productionId };
+    const deps = testDeps({ db, databaseUid: "11111111-1111-4111-8111-111111111111", clock: { now: () => CLOCK_MS } });
+    const session = await signIn(deps, ADDRESS.accountId);
+    await db.transaction(async (tx) => { tx.create(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([`${ADDRESS.accountId}@example.test`])); });
+    await withServer(deps, [oauthRoutes], async (port) => {
+      const clientId = await registeredClient(port);
+      const issued = await connectAgent(port, deps, session, clientId, verifierOf());
+      const agent = await verifyAccessToken(deps, issued.access);
+      if (agent === null) throw new Error("agent was not admitted");
+      const authority = (tx: StateTransaction) => assertAgentAccessCurrent(tx, agent, CLOCK_MS);
+      const rt = runtimeOver(db, null);
+      const claimed = await claimAgentWork(rt, address, { workId: works[0]!.workId, owner: `assistant:${clientId}`, taskFor, authority });
+      expect(claimed?.state).toBe("running");
+      const resultDb = fencedAgentResultDatabase(db, address, null, authority);
+      await resultDb.transaction(async (tx) => { tx.set("proof/result", { value: "allowed" }); });
+      await db.transaction(async (tx) => {
+        const roster = parseStudioOwnerRoster(await tx.get(STUDIO_OWNER_ROSTER_PATH));
+        tx.set(STUDIO_OWNER_ROSTER_PATH, nextStudioOwnerRoster(roster, []));
+      });
+      const before = db.exportDocuments();
+      await expect(claimAgentWork(rt, address, { workId: works[1]!.workId, owner: `assistant:${clientId}`, taskFor, authority })).rejects.toBeInstanceOf(AgentAccessLost);
+      await expect(resultDb.transaction(async (tx) => { tx.set("proof/result", { value: "denied" }); })).rejects.toBeInstanceOf(AgentAccessLost);
+      expect(db.exportDocuments()).toEqual(before);
+    });
+  });
+
   test("a revoked connected agent cannot claim work in its committing transaction", async () => {
     const db = await startedProduction();
     const works = await seed(db, 2, 1);
