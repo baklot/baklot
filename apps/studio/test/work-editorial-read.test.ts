@@ -17,9 +17,15 @@ test("the exact candidate job waits for its continuation, independent of other r
   await Promise.resolve();
   expect(settled).toBe(false);
   candidate.resolve();
+  const tick = Promise.withResolvers<void>();
+  setImmediate(tick.resolve);
+  await tick.promise;
+  try {
+    expect(settled).toBe(true);
+  } finally {
+    other.resolve();
+  }
   await completion;
-  expect(settled).toBe(true);
-  other.resolve();
 });
 
 test("only the exact render's completion settles and its failure is propagated", async () => {
