@@ -2,6 +2,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { isIPv6 } from "node:net";
 import type { StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioDayMonth } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { authDatabaseUidMatches } from "./auth-database-uid.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { HttpError } from "./http.ts";
 import { accountPath, digestOf, operatorProofVerified, type StudioAccountRecord } from "./identity.ts";
@@ -90,6 +91,7 @@ interface AuthorizationRequestRecord {
   readonly scope: string;
   readonly expiresAt: number;
   readonly consumedAt: number | null;
+  readonly databaseUid?: string;
 }
 
 interface CodeRecord {
@@ -101,6 +103,7 @@ interface CodeRecord {
   readonly scope: string;
   readonly expiresAt: number;
   readonly consumedAt: number | null;
+  readonly databaseUid?: string;
   /** The digest of the operator session that approved this code, when one did. The code is spent with that session (SR1-PROOF-OAUTH). */
   readonly proofSession?: string;
 }
@@ -114,6 +117,7 @@ export interface AgentGrantRecord {
   readonly scope: string;
   readonly createdAt: number;
   readonly revokedAt: number | null;
+  readonly databaseUid?: string;
   /** The digest of the operator session whose consent created this grant. The grant is honoured only while that session is live (SR1-PROOF-OAUTH). */
   readonly proofSession?: string;
 }
@@ -126,6 +130,7 @@ interface TokenRecord {
   readonly accountId: string;
   readonly expiresAt: number;
   readonly rotatedAt: number | null;
+  readonly databaseUid?: string;
 }
 
 interface GrantIndexRecord {
@@ -143,10 +148,11 @@ export type AgentProofGate = { readonly accountEmail: string } | undefined;
  * marker for the configured proof account. Turning the proof off makes the marker unverifiable, so every derived grant ends
  * with it. A grant approved by an ordinary session names no parent and is unaffected.
  */
-async function parentSessionLive(reader: Pick<StateTransaction, "get">, parent: string | undefined, accountId: string, now: number, proof: AgentProofGate): Promise<boolean> {
+async function parentSessionLive(reader: Pick<StateTransaction, "get">, parent: string | undefined, accountId: string, now: number, proof: AgentProofGate, databaseUid: string | undefined): Promise<boolean> {
   if (parent === undefined) return true;
   const session = await reader.get<StudioSessionRecord | { readonly revokedAt: number }>(`studioSessions/${parent}`);
-  if (session === null || !("accountId" in session) || session.origin !== "operator" || session.accountId !== accountId || now >= session.expiresAt) return false;
+  if (session === null || !("accountId" in session) || session.origin !== "operator" || session.accountId !== accountId
+    || now >= session.expiresAt || !authDatabaseUidMatches(databaseUid, session.databaseUid)) return false;
   const account = await reader.get<StudioAccountRecord>(accountPath(accountId));
   return account !== null && operatorProofVerified(proof, account);
 }
@@ -428,6 +434,7 @@ export async function openAuthorizationRequest(deps: StudioServerDeps, target: A
     scope: params.scope,
     expiresAt: now + REQUEST_TTL_MS,
     consumedAt: null,
+    ...(deps.databaseUid === undefined ? {} : { databaseUid: deps.databaseUid }),
   };
   await deps.db.transaction(async (tx) => {
     tx.create<AuthorizationRequestRecord>(requestPath(requestId), record);
@@ -436,8 +443,9 @@ export async function openAuthorizationRequest(deps: StudioServerDeps, target: A
 }
 
 /** The request the signed-in account owns and that is still open. Another account's request is not found, not forbidden. */
-function openRequest(record: AuthorizationRequestRecord | null, accountId: string, now: number): AuthorizationRequestRecord {
-  if (record === null || record.accountId !== accountId || record.consumedAt !== null) throw new OAuthRefused("not_found");
+function openRequest(record: AuthorizationRequestRecord | null, accountId: string, now: number, databaseUid: string | undefined): AuthorizationRequestRecord {
+  if (record === null || record.accountId !== accountId || record.consumedAt !== null
+    || !authDatabaseUidMatches(databaseUid, record.databaseUid)) throw new OAuthRefused("not_found");
   if (now >= record.expiresAt) throw new OAuthRefused("expired");
   return record;
 }
@@ -451,7 +459,7 @@ export interface ConsentView {
 }
 
 export async function consentView(deps: StudioServerDeps, requestId: string, accountId: string, timeZone = ""): Promise<ConsentView> {
-  const record = openRequest(await deps.db.get<AuthorizationRequestRecord>(requestPath(requestId)), accountId, deps.clock.now());
+  const record = openRequest(await deps.db.get<AuthorizationRequestRecord>(requestPath(requestId)), accountId, deps.clock.now(), deps.databaseUid);
   const client = liveClient(await deps.db.get<AgentClientRecord>(clientPath(record.clientId)), deps.clock.now());
   if (client === null) throw new OAuthRefused("not_found");
   const options: Intl.DateTimeFormatOptions = {
@@ -482,7 +490,7 @@ export async function consentView(deps: StudioServerDeps, requestId: string, acc
 export async function decideConsent(deps: StudioServerDeps, requestId: string, accountId: string, decision: "allow" | "deny", proofSession?: string): Promise<string> {
   const now = deps.clock.now();
   return deps.db.transaction(async (tx) => {
-    const record = openRequest(await tx.get<AuthorizationRequestRecord>(requestPath(requestId)), accountId, now);
+    const record = openRequest(await tx.get<AuthorizationRequestRecord>(requestPath(requestId)), accountId, now, deps.databaseUid);
     tx.set<AuthorizationRequestRecord>(requestPath(requestId), { ...record, consumedAt: now });
     if (decision === "deny") return redirectWith(record.redirectUri, { error: "access_denied" }, record.state);
     const code = secret();
@@ -495,6 +503,7 @@ export async function decideConsent(deps: StudioServerDeps, requestId: string, a
       scope: record.scope,
       expiresAt: now + CODE_TTL_MS,
       consumedAt: null,
+      ...(record.databaseUid === undefined ? {} : { databaseUid: record.databaseUid }),
       ...(proofSession === undefined ? {} : { proofSession }),
     });
     return redirectWith(record.redirectUri, { code }, record.state);
@@ -525,10 +534,11 @@ function tokenBody(tokens: IssuedTokens, scope: string): TokenResponseBody {
 }
 
 /** Writes one access and one refresh token. Their records hold digests only. Call it after every read in the transaction. */
-function issueTokens(tx: StateTransaction, input: { readonly grantId: string; readonly clientId: string; readonly accountId: string; readonly now: number }): IssuedTokens {
+function issueTokens(tx: StateTransaction, input: { readonly grantId: string; readonly clientId: string; readonly accountId: string; readonly now: number; readonly databaseUid?: string }): IssuedTokens {
   const access = secret();
   const refresh = secret();
-  const base = { format: "studio-agent-token-v1" as const, grantId: input.grantId, clientId: input.clientId, accountId: input.accountId, rotatedAt: null };
+  const base = { format: "studio-agent-token-v1" as const, grantId: input.grantId, clientId: input.clientId, accountId: input.accountId, rotatedAt: null,
+    ...(input.databaseUid === undefined ? {} : { databaseUid: input.databaseUid }) };
   tx.create<TokenRecord>(tokenPath(access), { ...base, kind: "access", expiresAt: input.now + ACCESS_TOKEN_TTL_MS });
   tx.create<TokenRecord>(tokenPath(refresh), { ...base, kind: "refresh", expiresAt: input.now + REFRESH_TOKEN_TTL_MS });
   return { access, refresh };
@@ -545,11 +555,10 @@ async function exchangeCode(deps: StudioServerDeps, form: URLSearchParams): Prom
     const client = liveClient(await tx.get<AgentClientRecord>(clientPath(clientId)), now);
     const record = await tx.get<CodeRecord>(codePath(code));
     if (client === null) return refused("invalid_client");
-    if (record === null || record.clientId !== clientId || record.redirectUri !== redirectUri || record.consumedAt !== null || now >= record.expiresAt) {
-      return refused("invalid_grant");
-    }
+    if (record === null || record.clientId !== clientId || record.redirectUri !== redirectUri || record.consumedAt !== null || now >= record.expiresAt
+      || !authDatabaseUidMatches(deps.databaseUid, record.databaseUid)) return refused("invalid_grant");
     const index = await tx.get<GrantIndexRecord>(grantIndexPath(record.accountId));
-    const parentLive = await parentSessionLive(tx, record.proofSession, record.accountId, now, deps.proof);
+    const parentLive = await parentSessionLive(tx, record.proofSession, record.accountId, now, deps.proof, deps.databaseUid);
     // The presentation spends the code whatever its verifier says, so a guessed verifier gets one try per code.
     tx.set<CodeRecord>(codePath(code), { ...record, consumedAt: now });
     if (!parentLive) return refused("invalid_grant");
@@ -563,6 +572,7 @@ async function exchangeCode(deps: StudioServerDeps, form: URLSearchParams): Prom
       accountId: record.accountId,
       scope: record.scope,
       createdAt: now,
+      ...(record.databaseUid === undefined ? {} : { databaseUid: record.databaseUid }),
       ...(record.proofSession === undefined ? {} : { proofSession: record.proofSession }),
       revokedAt: null,
     });
@@ -570,7 +580,7 @@ async function exchangeCode(deps: StudioServerDeps, form: URLSearchParams): Prom
       format: "studio-agent-grant-index-v1",
       grantIds: [...(index?.grantIds ?? []), grantId],
     });
-    return { ok: true, tokens: issueTokens(tx, { grantId, clientId, accountId: record.accountId, now }), scope: record.scope };
+    return { ok: true, tokens: issueTokens(tx, { grantId, clientId, accountId: record.accountId, now, ...(record.databaseUid === undefined ? {} : { databaseUid: record.databaseUid }) }), scope: record.scope };
   });
   if (!outcome.ok) throw new OAuthRefused(outcome.error);
   return tokenBody(outcome.tokens, outcome.scope);
@@ -583,10 +593,12 @@ async function refreshTokens(deps: StudioServerDeps, form: URLSearchParams): Pro
   const now = deps.clock.now();
   const outcome = await deps.db.transaction(async (tx): Promise<TokenOutcome> => {
     const record = await tx.get<TokenRecord>(tokenPath(token));
+    if (record !== null && !authDatabaseUidMatches(deps.databaseUid, record.databaseUid)) return refused("invalid_grant");
     if (record !== null && record.kind === "refresh" && record.clientId === clientId && record.rotatedAt !== null) {
       // Reuse of a spent refresh token means the family leaked: the grant is revoked with its access and refresh tokens (SR1-SERVER-002).
       const reused = await tx.get<AgentGrantRecord>(grantPath(record.grantId));
-      if (reused !== null && reused.revokedAt === null) tx.set<AgentGrantRecord>(grantPath(record.grantId), { ...reused, revokedAt: now });
+      if (reused !== null && reused.revokedAt === null && reused.accountId === record.accountId && reused.clientId === clientId
+        && authDatabaseUidMatches(deps.databaseUid, reused.databaseUid)) tx.set<AgentGrantRecord>(grantPath(record.grantId), { ...reused, revokedAt: now });
       return refused("invalid_grant");
     }
     // A client past its registration expiry cannot refresh, as it cannot authorize or exchange a code (N3).
@@ -595,12 +607,14 @@ async function refreshTokens(deps: StudioServerDeps, form: URLSearchParams): Pro
       return refused("invalid_grant");
     }
     const grant = await tx.get<AgentGrantRecord>(grantPath(record.grantId));
-    if (grant === null || grant.revokedAt !== null) return refused("invalid_grant");
+    if (grant === null || grant.revokedAt !== null || grant.accountId !== record.accountId || grant.clientId !== clientId
+      || !authDatabaseUidMatches(deps.databaseUid, grant.databaseUid)) return refused("invalid_grant");
     if (scope !== null && scope !== "" && scope !== grant.scope) return refused("invalid_scope");
-    if (!(await parentSessionLive(tx, grant.proofSession, grant.accountId, now, deps.proof))) return refused("invalid_grant");
+    if (!(await parentSessionLive(tx, grant.proofSession, grant.accountId, now, deps.proof, deps.databaseUid))) return refused("invalid_grant");
     // Rotation: the presented refresh token is spent, and the new pair replaces it.
     tx.set<TokenRecord>(tokenPath(token), { ...record, rotatedAt: now });
-    return { ok: true, tokens: issueTokens(tx, { grantId: record.grantId, clientId, accountId: record.accountId, now }), scope: grant.scope };
+    return { ok: true, tokens: issueTokens(tx, { grantId: record.grantId, clientId, accountId: record.accountId, now,
+      ...(record.databaseUid === undefined ? {} : { databaseUid: record.databaseUid }) }), scope: grant.scope };
   });
   if (!outcome.ok) throw new OAuthRefused(outcome.error);
   return tokenBody(outcome.tokens, outcome.scope);
@@ -624,9 +638,10 @@ export async function revokeToken(deps: StudioServerDeps, form: URLSearchParams)
   const now = deps.clock.now();
   await deps.db.transaction(async (tx) => {
     const record = await tx.get<TokenRecord>(tokenPath(token));
-    if (record === null || record.clientId !== clientId) return;
+    if (record === null || record.clientId !== clientId || !authDatabaseUidMatches(deps.databaseUid, record.databaseUid)) return;
     const grant = await tx.get<AgentGrantRecord>(grantPath(record.grantId));
-    if (grant === null || grant.revokedAt !== null) return;
+    if (grant === null || grant.revokedAt !== null || grant.clientId !== clientId || grant.accountId !== record.accountId
+      || !authDatabaseUidMatches(deps.databaseUid, grant.databaseUid)) return;
     tx.set<AgentGrantRecord>(grantPath(record.grantId), { ...grant, revokedAt: now });
   });
 }
@@ -639,6 +654,7 @@ export interface AgentAccess {
   readonly grantId: string;
   readonly scope: string;
   readonly expiresAt: number;
+  readonly databaseUid?: string;
 }
 
 export class AgentAccessLost extends Error {
@@ -648,24 +664,25 @@ export class AgentAccessLost extends Error {
   }
 }
 
-async function agentAccessFrom(reader: Pick<StateTransaction, "get">, token: string, now: number, proof: AgentProofGate): Promise<AgentAccess | null> {
+async function agentAccessFrom(reader: Pick<StateTransaction, "get">, token: string, now: number, proof: AgentProofGate, databaseUid: string | undefined): Promise<AgentAccess | null> {
   const record = await reader.get<TokenRecord>(tokenPath(token));
-  if (record === null || record.kind !== "access" || now >= record.expiresAt) return null;
+  if (record === null || record.kind !== "access" || now >= record.expiresAt || !authDatabaseUidMatches(databaseUid, record.databaseUid)) return null;
   const grant = await reader.get<AgentGrantRecord>(grantPath(record.grantId));
   if (grant === null || grant.revokedAt !== null || grant.grantId !== record.grantId ||
-      grant.accountId !== record.accountId || grant.clientId !== record.clientId) return null;
-  if (!(await parentSessionLive(reader, grant.proofSession, grant.accountId, now, proof))) return null;
-  return { token, accountId: record.accountId, clientId: record.clientId, grantId: record.grantId, scope: grant.scope, expiresAt: record.expiresAt };
+      grant.accountId !== record.accountId || grant.clientId !== record.clientId || !authDatabaseUidMatches(databaseUid, grant.databaseUid)) return null;
+  if (!(await parentSessionLive(reader, grant.proofSession, grant.accountId, now, proof, databaseUid))) return null;
+  return { token, accountId: record.accountId, clientId: record.clientId, grantId: record.grantId, scope: grant.scope, expiresAt: record.expiresAt,
+    ...(databaseUid === undefined ? {} : { databaseUid }) };
 }
 
 /** The access token's grant when the token is live: unexpired, an access token, its grant not revoked and, for a proof grant, its parent session live. Otherwise null. */
 export async function verifyAccessToken(deps: StudioServerDeps, token: string): Promise<AgentAccess | null> {
-  return agentAccessFrom(deps.db, token, deps.clock.now(), deps.proof);
+  return agentAccessFrom(deps.db, token, deps.clock.now(), deps.proof, deps.databaseUid);
 }
 
 /** Recheck the authenticated token through the transaction that protects its operation. `proof` is the studio's proof configuration; without it a proof-derived grant fails closed. */
 export async function assertAgentAccessCurrent(reader: Pick<StateTransaction, "get">, agent: AgentAccess, now: number, proof?: AgentProofGate): Promise<void> {
-  const current = await agentAccessFrom(reader, agent.token, now, proof);
+  const current = await agentAccessFrom(reader, agent.token, now, proof, agent.databaseUid);
   if (current === null || current.accountId !== agent.accountId || current.clientId !== agent.clientId ||
       current.grantId !== agent.grantId || current.scope !== agent.scope || current.expiresAt !== agent.expiresAt) {
     throw new AgentAccessLost();

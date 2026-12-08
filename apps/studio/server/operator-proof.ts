@@ -256,7 +256,8 @@ async function issue(ctx: StudioContext, armed: ArmedProof, now: number): Promis
     tx.create<StoredPasskeyCredential>(credentialPath, stored);
     if (identity !== null) tx.set<StoredPasskeySummary>(passkeySummaryPath(accountId), { format: "studio-passkey-summary-v1", active, complete: summary?.complete ?? false });
     tx.set<OperatorPasskeyIndex>(operatorIndexPath(accountId), { format: INDEX_FORMAT, credentialIds: [passkey.credentialId] });
-    const session: StudioSessionRecord = { format: "studio-session-v1", accountId, email: armed.email, origin: "operator", createdAt: now, expiresAt };
+    const session: StudioSessionRecord = { format: "studio-session-v1", accountId, email: armed.email, origin: "operator", createdAt: now, expiresAt,
+      ...(ctx.deps.databaseUid === undefined ? {} : { databaseUid: ctx.deps.databaseUid }) };
     tx.create<StudioSessionRecord>(sessionPath(sessionToken), session);
     tx.set<OperatorSessionsIndex>(operatorSessionsPath(accountId), { format: SESSIONS_FORMAT, sessionDigests: [digestOf(sessionToken)] });
     const event: OperatorEventRecord = {

@@ -68,6 +68,21 @@ async function expectEnded(port: number, tokens: { readonly access: string; read
 }
 
 describe("an agent connected from the proof session ends with it (SR1-PROOF-OAUTH)", () => {
+  test("a proof session and its grant cannot be used from a restored database", async () => {
+    const clock = manualClock(START);
+    const db = new MemoryStateDatabase();
+    const deps = { ...depsOver(db, clock, true), databaseUid: "11111111-1111-4111-8111-111111111111" };
+    await withServer(deps, [], async (port) => {
+      const operator = await mint(port, deps);
+      const tokens = await connectAgent(port, deps, operator, await registeredClient(port), verifierOf());
+      expect((await mcp(port, tokens.access)).status).toBe(200);
+      const restoredDb = MemoryStateDatabase.fromDocuments(db.exportDocuments());
+      const restored = { ...depsOver(restoredDb, clock, true), databaseUid: "22222222-2222-4222-8222-222222222222" };
+      await withServer(restored, [], async (restoredPort) => expectEnded(restoredPort, tokens));
+      expect((await mcp(port, tokens.access)).status).toBe(200);
+    });
+  });
+
   test("the agent works while its session is live, and ends at /mcp and at refresh when the session is signed out", async () => {
     const clock = manualClock(START);
     const deps = depsOver(new MemoryStateDatabase(), clock, true);

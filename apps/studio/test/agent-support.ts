@@ -91,7 +91,8 @@ export async function signIn(deps: StudioServerDeps, accountId: string, options:
     if (account === null) writeIdentity(tx, address, accountId, deps.clock.now());
     // An account a test wrote by hand has no identity record; the address must still map back to it (the one admission rule).
     else if ((await readIdentity(tx, address)) === null) tx.create<StudioIdentityRecord>(identityPath(address), { format: "studio-identity-v1", accountId, email: address, createdAt: deps.clock.now() });
-    return { token: openSession(tx, { accountId, email: address, origin: "email_code", now: deps.clock.now(), fresh: true }), email: address };
+    return { token: openSession(tx, { accountId, email: address, origin: "email_code", now: deps.clock.now(), fresh: true,
+      ...(deps.databaseUid === undefined ? {} : { databaseUid: deps.databaseUid }) }), email: address };
   });
   // The test config is a plain array built by readStudioConfig; this is the one place a test adds an owner to it.
   const owners: string[] = deps.config.accounts as string[];

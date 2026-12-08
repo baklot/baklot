@@ -5,6 +5,7 @@
 import { createPublicKey } from "node:crypto";
 import { isIP } from "node:net";
 import type { StudioPricing } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { validAuthDatabaseUid } from "./auth-database-uid.ts";
 
 export interface StudioConfig {
   /** The origin the browser sees, for example https://studio.example or http://localhost:8080. */
@@ -69,6 +70,8 @@ export interface DeployedJobEnvironment {
   readonly config: StudioConfig;
   readonly gcpProject: string;
   readonly firestoreDatabase: string;
+  /** Firestore's system-generated database UID. Private deployment supplies it during the admission rollout. */
+  readonly databaseUid?: string;
   /** The Secret Manager version of the 32-byte vault master (L68). */
   readonly vaultMasterSecret: string;
   readonly mail?: StudioMailEnvironment;
@@ -147,6 +150,8 @@ export function readDeployedJobConfig(env: Env): DeployedJobEnvironment {
   if (!GCP_PROJECT.test(gcpProject)) throw new Error("STUDIO_GCP_PROJECT must be a Google Cloud project id");
   const firestoreDatabase = required(env, "STUDIO_FIRESTORE_DATABASE");
   if (!FIRESTORE_DATABASE.test(firestoreDatabase)) throw new Error("STUDIO_FIRESTORE_DATABASE must be a Firestore database id");
+  const databaseUid = optional(env, "STUDIO_FIRESTORE_DATABASE_UID");
+  if (databaseUid !== undefined && !validAuthDatabaseUid(databaseUid)) throw new Error("STUDIO_FIRESTORE_DATABASE_UID must be a Firestore database UID");
   const vaultMasterSecret = parseSecretVersion(required(env, "STUDIO_VAULT_MASTER_SECRET"), "STUDIO_VAULT_MASTER_SECRET");
   const sourceRevision = parseRevision(required(env, "STUDIO_SOURCE_REVISION"), "STUDIO_SOURCE_REVISION");
   if (env["RESEND_API_KEY"] !== undefined) {
@@ -249,6 +254,7 @@ export function readDeployedJobConfig(env: Env): DeployedJobEnvironment {
     },
     gcpProject,
     firestoreDatabase,
+    ...(databaseUid === undefined ? {} : { databaseUid }),
     vaultMasterSecret,
     ...(mail === undefined ? {} : { mail }),
     ...(proof === undefined ? {} : { proof }),

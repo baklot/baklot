@@ -123,6 +123,7 @@ export class ReadHookDb implements StateDatabase {
 
 export interface HarnessOptions {
   readonly origin?: string;
+  readonly databaseUid?: string;
   readonly accounts?: readonly string[];
   readonly trustedProxies?: readonly string[];
   /** False turns mail off (neither STUDIO_MAIL_FROM nor its key). */
@@ -173,6 +174,7 @@ export async function startHarness(options: HarnessOptions = {}): Promise<SignIn
   const deps = testDeps({
     config,
     db: store.db,
+    ...(options.databaseUid === undefined ? {} : { databaseUid: options.databaseUid }),
     clock,
     vendorFetch: guard.fetch,
     ...(options.mail === false ? {} : { mail: { from: MAIL_FROM, apiKey: MAIL_KEY } }),

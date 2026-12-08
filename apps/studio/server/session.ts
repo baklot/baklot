@@ -1,6 +1,7 @@
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingHttpHeaders } from "node:http";
 import type { StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { authDatabaseUidMatches } from "./auth-database-uid.ts";
 import type { StudioConfig } from "./config.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { HttpError, type SetCookieOptions, type StudioContext } from "./http.ts";
@@ -33,6 +34,7 @@ export interface StudioSessionRecord {
   readonly origin: SessionOrigin;
   readonly createdAt: number;
   readonly expiresAt: number;
+  readonly databaseUid?: string;
   readonly freshUntil?: number;
 }
 
@@ -89,7 +91,7 @@ export function sessionTokenOf(headers: IncomingHttpHeaders, cookieName: string)
 /** Creates a session inside the caller's transaction and returns its token, which the caller sets as the cookie. */
 export function openSession(
   tx: StateTransaction,
-  input: { readonly accountId: string; readonly email: string; readonly origin: SessionOrigin; readonly now: number; readonly fresh: boolean },
+  input: { readonly accountId: string; readonly email: string; readonly origin: SessionOrigin; readonly now: number; readonly fresh: boolean; readonly databaseUid?: string },
 ): string {
   const token = randomBytes(32).toString("hex");
   const record: StudioSessionRecord = {
@@ -99,6 +101,7 @@ export function openSession(
     origin: input.origin,
     createdAt: input.now,
     expiresAt: sessionExpiryFor(input.origin, input.now),
+    ...(input.databaseUid === undefined ? {} : { databaseUid: input.databaseUid }),
     ...(input.fresh ? { freshUntil: input.now + FRESH_WINDOW_MS } : {}),
   };
   tx.create<StudioSessionRecord>(sessionPath(token), record);
@@ -166,6 +169,7 @@ type Evaluation =
 async function evaluate(deps: StudioServerDeps, reader: Pick<StateTransaction, "get">, token: string, readNow: () => number): Promise<Evaluation> {
   const record = await reader.get<StudioSessionRecord | RevokedSessionRecord>(sessionPath(token));
   if (record === null || !("accountId" in record) || readNow() >= record.expiresAt) return { kind: "dead" };
+  if (!authDatabaseUidMatches(deps.databaseUid, record.databaseUid)) return { kind: "dead" };
   const account = await reader.get<StudioAccountRecord>(accountPath(record.accountId));
   const operator = record.origin === "operator";
   let proofAccount = false;

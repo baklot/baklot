@@ -5,6 +5,7 @@ import {
   type AuthenticationResponseJSON,
   type PublicKeyCredentialRequestOptionsJSON,
 } from "@simplewebauthn/server";
+import { validAuthDatabaseUid } from "./auth-database-uid.ts";
 import type { StudioServerDeps } from "./deps.ts";
 import { accountPath, normalizeEmail, type StudioAccountRecord } from "./identity.ts";
 import { PASSKEY_CHALLENGE_LIFETIME_MS, passkeyCredentialPath, relyingPartyOf, type PasskeyRelyingParty, type StoredPasskeyCredential } from "./passkeys.ts";
@@ -65,7 +66,12 @@ interface ParsedSignIn {
 }
 
 function challengeKey(deps: StudioServerDeps): Buffer {
-  return createHmac("sha256", deps.vaultMaster).update(KEY_PURPOSE).digest();
+  const key = createHmac("sha256", deps.vaultMaster).update(KEY_PURPOSE);
+  if (deps.databaseUid !== undefined) {
+    if (!validAuthDatabaseUid(deps.databaseUid)) throw new Error("invalid authentication database UID");
+    key.update("\0").update(deps.databaseUid);
+  }
+  return key.digest();
 }
 
 function macOf(key: Buffer, payload: Buffer): Buffer {
@@ -229,7 +235,7 @@ export async function verifyPasskeySignIn(deps: StudioServerDeps, body: unknown,
     if (liveUntil === null) return { kind: "refused" };
     tx.set<StoredPasskeyCredential>(credentialPath, { ...stored, counter: newCounter });
     tx.create<UsedChallengeRecord>(marker, { format: MARKER_FORMAT, accountId: parsed.accountId, usedAt: at, expiresAt: liveUntil });
-    const token = openSession(tx, { accountId: parsed.accountId, email, origin: "passkey", now: at, fresh: true });
+    const token = openSession(tx, { accountId: parsed.accountId, email, origin: "passkey", now: at, fresh: true, ...(deps.databaseUid === undefined ? {} : { databaseUid: deps.databaseUid }) });
     return { kind: "signed_in", accountId: parsed.accountId, token, expiresAt: sessionExpiryFor("passkey", at) };
   });
 }

@@ -72,6 +72,24 @@ async function deployedWith(env: Env, secrets: FakeSecrets, firestore: FakeFires
 }
 
 describe("studio deployed entry", () => {
+  test("the configured auth UID must match the actual database before the store or secrets open", async () => {
+    const uid = "11111111-1111-4111-8111-111111111111";
+    const env = deployedEnv({ PORT: String(await freePort()), STUDIO_BUNDLE_DIR: await BUNDLE, STUDIO_FIRESTORE_DATABASE_UID: uid });
+    const secrets = fakeSecrets({ [MASTER]: MASTER_BYTES });
+    const firestore = fakeFirestore();
+    await expect(startDeployedStudio(env, {
+      openDatabase: firestore.openDatabase, secrets,
+      readDatabaseUid: async () => "22222222-2222-4222-8222-222222222222",
+    })).rejects.toThrow("STUDIO_FIRESTORE_DATABASE_UID does not match");
+    expect(firestore.opened).toEqual([]);
+    expect(secrets.accessed).toEqual([]);
+    await expect(startDeployedStudio(env, { openDatabase: firestore.openDatabase, secrets })).rejects.toThrow("STUDIO_FIRESTORE_DATABASE_UID does not match");
+    const studio = await startDeployedStudio(env, { openDatabase: firestore.openDatabase, secrets, readDatabaseUid: async () => uid });
+    try { expect(studio.deps.databaseUid).toBe(uid); }
+    finally { await studio.close(); }
+    expect(() => readDeployedConfig({ ...env, STUDIO_FIRESTORE_DATABASE_UID: "invalid" })).toThrow("STUDIO_FIRESTORE_DATABASE_UID");
+  });
+
   test("builds provider I/O only for configured media and broker, without a network call", async () => {
     let fetches = 0;
     const env = deployedEnv({

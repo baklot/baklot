@@ -1,5 +1,6 @@
 import { randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { studioInvitationAdmitsFrom } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
+import { authDatabaseUidMatches } from "./auth-database-uid.ts";
 import type { StudioMail, StudioServerDeps } from "./deps.ts";
 import { createResendSender, ResendRefusal } from "./mail.ts";
 import { accountPath, digestOf, mintAccountId, normalizeEmail, proofAddress, proofIdentityReserved, readIdentity, type StudioAccountRecord, writeIdentity } from "./identity.ts";
@@ -26,6 +27,7 @@ export interface StudioEmailCodeRecord {
   readonly hash: string;
   readonly expiresAt: number;
   readonly attempts: number;
+  readonly databaseUid?: string;
   readonly consumedAt?: number;
 }
 
@@ -194,7 +196,8 @@ function logLine(event: string, fields: Readonly<Record<string, string>>): void 
 async function issueCode(deps: StudioServerDeps, mail: StudioMail, email: string, now: number, invited: boolean): Promise<void> {
   const code = generateCode();
   const salt = randomBytes(16).toString("hex");
-  const record: StudioEmailCodeRecord = { salt, hash: codeHash(salt, email, code), expiresAt: now + CODE_TTL_MS, attempts: 0 };
+  const record: StudioEmailCodeRecord = { salt, hash: codeHash(salt, email, code), expiresAt: now + CODE_TTL_MS, attempts: 0,
+    ...(deps.databaseUid === undefined ? {} : { databaseUid: deps.databaseUid }) };
   const issued = await deps.db.transaction(async (tx) => {
     // SR1-PROOF-HUMAN-LOGIN: an identity that names a marked account is reserved whether or not the switch is on, so no code
     // is issued for it after the switch is turned off. The caller answers as it does for every address that gets no code.
@@ -266,7 +269,8 @@ export async function verifySignInCode(deps: StudioServerDeps, rawEmail: string,
   return deps.db.transaction(async (tx): Promise<VerifyOutcome> => {
     const record = await tx.get<StudioEmailCodeRecord>(codePath(email));
 
-    const usable = record !== null && record.consumedAt === undefined && record.attempts < MAX_ATTEMPTS && now < record.expiresAt;
+    const usable = record !== null && record.consumedAt === undefined && record.attempts < MAX_ATTEMPTS && now < record.expiresAt
+      && authDatabaseUidMatches(deps.databaseUid, record.databaseUid);
     if (record === null || !usable) {
       // One record write, as a wrong code makes, so a missing record and a listed one take the same store path (SR1-SERVER-006).
       const next = record ?? decoyRecord(now);
@@ -290,7 +294,7 @@ export async function verifySignInCode(deps: StudioServerDeps, rawEmail: string,
     tx.set<StudioEmailCodeRecord>(codePath(email), { ...record, consumedAt: now });
     const accountId = existing ?? mintAccountId();
     if (existing === null) writeIdentity(tx, email, accountId, now);
-    const token = openSession(tx, { accountId, email, origin: "email_code", now, fresh: true });
+    const token = openSession(tx, { accountId, email, origin: "email_code", now, fresh: true, ...(deps.databaseUid === undefined ? {} : { databaseUid: deps.databaseUid }) });
     return { kind: "signed_in", accountId, token, expiresAt: sessionExpiryFor("email_code", now) };
   });
 }
