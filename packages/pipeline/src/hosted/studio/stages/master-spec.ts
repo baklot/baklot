@@ -27,7 +27,7 @@ export const stage: StudioStageModule = {
     ["Loudness range", `No more than ${spec.loudness.maxLoudnessRangeLu} LU`],
    ];
    const rows: [string, string][] = spec.kind === "picture"
-    ? [["Picture", `${spec.raster.width} by ${spec.raster.height}, ${spec.fps} frames a second, H.264`], ["Sound", "AAC, 48 kHz, stereo"], ...loudness, ["Captions", spec.captionFormat === "webvtt" ? "A WebVTT file beside the picture" : "None"]]
+    ? [["Picture", `${spec.raster.width} by ${spec.raster.height}, ${spec.fps} frames a second, H.264`], ["Sound", `AAC, 48 kHz, ${spec.audio.channels === 1 ? "mono" : "stereo"}`], ...loudness, ["Captions", spec.captionFormat === "webvtt" ? "A WebVTT file beside the picture" : "None"]]
     : [["Sound", `${{ m4a: "AAC in M4A", mp3: "MP3", wav: "WAV, 24-bit" }[spec.container]}, ${spec.sampleRate / 1000} kHz, ${spec.channels === 1 ? "mono" : "stereo"}`], ...loudness, ["Transcript", spec.transcript === "webvtt" ? "A WebVTT file" : "None"], ["Chapters", spec.chapters === "podcast-json" ? "A podcast chapters file" : "None"]];
    blocks.push({ type: "rows", rows });
   });

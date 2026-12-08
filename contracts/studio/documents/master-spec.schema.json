@@ -20,7 +20,7 @@
           "type": "object",
           "additionalProperties": false,
           "required": ["codec", "sampleRate", "channels"],
-          "properties": { "codec": { "const": "aac" }, "sampleRate": { "const": 48000 }, "channels": { "const": 2 } }
+          "properties": { "codec": { "const": "aac" }, "sampleRate": { "const": 48000 }, "channels": { "enum": [1, 2] } }
         },
         "captionFormat": { "enum": ["webvtt", "none"] },
         "loudness": { "$ref": "https://backlot.local/contracts/studio/documents/mix.schema.json#/$defs/loudnessExpectation" }

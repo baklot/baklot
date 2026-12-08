@@ -4,7 +4,7 @@ import { validateWithZod, type StudioValidationResult } from "../validation.ts";
 import { loudnessExpectationSchema } from "./mix.ts";
 
 /** The sha256 of contracts/studio/documents/master-spec.schema.json. The mirror agreement test checks this pin. */
-export const MASTER_SPEC_SCHEMA_SHA256 = "a2154af42d9829ffe009a0344d3c8b68465ee7cc6f0366a5aedb42dc095708c1";
+export const MASTER_SPEC_SCHEMA_SHA256 = "fabd182be9931f7c453bcce46fcb48f84e9acf7a05bd5f3092df37bbbf00a23f";
 
 const common = {
   schemaVersion: z.literal(1),
@@ -20,7 +20,7 @@ const pictureSchema = z.object({
   colour: z.literal("bt709"),
   raster: resolutionSchema,
   fps: positiveIntegerSchema,
-  audio: z.object({ codec: z.literal("aac"), sampleRate: z.literal(48000), channels: z.literal(2) }).strict(),
+  audio: z.object({ codec: z.literal("aac"), sampleRate: z.literal(48000), channels: z.union([z.literal(1), z.literal(2)]) }).strict(),
   captionFormat: z.enum(["webvtt", "none"]),
 }).strict();
 

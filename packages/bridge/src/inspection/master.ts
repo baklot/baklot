@@ -28,7 +28,7 @@ export function masterOutputPath(source: string, request: MasterRequest): string
 /** Runs inside the decoder after the source digest has been verified. */
 export async function runMaster(path: string, request: MasterRequest, runCommand: typeof runToolCommand = runToolCommand): Promise<MasterOutcome> {
  const m = request?.master;
- if (!m || !/^sha256:[0-9a-f]{64}$/.test(request.sourceDigest) || !Number.isSafeInteger(m.programFrames) || m.programFrames < 1 || !m.loudness || !Number.isFinite(m.loudness.targetLufs) || !Number.isFinite(m.loudness.toleranceLu) || m.loudness.toleranceLu < 0 || !Number.isFinite(m.loudness.maxTruePeakDbfs) || (m.loudness.maxLoudnessRangeLu !== null && (!Number.isFinite(m.loudness.maxLoudnessRangeLu) || m.loudness.maxLoudnessRangeLu < 0)) || !Number.isSafeInteger(m.sampleRate) || m.sampleRate < 1 || !Number.isSafeInteger(m.channels) || m.channels < 1 || !["picture", "sound"].includes(m.kind)) throw new MasterError("source_unreadable", "Invalid master request");
+ if (!m || !/^sha256:[0-9a-f]{64}$/.test(request.sourceDigest) || !Number.isSafeInteger(m.programFrames) || m.programFrames < 1 || !m.loudness || !Number.isFinite(m.loudness.targetLufs) || !Number.isFinite(m.loudness.toleranceLu) || m.loudness.toleranceLu < 0 || !Number.isFinite(m.loudness.maxTruePeakDbfs) || (m.loudness.maxLoudnessRangeLu !== null && (!Number.isFinite(m.loudness.maxLoudnessRangeLu) || m.loudness.maxLoudnessRangeLu < 0)) || !Number.isSafeInteger(m.sampleRate) || m.sampleRate < 1 || !Number.isSafeInteger(m.channels) || m.channels < 1 || (m.kind === "picture" && m.channels > 2) || !["picture", "sound"].includes(m.kind)) throw new MasterError("source_unreadable", "Invalid master request");
  if (m.programFrames > 216000) throw new MasterError("too_long", "Program exceeds frame limit");
  const info = await stat(path).catch(() => null);
  if (!info?.isFile() || info.size < 1) throw new MasterError("source_unreadable", "Program is missing");
@@ -127,14 +127,16 @@ export async function runMaster(path: string, request: MasterRequest, runCommand
   if (m.width * source.facts.height !== m.height * source.facts.width) throw new MasterError("aspect_differs", "Its shape differs from the deliverable's. Change the deliverable instead.");
   if (m.fps !== source.facts.fps) throw new MasterError("rate_differs", `It asks for ${words(m.fps)} frames a second; the finished program runs at ${words(source.facts.fps)}.`);
  }
- const sameSize = m.kind === "picture" && m.width === source.facts.width && m.height === source.facts.height;
- const id = m.kind === "picture" ? sameSize ? gainDb === 0 && !(source.trim !== null && source.fullTailTiming) ? "master-picture-copy" : "master-picture-video-copy" : "master-picture" : `master-sound-${m.container === "m4a" ? "aac" : m.container}`;
+ const samePicture = m.kind === "picture" && m.width === source.facts.width && m.height === source.facts.height && source.facts.videoCodec === "h264";
+ const sameAudio = source.facts.audioCodec === "aac" && source.facts.sampleRate === m.sampleRate && source.facts.channels === m.channels;
+ const id = m.kind === "picture" ? samePicture ? sameAudio && gainDb === 0 && !(source.trim !== null && source.fullTailTiming) ? "master-picture-copy" : "master-picture-video-copy" : "master-picture" : `master-sound-${m.container === "m4a" ? "aac" : m.container}`;
  if (!["master-picture", "master-picture-copy", "master-picture-video-copy", "master-sound-aac", "master-sound-mp3", "master-sound-wav"].includes(id)) throw new MasterError("format_differs", "Unsupported master format");
  const output = masterOutputPath(path, request);
  const params: Record<string, string | number> = { input: basename(path), output: basename(output) };
  if (id !== "master-picture-copy") params["gain-filter"] = `${source.trim === null ? "" : `atrim=end_sample=${source.trim},`}volume=${gainDb}dB`;
  if (id === "master-picture") params["picture-filter"] = `scale=${m.width}:${m.height}:flags=lanczos,format=yuv420p`;
- if (m.kind === "sound") { params["sample-rate"] = m.sampleRate; params.channels = m.channels; }
+ if (m.kind === "sound") params["sample-rate"] = m.sampleRate;
+ if (id !== "master-picture-copy") params.channels = m.channels;
  const encoded = await run("ffmpeg", id, params);
  const outInfo = await stat(output);
  if (!outInfo.isFile() || outInfo.size < 1 || outInfo.size > 2 * 1024 ** 3) throw new MasterError("too_long", "Invalid master output size");
