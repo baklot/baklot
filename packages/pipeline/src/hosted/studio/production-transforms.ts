@@ -27,6 +27,21 @@ import { ledgerRights } from "./production-rights.ts";
 import { runStudioRenderJob } from "./render-receipt.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { studioRightsCover } from "./rights-ledger.ts";
+import { loadStudioPack } from "./pack/load.ts";
+import { StudioPackNotLinkedError } from "./pack/api.ts";
+import { loadStudioToolRegistry, studioRenderCommandAvailable } from "./tools.ts";
+
+function transformAvailable(kind: StudioTransformKind): boolean {
+  try {
+    const registry = loadStudioToolRegistry();
+    const render = loadStudioPack().code.render;
+    return studioRenderCommandAvailable(kind === "still_frame" ? "ffmpeg/still-hold" : "ffmpeg/source-conform", registry, render)
+      && studioRenderCommandAvailable("ffprobe/streams", registry, render);
+  } catch (error) {
+    if (error instanceof StudioPackNotLinkedError) return false;
+    throw error;
+  }
+}
 
 export type StudioTransformKind = "still_frame" | "stock";
 
@@ -126,12 +141,12 @@ export async function studioTransformClosed(
   const picture = pictureOf(planned.plan, shot);
   const still_frame = !permits(shot, "still_frame") ? STUDIO_TRANSFORM_WORDS.stillNotPermitted
     : !haveStill ? STUDIO_TRANSFORM_WORDS.noApprovedStill
-      : !tools ? STUDIO_TRANSFORM_WORDS.stillToolUnavailable
+      : !tools || !transformAvailable("still_frame") ? STUDIO_TRANSFORM_WORDS.stillToolUnavailable
         : picture === null ? STUDIO_TRANSFORM_WORDS.pictureTooLarge : null;
   let stock: string | null;
   if (!permits(shot, "stock")) stock = STUDIO_TRANSFORM_WORDS.stockNotNamed;
   else if (!haveStill) stock = STUDIO_TRANSFORM_WORDS.noApprovedStill;
-  else if (!tools) stock = STUDIO_TRANSFORM_WORDS.stockToolUnavailable;
+  else if (!tools || !transformAvailable("stock")) stock = STUDIO_TRANSFORM_WORDS.stockToolUnavailable;
   else {
     const id = sourceIdOf(shot);
     const source = id === null ? undefined : state.artifacts.get(id);
@@ -175,6 +190,7 @@ export async function ownedMedia(tx: StateTransaction, address: StudioAddress, r
  */
 export const makeStudioTransformTake: StudioEscalationTransform = async (rt, address, request) => {
   if (rt.tools === undefined || rt.media === undefined) throw new StateConflict("The transform tool is unavailable.");
+  if (!transformAvailable(request.kind)) throw new StateConflict("The transform tool is unavailable.");
   const fence = await studioCommitFence(rt.db, address);
   const view = await readStudioProductionView(rt.db, address, rt.release ?? STUDIO_GATE_RELEASE());
   if (!sameStudioCommitFence(fence, await studioCommitFence(rt.db, address))) throw new StateConflict("The shot changed while it was read.");

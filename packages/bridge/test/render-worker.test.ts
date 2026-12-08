@@ -12,8 +12,11 @@ import type { ArtifactDigest } from "../../core/src/domain.ts";
 import type { ArtifactStore, StoredArtifact } from "../../core/src/ports.ts";
 import type { StudioRenderJob } from "../../core/src/studio/render-job.ts";
 import * as toolModule from "../../pipeline/src/hosted/studio/tools.ts";
-import { loadStudioToolRegistry, studioToolArgvTemplate } from "../../pipeline/src/hosted/studio/tools.ts";
-import { studioAudioSegmentGraph, studioPictureSegmentGraph } from "../../pipeline/src/hosted/studio/l-prod-graphs.ts";
+import { loadStudioToolRegistry, studioRenderCommandAvailable, studioToolArgvTemplate } from "../../pipeline/src/hosted/studio/tools.ts";
+import { studioAudioSegmentGraph, studioPictureSegmentGraph, studioSourceConformGraph, studioStillHoldGraph } from "../../pipeline/src/hosted/studio/l-prod-graphs.ts";
+import { loadStudioPack } from "../../pipeline/src/hosted/studio/pack/load.ts";
+import { measuredPicture } from "../../pipeline/src/hosted/studio/production-transforms.ts";
+import type { StudioRenderOutcome } from "../../pipeline/src/hosted/studio/agent-ports.ts";
 import { executeRenderJob, RenderRefusal, RenderTimeout, validateRenderRequest } from "../render-worker/execute.ts";
 import { createRenderServer, isRenderHttp2Stream } from "../render-worker/server.ts";
 import { writeRenderOutcome } from "../render-worker/framing.ts";
@@ -295,6 +298,39 @@ describe("render worker boundary", () => {
     const result = await executeRenderJob(job(image), Readable.from([frame(image)]), registry, () => { starts++; });
     try { expect(starts).toBe(1); expect(result.outcome.outputs[0]?.name).toBe("result.mp4"); }
     finally { await result.dispose(); }
+  });
+
+  it("admits the linked substitution commands and measures an actual held MP4", async () => {
+    const render = loadStudioPack().code.render;
+    const commands = ["ffmpeg/still-hold", "ffmpeg/source-conform", "ffprobe/streams"] as const;
+    for (const command of commands) {
+      expect(studioRenderCommandAvailable(command, registry, render)).toBe(true);
+      const { [command]: omitted, ...without } = render;
+      expect(studioRenderCommandAvailable(command, registry, without)).toBe(false);
+    }
+    expect(studioRenderCommandAvailable("ffmpeg/encode-turntable", registry, { "ffmpeg/encode-turntable": { scripts: [] } })).toBe(false);
+    const image = png();
+    const hold = job(image, { command: commands[0], params: { input: "source.png", graph: studioStillHoldGraph({ width: 16, height: 16, fps: 24, frames: 24 }), output: "hold.mp4" } });
+    const made = await executeRenderJob(hold, Readable.from([frame(image)]), registry);
+    try {
+      const output = made.files[0];
+      expect(output).toBeDefined();
+      const bytes = await readFile(output!.path);
+      const probe = job(bytes, { command: commands[2], params: { input: "made.mp4" }, inputs: [{ name: "made.mp4", digest: digest(bytes), bytes: bytes.length, mediaType: "video/mp4" }] });
+      const measured = await executeRenderJob(probe, Readable.from([frame(bytes)]), registry);
+      try {
+        expect(measuredPicture(measured.outcome as unknown as StudioRenderOutcome)).toEqual({ frames: 24, fps: 24, width: 16, height: 16 });
+      } finally { await measured.dispose(); }
+      const conform = job(bytes, { command: commands[1], params: { input: "made.mp4", graph: studioSourceConformGraph({ width: 16, height: 16, fps: 24, frames: 12, start: 0 }), output: "conformed.mp4" }, inputs: [{ name: "made.mp4", digest: digest(bytes), bytes: bytes.length, mediaType: "video/mp4" }] });
+      const cut = await executeRenderJob(conform, Readable.from([frame(bytes)]), registry);
+      try {
+        const cutBytes = await readFile(cut.files[0]!.path);
+        const cutProbe = { ...probe, inputs: [{ name: "made.mp4", digest: digest(cutBytes), bytes: cutBytes.length, mediaType: "video/mp4" }] };
+        const measuredCut = await executeRenderJob(cutProbe, Readable.from([frame(cutBytes)]), registry);
+        try { expect(measuredPicture(measuredCut.outcome as unknown as StudioRenderOutcome)).toEqual({ frames: 12, fps: 24, width: 16, height: 16 }); }
+        finally { await measuredCut.dispose(); }
+      } finally { await cut.dispose(); }
+    } finally { await made.dispose(); }
   });
 
   it("runs a declared command through the loopback service and returns its verified output", async () => {

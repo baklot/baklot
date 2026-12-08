@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { basename, isAbsolute, join, relative, sep } from "node:path";
 import { Readable } from "node:stream";
 import { isSafeStudioToolFileName, validateStudioRenderJob, type StudioRenderJob, type StudioRenderOutcome } from "../../core/src/studio/render-job.ts";
-import { loadStudioToolRegistry, studioMediaInputOptions, studioRepeatedInput, studioRepeatedInputName, type StudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
+import { loadStudioToolRegistry, studioMediaInputOptions, studioRenderCommandAvailable, studioRepeatedInput, studioRepeatedInputName, type StudioToolRegistry } from "../../pipeline/src/hosted/studio/tools.ts";
 import { FramedMediaStreamParser, type ConstituentFile } from "../src/media-framing.ts";
 import { buildToolCommand, runToolCommand, type StudioCommandInput, type StudioToolOptions } from "../src/tool-command.ts";
 import { loadStudioPack } from "../../pipeline/src/hosted/studio/pack/load.ts";
@@ -145,11 +145,8 @@ export function validateRenderRequest(value: unknown, registry: StudioToolRegist
   if (!parsed.valid) throw new RenderRefusal("invalid job");
   const job = parsed.value;
   const render = loadStudioPack().code.render;
-  if (!Object.hasOwn(render, job.command)) throw new RenderRefusal("command is unavailable on the render worker");
-  if (job.command === "ffmpeg/encode-turntable") throw new RenderRefusal("turntable encoding is internal only");
-  const command = registry.commandsById[job.command];
-  const tool = command && registry.byId[command.tool];
-  if (!command || !tool || tool.kind !== "installed" || !tool.runsOn.includes("render")) throw new RenderRefusal("command is unavailable on the render worker");
+  if (!studioRenderCommandAvailable(job.command, registry, render)) throw new RenderRefusal("command is unavailable on the render worker");
+  const command = registry.commandsById[job.command]!;
   const names = new Set<string>();
   for (const input of job.inputs) {
     if (!safeName(input.name) || names.has(input.name)) throw new RenderRefusal("invalid input name");
