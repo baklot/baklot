@@ -1,12 +1,13 @@
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type StateTransaction } from "../production-state.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { readStudioResumeHold, readStudioReviewedRelease, readStudioWorkFence, studioReleaseScope, type StudioReviewedResumeAct } from "./resume-hold.ts";
+import { readStudioResumeHold, readStudioReviewedRelease, readStudioWorkFence, studioReleaseScope, studioResumeShotAcceptanceMatches, type StudioReviewedResumeAct, type StudioResumeShotAcceptance } from "./resume-hold.ts";
 
 type Origin = { readonly authorizedEpoch?: string | null | undefined; readonly releaseHoldId?: string | undefined };
 
 /** A retained journal needs the exact token the current owner reviewed. */
-export function studioJournalEntryHeld(entry: Origin & { readonly key: string; readonly tokenId: string }, epoch: string | null, release: StudioReviewedResumeAct | null): boolean {
+export function studioJournalEntryHeld(entry: Origin & { readonly key: string; readonly tokenId: string; readonly shotAcceptanceOrigin?: StudioResumeShotAcceptance }, epoch: string | null, release: StudioReviewedResumeAct | null): boolean {
+  if (entry.shotAcceptanceOrigin !== undefined) return release === null || !studioResumeShotAcceptanceMatches(release, epoch, entry.shotAcceptanceOrigin);
   return studioReleaseScope(entry, epoch) !== null && !(release?.journal.some((item) => item.key === entry.key && item.tokenId === entry.tokenId) ?? false);
 }
 

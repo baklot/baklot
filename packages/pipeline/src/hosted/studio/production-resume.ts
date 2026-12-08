@@ -1,6 +1,7 @@
 import { operationCapFor, type OperationClassSettings } from "../../../../core/src/operation-class-settings.ts";
 import type { OperationClass } from "../../../../core/src/operation-classes.ts";
 import type { StudioAgentWorkIndex, StudioAgentWorkOpen, StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
+import { validateStudioRevision } from "../../../../core/src/studio/revision.ts";
 import { productionBudgetPath, reservationPath, stationBudgetPath, validateReservationBudgetKind, type Budget, type Reservation } from "../budget-state.ts";
 import { validateAccountedOperation } from "../operation-accounting.ts";
 import { readOperationLedger, ledgerAmounts } from "../operation-ledger.ts";
@@ -13,8 +14,10 @@ import { readAgentExecutor, type AgentExecutorChoice } from "./agent-executor.ts
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import type { StudioAgentAct, StudioAgentContinuationPreview } from "./agent-work.ts";
 import { agentWorkOpenFits, effectiveAgentExecutor, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "./agent-records.ts";
-import { studioArtifactPointerPath, studioDigest, studioHeadPath, type StudioCompileFailure, type StudioGateActionPayload, type StudioPerson, type StudioRuntime } from "./contract.ts";
+import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioHeadPath, type StudioCompileFailure, type StudioGateActionPayload, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
+import { readStudioShotAcceptance, studioShotAcceptanceDigest } from "./shot-acceptance.ts";
+import type { StudioResumeShotAcceptance } from "./resume-hold.ts";
 import { readStudioHoldFollowOn } from "./follow-on.ts";
 import { STUDIO_GATE_ACTION_KIND } from "./kind.ts";
 import { parseStudioGateActionPayload } from "./held-gates.ts";
@@ -124,6 +127,7 @@ interface ResumeSnapshot {
   readonly intent: StudioResumeIntent;
   readonly approvalReads: readonly StudioResumeApprovalRead[];
   readonly studies: readonly StudioResumeStudy[];
+  readonly shotAcceptances: readonly StudioResumeShotAcceptance[];
   readonly delivery: StudioDeliveryContinuation["entries"];
   readonly executor: AgentExecutorChoice;
   readonly agentIndex: StudioAgentWorkIndex;
@@ -572,6 +576,21 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
     if (stageBudget !== undefined && stageBudget !== null && (!validBudget(stageBudget) || stageBudget.breached || room(stageBudget) <= 0)) unavailable = true;
   }
   const approvedJournal = Object.values(journal?.entries ?? {}).map(({ key, tokenId }) => ({ key, tokenId })).sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  const shotAcceptances: StudioResumeShotAcceptance[] = [];
+  for (const entry of Object.values(journal?.entries ?? {})) {
+    if (entry.act.kind !== "version" || entry.act.stageId !== "shot-plan") continue;
+    const act = entry.act;
+    const raw = await tx.get<unknown>(studioArtifactRevisionPath(address.accountId, address.productionId, entry.act.artifactId, entry.act.revision));
+    const revision = validateStudioRevision(raw);
+    if (!revision.valid || revision.value.artifactId !== entry.act.artifactId || revision.value.revision !== entry.act.revision) { unresolved = true; continue; }
+    if (revision.value.origin !== "agent_proposal" || revision.value.proposalId === undefined) continue;
+    const accepted = await readStudioShotAcceptance(tx, address, revision.value.proposalId);
+    if (accepted === null || accepted.state !== "pending") continue;
+    if (!accepted.shotRefs.some((ref) => ref.artifactId === act.artifactId && ref.revision === act.revision && ref.digest === revision.value.digest)) { unresolved = true; continue; }
+    shotAcceptances.push({ candidateId: accepted.candidateId, callId: accepted.callId, acceptanceDigest: studioShotAcceptanceDigest(accepted), journal: { key: entry.key, tokenId: entry.tokenId } });
+  }
+  shotAcceptances.sort((a, b) => a.candidateId.localeCompare(b.candidateId));
+  if (new Set(shotAcceptances.map((item) => item.candidateId)).size !== shotAcceptances.length || new Set(shotAcceptances.map((item) => item.callId)).size !== shotAcceptances.length) unresolved = true;
   approvedAfterWork.sort((a, b) => a.actionId < b.actionId ? -1 : a.actionId > b.actionId ? 1 : 0);
   const agentWork = [...approvedAgents.values()].sort((a, b) => a.workId < b.workId ? -1 : a.workId > b.workId ? 1 : 0);
   approvalReads.sort((a, b) => a.workId < b.workId ? -1 : a.workId > b.workId ? 1 : 0);
@@ -582,7 +601,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   const estimatedManifest = {
     format: "studio-resume-act-v2", act: "resume", holdId: hold.holdId, previewDigest: `sha256:${"0".repeat(64)}`,
     at: new Date(now).toISOString(), by: { kind: "person", accountId: address.accountId }, approvedHeadroomMicros: room(budget),
-    instrumentGates, journal: approvedJournal, afterWork: approvedAfterWork, rendererWaits, agentWork, intent, approvalReads, ...(studies.length === 0 ? {} : { studies }),
+    instrumentGates, journal: approvedJournal, afterWork: approvedAfterWork, rendererWaits, agentWork, intent, approvalReads, ...(studies.length === 0 ? {} : { studies }), ...(shotAcceptances.length === 0 ? {} : { shotAcceptances }),
   };
   if (agentWork.length > STUDIO_RESUME_MANIFEST_MAX_ENTRIES || rendererWaits.length > STUDIO_RESUME_MANIFEST_MAX_ENTRIES
     || Buffer.byteLength(JSON.stringify(estimatedManifest), "utf8") > STUDIO_RESUME_MANIFEST_MAX_BYTES) unresolved = true;
@@ -622,7 +641,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   const previewDigest = studioDigest(JSON.parse(JSON.stringify({
     format: "studio-resume-preview-v1", holdId: hold.holdId, production, title, executor, settings, budget, stageBudgets,
     agentIndex, accountOpen, agentRecords, waits, waitActions, journal, afterWork, obligationActions, actions, ledger, operations, reservations, priorReleaseBalances, head, plan, items, instrumentGates, approvedJournal, approvedAfterWork, agentWork, rendererWaits, intent, approvalReads, measureInstalled: rt.measure !== undefined, reason,
-    studies, delivery: prepared.delivery.entries, deliveryEvidence: prepared.delivery.evidenceDigest,
+    studies, shotAcceptances, delivery: prepared.delivery.entries, deliveryEvidence: prepared.delivery.evidenceDigest,
     ...(deferral === null ? {} : { deferral }),
     agentEffects: prepared.agentEffects.map(({ key, projection }) => ({ key, gateOrigin: projection.gateOrigin, effects: projection.effects, evidence: projection.evidence })),
     gateEffects: prepared.gateProjection === null ? null : { gateOrigin: prepared.gateProjection.gateOrigin, effects: prepared.gateProjection.effects, evidence: prepared.gateProjection.evidence },
@@ -631,7 +650,7 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   })));
   return {
     hold, instrumentGates, journal: approvedJournal, afterWork: approvedAfterWork, agentWork, rendererWaits, intent, approvalReads, executor, agentIndex, accountOpen, agentRecords,
-    studies, delivery: prepared.delivery.entries,
+    studies, shotAcceptances, delivery: prepared.delivery.entries,
     hasMeteredWork: releasableMetered.length > 0 || continuationScopes.length > 0,
     view: {
       productionId: address.productionId, title, holdId: hold.holdId, previewDigest, items, budget: budgetView,
@@ -766,6 +785,7 @@ export async function resumeStudioProduction(rt: StudioRuntime, address: StudioA
         approvedHeadroomMicros: current.view.budget.remainingMicros, instrumentGates: current.instrumentGates,
         journal: current.journal, afterWork: current.afterWork, rendererWaits: current.rendererWaits, agentWork: current.agentWork, intent: current.intent, approvalReads: current.approvalReads,
         ...(current.studies.length === 0 ? {} : { studies: current.studies }),
+        ...(current.shotAcceptances.length === 0 ? {} : { shotAcceptances: current.shotAcceptances }),
       } as const;
       const delivery: StudioDeliveryResumeRecord | null = current.delivery.length === 0 ? null : {
         format: "studio-delivery-resume-v1", holdId: hold.holdId, previewDigest: input.previewDigest, entries: current.delivery,

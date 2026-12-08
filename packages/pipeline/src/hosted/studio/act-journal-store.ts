@@ -5,7 +5,8 @@ import { hostedProductionPath, StateConflict, type StateTransaction } from "../p
 import { assertStateMutationBudget } from "../state-values.ts";
 import type { StudioAct } from "./act.ts";
 import { studioDigest } from "./contract.ts";
-import { assertStudioWorkActive, studioReleaseScope } from "./resume-hold.ts";
+import { assertStudioWorkActive, isStudioResumeShotAcceptance, readStudioReviewedRelease, studioReleaseScope, studioResumeShotAcceptanceMatches, type StudioResumeShotAcceptance } from "./resume-hold.ts";
+import { readStudioShotAcceptance, studioShotAcceptanceDigest } from "./shot-acceptance.ts";
 import { prepareStudioOpenWork } from "./open-work-index.ts";
 
 type StudioAddress = { readonly accountId: string; readonly productionId: string };
@@ -18,6 +19,7 @@ export interface StudioJournalEntry extends StudioActToken {
   /** Producer provenance is fixed at acceptance, never at replay or claim time. */
   readonly authorizedEpoch?: string | null;
   readonly releaseHoldId?: string;
+  readonly shotAcceptanceOrigin?: StudioResumeShotAcceptance;
 }
 export interface StudioActJournal {
   readonly format: "studio-act-journal-v1";
@@ -83,11 +85,13 @@ export async function readStudioActJournal(reader: Pick<StateTransaction, "get">
     throw new StateConflict("invalid act journal");
   }
   for (const [key, entry] of Object.entries(journal.entries)) {
-    if (!entry || Object.keys(entry).some((field) => !["act", "dueAtMs", "failures", "key", "tokenId", "authorizedEpoch", "releaseHoldId"].includes(field))
+    if (!entry || Object.keys(entry).some((field) => !["act", "dueAtMs", "failures", "key", "tokenId", "authorizedEpoch", "releaseHoldId", "shotAcceptanceOrigin"].includes(field))
       || entry.key !== key || !validAct(entry.act) || studioDigest(entry.act) !== key || typeof entry.tokenId !== "string" || !uuid.test(entry.tokenId)
       || (entry.authorizedEpoch !== undefined && entry.authorizedEpoch !== null && !uuid.test(entry.authorizedEpoch))
       || (entry.releaseHoldId !== undefined && !uuid.test(entry.releaseHoldId))
       || (entry.releaseHoldId !== undefined && entry.releaseHoldId !== entry.authorizedEpoch)
+      || (entry.shotAcceptanceOrigin !== undefined && (!isStudioResumeShotAcceptance(entry.shotAcceptanceOrigin)
+        || entry.releaseHoldId === undefined || entry.act.kind !== "stage_call" || entry.act.stageId !== "shot-plan" || entry.act.callId !== entry.shotAcceptanceOrigin.callId))
       || !Number.isSafeInteger(entry.dueAtMs) || entry.dueAtMs < 0 || !Number.isSafeInteger(entry.failures) || entry.failures < 0) {
       throw new StateConflict("invalid act journal entry");
     }
@@ -96,27 +100,40 @@ export async function readStudioActJournal(reader: Pick<StateTransaction, "get">
 }
 
 /** All reads happen here, before the producer writes its authoritative acceptance. */
-export async function prepareStudioActJournal(tx: StateTransaction, address: StudioAddress, nowMs: number, expectedEpoch?: string | null, origin?: StudioJournalOrigin): Promise<PreparedStudioActJournal> {
+export async function prepareStudioActJournal(tx: StateTransaction, address: StudioAddress, nowMs: number, expectedEpoch?: string | null, origin?: StudioJournalOrigin, derived?: StudioResumeShotAcceptance): Promise<PreparedStudioActJournal> {
   if (!Number.isSafeInteger(nowMs) || nowMs < 0) throw new StateConflict("invalid act journal time");
   const [before, fence, markOpen] = await Promise.all([
     readStudioActJournal(tx, address), assertStudioWorkActive(tx, address, expectedEpoch), prepareStudioOpenWork(tx, address, nowMs),
   ]);
   if (origin !== undefined) studioReleaseScope(origin, fence.epoch);
+  if (derived !== undefined) {
+    if (origin !== undefined || fence.epoch === null) throw new StateConflict("invalid derived acceptance origin");
+    const release = await readStudioReviewedRelease(tx, address, fence.epoch);
+    const acceptance = await readStudioShotAcceptance(tx, address, derived.candidateId);
+    const source = before?.entries[derived.journal.key];
+    if (release === null || !studioResumeShotAcceptanceMatches(release, fence.epoch, derived)
+      || source?.tokenId !== derived.journal.tokenId || acceptance === null || acceptance.state !== "pending"
+      || acceptance.callId !== derived.callId || studioShotAcceptanceDigest(acceptance) !== derived.acceptanceDigest) throw new StateConflict("reviewed shot acceptance changed");
+  }
   const entries: Record<string, StudioJournalEntry> = { ...before?.entries };
   let changed = false;
   let written = false;
   return {
     append(act) {
       if (written || !validAct(act)) throw new StateConflict("invalid act journal append");
+      if (derived !== undefined && (act.kind !== "stage_call" || act.stageId !== "shot-plan" || act.callId !== derived.callId)) throw new StateConflict("invalid derived acceptance act");
       if (act.kind === "work_finished" && origin === undefined) throw new StateConflict("work completion needs its work origin");
       if (act.kind !== "work_finished" && origin !== undefined) throw new StateConflict("invalid act journal origin");
       const key = studioDigest(act);
       const existing = entries[key];
-      if (existing) return { key, tokenId: existing.tokenId };
+      if (existing) {
+        if (studioDigest(existing.shotAcceptanceOrigin ?? null) !== studioDigest(derived ?? null)) throw new StateConflict("journal origin changed");
+        return { key, tokenId: existing.tokenId };
+      }
       if (Object.keys(entries).length >= STUDIO_ACT_JOURNAL_LIMIT) throw new StateConflict("act journal full");
       const entry = {
         key, tokenId: randomUUID(), act, dueAtMs: nowMs, failures: 0,
-        ...(origin === undefined ? { authorizedEpoch: fence.epoch } : origin)
+        ...(derived !== undefined ? { authorizedEpoch: fence.epoch, releaseHoldId: fence.epoch!, shotAcceptanceOrigin: derived } : origin === undefined ? { authorizedEpoch: fence.epoch } : origin)
       } satisfies StudioJournalEntry;
       entries[key] = entry;
       changed = true;

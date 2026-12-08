@@ -10,7 +10,7 @@ import { validateShotContract, type ShotContract } from "../../../../core/src/st
 import { checkShotDesign, studioShotDesignForecast, studioShotElementOffer } from "./shot-elements.ts";
 import { loadStudioShotElementRegistry } from "./shot-element-registry.ts";
 import { studioShotCandidateQuote, type StudioShotCandidateQuote } from "./shot-plan-quote.ts";
-import { STUDIO_SHOT_ACCEPTANCE_FORMAT, studioShotAcceptancePath, studioShotAcceptanceSchema } from "./shot-acceptance.ts";
+import { readStudioShotAcceptanceReadFence, STUDIO_SHOT_ACCEPTANCE_FORMAT, studioShotAcceptancePath, studioShotAcceptanceReadFencePath, studioShotAcceptanceSchema } from "./shot-acceptance.ts";
 import { assertStudioPriceFence } from "./price-fence.ts";
 import { validateStageCall } from "../../../../core/src/studio/stage-call.ts";
 import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
@@ -333,7 +333,16 @@ async function candidateViewState(rt: StudioRuntime, address: StudioAddress, can
     if (!allowHeld) throw new StudioStageCallRefused("view_changed", "the candidate's inputs moved");
     if (!(error instanceof StateConflict) && !(error instanceof StudioStageCallRefused)) throw error;
   }
-  const matches = material?.kind === "ready" && canonicalStateJson(material.context) === canonicalStateJson(candidate.context);
+  const freshContext = material?.kind === "ready" ? material.context : null;
+  const matches = freshContext !== null && (() => {
+    if (canonicalStateJson(freshContext) === canonicalStateJson(candidate.context)) return true;
+    if (candidate.stageId !== "shot-plan" || medium !== "picture" || candidate.kind !== "made") return false;
+    const isOffer = (item: { readonly kind: string; readonly id: string }) => item.kind === "elements" && item.id === "shot-design";
+    const previous = candidate.context.items.filter(isOffer), current = freshContext.items.filter(isOffer);
+    // Only the price-bearing offer may move. Acceptance revalidates every selected element against the fresh offer and quote.
+    return previous.length === 1 && current.length === 1
+      && canonicalStateJson(candidate.context.items.filter((item) => !isOffer(item))) === canonicalStateJson(freshContext.items.filter((item) => !isOffer(item)));
+  })();
   const held = !matches;
   if (!allowHeld && held) {
     if (material?.kind === "held" && material.refusal !== undefined) {
@@ -491,6 +500,15 @@ async function assertRevisionNotesResolvedIn(reader: StudioReader, address: Stud
   assertRevisionNotesResolved(work, records);
 }
 
+/** Ordinary Shot list notes gate the same acceptance as candidate and revision notes. */
+async function assertShotPlanNotesResolved(reader: StudioReader, address: StudioAddress, state: CandidateViewState): Promise<void> {
+  if (state.candidate.stageId !== "shot-plan" || state.medium !== "picture") return;
+  const calls = await readStageCalls(reader, address, "shot-plan");
+  const records = await readStageNotes(reader, address, "shot-plan");
+  const sends = await readStageNoteSends(reader, address, "shot-plan", calls);
+  assertStageNotesCanAccept(noteStates(records.filter(({ note }) => note.target === undefined), sends));
+}
+
 /** Record the material sent to an audio candidate, including revisions whose inputs lead to a recording. */
 async function candidateLineage(rt: StudioRuntime, address: StudioAddress, state: CandidateViewState, write: CandidateWrite): Promise<StudioArtifactLineage> {
   const sent = state.medium === "audio" ? state.sent.refs : state.sent.refs.filter((ref) => /^(recording|transcript)\//.test(ref.artifactId));
@@ -503,6 +521,7 @@ async function candidateLineage(rt: StudioRuntime, address: StudioAddress, state
   if (state.viewDigest !== input.viewDigest) throw new StudioStageCallRefused("view_changed", "the candidate view moved");
   assertStageNotesCanAccept(state.notes);
   assertRevisionNotesResolved(state.work, state.notesSourceRecords);
+  await assertShotPlanNotesResolved(rt.db, address, state);
   if (state.candidate.kind !== "made") throw new StudioStageCallRefused("not_ready", "a generation request is not a document to accept");
   const source = await loadStageBindingSource(rt.db, address, rt.release);
   if (studioDigest(source.source) !== studioDigest(state.source)) throw new StudioStageCallRefused("view_changed", "the candidate's inputs moved");
@@ -538,6 +557,7 @@ async function candidateLineage(rt: StudioRuntime, address: StudioAddress, state
     if (material) {
       const quote = state.shotQuote;
       if (quote === null) throw new StudioStageCallRefused("view_changed", "the candidate quote is unavailable");
+      if (quote.hold !== undefined || quote.forecast === null || quote.offerDigest === null) throw new StudioStageCallRefused("not_ready", quote.hold?.line ?? "The shot list cannot be priced.", quote.hold?.line);
       if (typeof quote.starts?.ceilings.accept === "number" && input.confirmedStartsDigest !== quote.startsDigest) throw new StudioStageCallRefused("price_unconfirmed", "Confirm the price shown before accepting.");
       const constraints = validateConstraints(source.snapshots.find((item) => item.artifactId === "constraints")?.content);
       if (!constraints.valid || constraints.value.timebase.kind !== "picture") throw new StateConflict("picture constraints are unavailable");
@@ -545,7 +565,7 @@ async function candidateLineage(rt: StudioRuntime, address: StudioAddress, state
       const checked = [...after.artifacts.values()].filter((item) => item.type === "shot-contract").map((item) => validateShotContract(item.content));
       if (checked.some((item) => !item.valid)) throw new StudioStageCallRefused("view_changed", "a shot contract is invalid");
       const shots = checked.flatMap((item) => item.valid ? [item.value] : []).sort((a, b) => a.ordinal - b.ordinal || a.id.localeCompare(b.id));
-      shotDesign = { digest: material.digest, shots, prohibitions: constraints.value.prohibitions, fps: constraints.value.timebase.fps, forecastDigest: quote.forecast.digest, priceFence: quote.priceFence };
+      shotDesign = { digest: quote.offerDigest, shots, prohibitions: constraints.value.prohibitions, fps: constraints.value.timebase.fps, forecastDigest: quote.forecast.digest, priceFence: quote.priceFence };
       await assertShotDesignFence(rt, address, rt.db, shotDesign);
     }
   }
@@ -584,6 +604,7 @@ export async function acceptStudioAgentCandidate(rt: StudioRuntime, address: Stu
       if (prepared.shotDesign !== null) await assertShotDesignFence(rt, address, tx, prepared.shotDesign);
       await input.guard?.(tx);
       await assertRevisionNotesResolvedIn(tx, address, state.work);
+      await assertShotPlanNotesResolved(tx, address, state);
       const preparedRevisions = await Promise.all(published.map((item) => prepareStudioArtifactRevision(tx, item, new Date((rt.clock ?? Date.now)()).toISOString(), state.workEpoch)));
       await assertStudioLayerRefusalsCurrent(tx, layerFence);
       const first = preparedRevisions[0]?.record;
@@ -595,17 +616,21 @@ export async function acceptStudioAgentCandidate(rt: StudioRuntime, address: Stu
       const budget = state.shotQuote === null && typeof input.ceilingMicros === "number" ? newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros, input.pricedItems ?? []) : null;
       if (budget && await tx.get(budget.path) !== null) throw new StateConflict("candidate call budget already exists");
       const quote = state.shotQuote;
+      if (quote !== null && (quote.hold !== undefined || quote.forecast === null || quote.offerDigest === null)) throw new StudioStageCallRefused("not_ready", quote.hold?.line ?? "The shot list cannot be priced.", quote.hold?.line);
+      const priorAcceptance = quote === null ? null : await readStudioShotAcceptanceReadFence(tx, address);
+      if (priorAcceptance !== null && priorAcceptance.candidateId !== state.candidate.candidateId && priorAcceptance.state !== "obsolete" && priorAcceptance.readSlotsComplete !== true) throw new StudioStageCallRefused("not_ready", "The earlier Shot list is waiting for its confirmed checks.");
       if (quote !== null && preparedRevisions.some(({ record }) => !quote.shotRefs.some((ref) => ref.artifactId === record.artifactId && ref.revision === record.revision && ref.digest === record.digest))) throw new StudioStageCallRefused("view_changed", "the published shot list differs from the quote");
       const pending = quote === null ? null : studioShotAcceptanceSchema.parse({
         format: STUDIO_SHOT_ACCEPTANCE_FORMAT, state: "pending", productionId: address.productionId, candidateId: state.candidate.candidateId, callId: quote.callId,
         owner: input.person, authorizedEpoch: state.workEpoch, acceptedAt: new Date((rt.clock ?? Date.now)()).toISOString(), shotRefs: quote.shotRefs,
-        studies: quote.studies, studiesReady: quote.studiesReady, offerDigest: prepared.shotDesign!.digest, forecastDigest: quote.forecast.digest,
+        studies: quote.studies, studiesReady: quote.studiesReady, offerDigest: prepared.shotDesign!.digest, forecastDigest: prepared.shotDesign!.forecastDigest,
         quoteDigest: quote.digest, startsDigest: quote.startsDigest, ceilingMicros: typeof quote.starts?.ceilings.accept === "number" ? quote.starts.ceilings.accept : null,
-        items: quote.starts?.pricedWork?.accept.items ?? [],
+        items: quote.starts?.pricedWork?.accept.items ?? [], slots: quote.slots, executor: quote.executor, readSlotsComplete: false,
       });
       writePreparedStudioArtifactRevisions(tx, preparedRevisions, [
         { path: agentCandidatePath(address, state.candidate.candidateId), value: { ...state.candidate, state: "accepted" }, create: false },
         ...(pending === null ? [] : [{ path: studioShotAcceptancePath(address, state.candidate.candidateId), value: pending, create: true }]),
+        ...(pending === null ? [] : [{ path: studioShotAcceptanceReadFencePath(address), value: { format: "studio-shot-acceptance-read-fence-v1", candidateId: pending.candidateId }, create: false }]),
         ...(budget === null ? [] : [{ path: budget.path, value: budget.value, create: true }]),
       ], journal.mutationDocuments());
       journal.write();

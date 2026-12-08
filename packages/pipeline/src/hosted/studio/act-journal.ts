@@ -3,7 +3,7 @@ import { StateConflict } from "../production-state.ts";
 import { assertStateMutationBudget } from "../state-values.ts";
 import { studioDigest, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { readStudioReviewedRelease, readStudioWorkFence, studioReleaseScope } from "./resume-hold.ts";
+import { readStudioReviewedRelease, readStudioWorkFence, studioReleaseScope, studioResumeShotAcceptanceMatches } from "./resume-hold.ts";
 import { readStudioActJournal, studioActJournalPath, type StudioActJournal, type StudioActToken } from "./act-journal-store.ts";
 import { studioJournalBackoffMs } from "./journal-backoff.ts";
 import { studioJournalEntryHeld } from "./follow-on.ts";
@@ -24,7 +24,7 @@ export async function deliverStudioJournalAct(rt: StudioRuntime, address: Studio
   const release = await readStudioReviewedRelease(rt.db, address, fence.epoch);
   if (studioJournalEntryHeld(entry, fence.epoch, release)) return "held";
   const retained = studioReleaseScope(entry, fence.epoch) !== null;
-  const scope = retained && release !== null ? { release, source: { kind: "journal" as const, ...token } } : undefined;
+  const scope = retained && release !== null ? { release, source: { kind: "journal" as const, ...token, ...(entry.shotAcceptanceOrigin === undefined ? {} : { shotAcceptance: entry.shotAcceptanceOrigin }) } } : undefined;
   const now = (rt.clock ?? Date.now)();
   if (!Number.isSafeInteger(now) || now < 0) throw new StateConflict("invalid act journal time");
   if (entry.dueAtMs > now) throw new StateConflict("act journal retry not due");
@@ -66,8 +66,14 @@ export async function deliverStudioJournalAct(rt: StudioRuntime, address: Studio
     const saved = current?.entries[token.key];
     if (scope !== undefined || (held && fence.epoch !== null)) {
       const currentRelease = await readStudioReviewedRelease(tx, address, fence.epoch);
-      if (currentRelease === null || release === null || studioDigest(currentRelease) !== studioDigest(release)
-        || (scope !== undefined && !currentRelease.journal.some((item) => item.key === token.key && item.tokenId === token.tokenId))) return "stopped";
+      if (currentRelease === null || release === null || studioDigest(currentRelease) !== studioDigest(release)) return "stopped";
+      if (scope !== undefined) {
+        const origin = scope.source.shotAcceptance;
+        const named = origin === undefined
+          ? currentRelease.journal.some((item) => item.key === token.key && item.tokenId === token.tokenId)
+          : saved !== undefined && studioDigest(saved.shotAcceptanceOrigin ?? null) === studioDigest(origin) && studioResumeShotAcceptanceMatches(currentRelease, fence.epoch, origin);
+        if (!named) return "stopped";
+      }
     }
     if (!saved || saved.tokenId !== token.tokenId) return "delivered";
     if (held) {
@@ -76,7 +82,9 @@ export async function deliverStudioJournalAct(rt: StudioRuntime, address: Studio
       let tokenId: string;
       do { tokenId = randomUUID(); } while (tokenId === saved.tokenId);
       const origin = scope === undefined && fence.epoch !== null ? { authorizedEpoch: fence.epoch, releaseHoldId: fence.epoch } : {};
-      const next = { format: "studio-act-journal-v1", entries: { ...current!.entries, [token.key]: { ...saved, ...origin, tokenId, dueAtMs, failures: 0 } } } satisfies StudioActJournal;
+      const { shotAcceptanceOrigin: _derived, ...withoutDerived } = saved;
+      const base = scope?.source.shotAcceptance === undefined ? saved : withoutDerived;
+      const next = { format: "studio-act-journal-v1", entries: { ...current!.entries, [token.key]: { ...base, ...origin, tokenId, dueAtMs, failures: 0 } } } satisfies StudioActJournal;
       assertStateMutationBudget([next]);
       tx.set(studioActJournalPath(address), next);
       return "held";

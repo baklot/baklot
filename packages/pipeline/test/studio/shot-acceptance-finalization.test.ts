@@ -1,23 +1,37 @@
 import { describe, expect, test } from "bun:test";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { randomUUID } from "node:crypto";
 import candidateFixture from "../../../../contracts/studio/agent-candidate/valid-made.json";
 import workFixture from "../../../../contracts/studio/agent-work/valid-queued.json";
+import { TEST_READINESS } from "../../../../apps/studio/proof/archive-readiness-fixture.ts";
 import { studioAgentCandidateSchema, studioAgentWorkRecordSchema } from "../../../core/src/studio/agent-work.ts";
 import type { StateDatabase, StateTransaction } from "../../src/hosted/production-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { publishJsonValue } from "../../src/hosted/state-values.ts";
+import { hostedArtifactPath, hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-grants.ts";
+import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
+import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { acceptStudioAgentCandidate, readStudioAgentCandidateView } from "../../src/hosted/studio/agent-candidates.ts";
 import { assembleAgentContext } from "../../src/hosted/studio/agent-context.ts";
 import { agentCandidateHeadPath, agentCandidatePath, agentWorkPath } from "../../src/hosted/studio/agent-records.ts";
+import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
+import { ensureStudioIndexEntry, ensureStudioTitle } from "../../src/hosted/studio/commission.ts";
+import { studioChangeSendReadinessPath } from "../../src/hosted/studio/change-send-index.ts";
+import { readStudioResumeView, resumeStudioProduction } from "../../src/hosted/studio/production-resume.ts";
+import { readStudioResumeAct, STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath, studioResumeShotAcceptanceMatches } from "../../src/hosted/studio/resume-hold.ts";
+import { studioJournalEntryHeld } from "../../src/hosted/studio/follow-on.ts";
+import { runtimeWithFixedReadiness } from "./fixtures/readiness-port.ts";
+import { withSimulatedHoldWriterCutover } from "./fixtures/hold-cutover-simulation.ts";
 import { readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
 import { deliverStudioJournalAct } from "../../src/hosted/studio/act-journal.ts";
+import { assertStudioReplayScope } from "../../src/hosted/studio/after-act.ts";
 import { STUDIO_WAITING_RETRY_MS } from "../../src/hosted/studio/held-gates.ts";
 import { readStudioCallBudget, studioCallBudgetId, studioCallBudgetPath } from "../../src/hosted/studio/call-budget.ts";
 import { INTENT_UNIT, studioDigest, studioProductionScope } from "../../src/hosted/studio/contract.ts";
 import { planStudioStudies } from "../../src/hosted/studio/intent-generation.ts";
-import { enqueueStudioGateAction, recompileStudioPlan, replanStudioProduction } from "../../src/hosted/studio/controller.ts";
+import { enqueueStudioGateAction, loadStudioBindingState, recompileStudioPlan, replanStudioProduction } from "../../src/hosted/studio/controller.ts";
 import { runStudioGate } from "../../src/hosted/studio/loop.ts";
 import { enqueueStudioMediaJob } from "../../src/hosted/studio/media-jobs.ts";
 import { STUDIO_MEDIA_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
@@ -113,6 +127,12 @@ if (process.env.BAKLOT_SHOT_FINALIZER_PACK !== "1") {
  });
  test("keeps the version due until checks pass, then writes the exact call, price, request and continuation once", async () => {
   const w = await acceptedCandidate(true);
+  expect(w.pending.slots).toEqual(w.pending.studies.map((study) => {
+   const item = w.pending.items.find((item) => item.operationClass === "board-study" && item.subject === study.artifactId);
+   if (item?.maximumMicros == null) throw new Error("confirmed study price missing");
+   return { kind: "study", stageId: "storyboard", operationClass: "board-study", artifactId: study.artifactId, workDigest: study.workDigest, attemptLimit: 1, maximumMicros: item.maximumMicros };
+  }));
+  expect(w.pending.executor).toEqual({ choice: "assistant", revision: 0 });
   await noAuthority(w);
   await expect(finalizeStudioShotAcceptance(w.rt, ADDRESS, w.act, null)).rejects.toMatchObject({ name: "StudioProductionWaiting" });
   expect((await readStudioActJournal(w.db, ADDRESS))?.entries[w.accepted.token.key]?.tokenId).toBe(w.accepted.token.tokenId);
@@ -204,7 +224,7 @@ if (process.env.BAKLOT_SHOT_FINALIZER_PACK !== "1") {
   expect((await w.db.listActions(ACCOUNT, ADDRESS.productionId)).some((action) => action.kind === STUDIO_MEDIA_ACTION_KIND)).toBe(false);
  });
 
- test("a superseded shot or a changed work fingerprint cannot create a funded call", async () => {
+ test("a superseded shot or a corrupted frozen work record cannot create a funded call", async () => {
   const changedRefs = await acceptedCandidate(true);
   const other = await readStudioArtifact(changedRefs.db, { ...ADDRESS, artifactId: "shot-contract/SH03" });
   if (!other?.content || typeof other.content !== "object" || Array.isArray(other.content)) throw new Error("other shot missing");
@@ -218,7 +238,101 @@ if (process.env.BAKLOT_SHOT_FINALIZER_PACK !== "1") {
    if (!current || current.studies.length === 0) throw new Error("quoted study missing");
    tx.set(studioShotAcceptancePath(ADDRESS, current.candidateId), { ...current, studies: [{ ...current.studies[0]!, workDigest: studioDigest("different work") }, ...current.studies.slice(1)] });
   });
-  await finalizeStudioShotAcceptance(changedWork.rt, ADDRESS, changedWork.act, null);
+  await expect(finalizeStudioShotAcceptance(changedWork.rt, ADDRESS, changedWork.act, null)).rejects.toThrow("invalid shot acceptance");
   await noAuthority(changedWork);
+ });
+
+ test("switching an accepted assistant quote to hosted cannot start or reserve work", async () => {
+  const w = await acceptedCandidate(true);
+  expect(w.pending.executor).toEqual({ choice: "assistant", revision: 0 });
+  await setAgentExecutor(w.rt, { accountId: ACCOUNT }, { person: owner, executor: "studio", expectedRevision: 0 });
+  const before = await w.db.listActions(ACCOUNT, ADDRESS.productionId);
+  expect(await deliverStudioJournalAct(w.rt, ADDRESS, w.accepted.token, null)).toBe("waiting");
+  expect(await w.db.listActions(ACCOUNT, ADDRESS.productionId)).toEqual(before);
+  expect((await readStudioShotAcceptance(w.db, ADDRESS, w.candidate.candidateId))?.state).toBe("pending");
+  await noAuthority(w);
+ });
+
+ test("changed study inputs record the call but hold the changed work for a new price", async () => {
+  const w = await acceptedCandidate(true);
+  const current = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "constraints" });
+  const content = current?.content;
+  if (!current || content === null || typeof content !== "object" || Array.isArray(content)
+   || content.timebase === null || typeof content.timebase !== "object" || Array.isArray(content.timebase)) throw new Error("picture constraints missing");
+  await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: "constraints", type: "constraints", baseRevision: current.revision.revision,
+   content: { ...content, timebase: { ...content.timebase, resolution: { width: 640, height: 360 } } }, author: owner, origin: "human_edit",
+   summary: "Change picture resolution", lineage: { from: "human_input" } });
+  await runIntent(w);
+  await finalizeStudioShotAcceptance(w.rt, ADDRESS, w.act, null);
+  expect((await readStudioShotAcceptance(w.db, ADDRESS, w.candidate.candidateId))?.state).toBe("recorded");
+  expect((await readStageCalls(w.db, ADDRESS, "shot-plan")).filter((call) => call.id === w.pending.callId)).toHaveLength(1);
+  expect(await readStudioCallBudget(w.db, ADDRESS, studioCallBudgetId("stage_call", w.pending.callId))).toMatchObject({ ceilingMicros: w.pending.ceilingMicros });
+  expect(await readStudioStudyRequest(w.db, ADDRESS, "storyboard")).toMatchObject({ trigger: `call:${w.pending.callId}`, state: "held", priceNeeded: true });
+  expect((await w.db.listActions(ACCOUNT, ADDRESS.productionId)).some((action) => action.kind === STUDIO_MEDIA_ACTION_KIND)).toBe(false);
+ });
+
+ test("a completed quoted study may shrink the work without changing the accepted ceiling", async () => {
+  const w = await acceptedCandidate(true);
+  const study = w.pending.studies[0];
+  if (study === undefined) throw new Error("quoted study missing");
+  const previous = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: study.artifactId });
+  const state = await loadStudioBindingState(w.db, ADDRESS, w.release);
+  const input = studioArtifactInputDigest(state, study.artifactId);
+  if (!input.ok) throw new Error("study inputs unavailable");
+  const digest = studioDigest("a completed previously authorized sketch");
+  await w.db.transaction(async (tx) => {
+   tx.create(hostedArtifactPath(ACCOUNT, digest), { digest, mediaType: "image/png", bytes: 4096, verifiedAtMs: clock() });
+   tx.create(hostedArtifactProductionGrantPath(ACCOUNT, digest, ADDRESS.productionId), { digest, productionId: ADDRESS.productionId });
+  });
+  await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: study.artifactId, type: "board-study", baseRevision: previous?.revision.revision ?? null,
+   content: null, digest, inputDigest: input.digest, summary: "The already authorized study finished", author: { kind: "system", component: "studio.render" },
+   origin: "generation", operationId: `operation-${studioDigest("prior study").slice(7)}`, lineage: { from: "no_recording_content" },
+   generator: { provider: "fal", model: "fal-ai/flux/dev", parametersDigest: studioDigest("parameters"), promptDigest: studioDigest("prompt"), catalogRevision: loadProviderCatalog().revision } }, { clock });
+  await runIntent(w);
+  await finalizeStudioShotAcceptance(w.rt, ADDRESS, w.act, null);
+  expect((await readStudioShotAcceptance(w.db, ADDRESS, w.candidate.candidateId))?.state).toBe("recorded");
+  expect(await readStudioCallBudget(w.db, ADDRESS, studioCallBudgetId("stage_call", w.pending.callId))).toMatchObject({ ceilingMicros: w.pending.ceilingMicros });
+  expect(await readStudioStudyRequest(w.db, ADDRESS, "storyboard")).toMatchObject({ trigger: `call:${w.pending.callId}`, state: "active" });
+  expect((await readStudioStudyRequest(w.db, ADDRESS, "storyboard"))?.priceNeeded).toBeUndefined();
+ });
+
+ test("reviewed Resume from a persisted pending hold names only its exact acceptance and token", async () => {
+  const w = await acceptedCandidate(true);
+  await runIntent(w);
+  await ensureStudioTitle(w.db, ADDRESS, "A local production");
+  await ensureStudioIndexEntry(w.db, ACCOUNT, ADDRESS.productionId, new Date(clock()).toISOString());
+  await w.db.transaction(async (tx) => tx.set(studioChangeSendReadinessPath(ADDRESS), TEST_READINESS));
+  const rt = withSimulatedHoldWriterCutover(runtimeWithFixedReadiness(w.rt));
+  const allowed = async () => true;
+  // A persisted retained hold exercises the recovery rail without pretending Pause permits active continuations.
+  await w.db.transaction(async (tx) => tx.set(studioResumeHoldPath(ADDRESS), { format: STUDIO_RESUME_HOLD_FORMAT, holdId: randomUUID(), archivedAt: new Date(clock()).toISOString(), archivedBy: owner, source: { kind: "legacy_archive_entry" }, state: "held" }));
+  const preview = await readStudioResumeView(rt, ADDRESS, owner, allowed);
+  expect(preview.refusal).toBeNull();
+  await resumeStudioProduction(rt, ADDRESS, owner, preview, allowed);
+  const release = await readStudioResumeAct(w.db, ADDRESS, preview.holdId);
+  if (release?.format !== "studio-resume-act-v2") throw new Error("reviewed release missing");
+  const named = release.shotAcceptances?.find((item) => item.candidateId === w.candidate.candidateId);
+  if (named === undefined) throw new Error("pending acceptance was not named");
+  expect(named).toMatchObject({ callId: w.pending.callId, journal: w.accepted.token });
+  expect(studioResumeShotAcceptanceMatches(release, preview.holdId, named)).toBe(true);
+  expect(studioResumeShotAcceptanceMatches(release, preview.holdId, { ...named, acceptanceDigest: studioDigest("other") })).toBe(false);
+  expect(studioResumeShotAcceptanceMatches(release, preview.holdId, { ...named, journal: { ...named.journal, tokenId: "00000000-0000-4000-8000-000000000000" } })).toBe(false);
+  const source = { kind: "journal" as const, ...w.accepted.token };
+  await expect(finalizeStudioShotAcceptance(rt, ADDRESS, w.act, preview.holdId, { release, source: { ...source, tokenId: "00000000-0000-4000-8000-000000000000" } })).rejects.toMatchObject({ name: "StudioProductionWaiting" });
+  await noAuthority(w);
+  await finalizeStudioShotAcceptance(rt, ADDRESS, w.act, preview.holdId, { release, source });
+  const callAct = { kind: "stage_call", stageId: "shot-plan", callId: w.pending.callId } as const;
+  const derived = (await readStudioActJournal(w.db, ADDRESS))?.entries[studioDigest(callAct)];
+  if (derived === undefined) throw new Error("derived call journal missing");
+  expect(derived.shotAcceptanceOrigin).toEqual(named);
+  expect(studioJournalEntryHeld(derived, preview.holdId, release)).toBe(false);
+  expect(studioJournalEntryHeld({ ...derived, shotAcceptanceOrigin: { ...named, acceptanceDigest: studioDigest("other") } }, preview.holdId, release)).toBe(true);
+  expect(await deliverStudioJournalAct(rt, ADDRESS, w.accepted.token, preview.holdId)).toBe("delivered");
+  expect((await readStudioActJournal(w.db, ADDRESS))?.entries[w.accepted.token.key]).toBeUndefined();
+  const resumedScope = { release, source: { kind: "journal" as const, key: derived.key, tokenId: derived.tokenId, shotAcceptance: named } };
+  await assertStudioReplayScope(w.db, ADDRESS, preview.holdId, resumedScope);
+  await expect(assertStudioReplayScope(w.db, ADDRESS, preview.holdId, { release, source: { ...resumedScope.source, shotAcceptance: { ...named, acceptanceDigest: studioDigest("other") } } })).rejects.toThrow("reviewed shot acceptance changed");
+  await finalizeStudioShotAcceptance(rt, ADDRESS, w.act, preview.holdId, { release, source });
+  expect((await readStageCalls(w.db, ADDRESS, "shot-plan")).filter((call) => call.id === w.pending.callId)).toHaveLength(1);
  });
 });
