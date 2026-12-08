@@ -12,8 +12,9 @@ import { createGeminiWireFake, GEMINI_FAKE_API_KEY, GEMINI_HOST } from "../../..
 import { assembleAgentContext } from "../../../../packages/pipeline/src/hosted/studio/agent-context.ts";
 import { readAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
 import { loadStudioAgentTasks } from "../../../../packages/pipeline/src/hosted/studio/agent-instructions.ts";
-import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, readAgentWork, readAgentWorkIndex, readAgentWorkOpen, readStageAgentReadHead } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
+import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, readAgentWork, readAgentWorkIndex, readAgentWorkOpen, readStageAgentReadHead, readStageAgentState } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
 import { requestAgentWorkDispatch } from "../../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
+import { studioReviewMediaFor } from "../../../../packages/pipeline/src/hosted/studio/review-media.ts";
 import { advanceAgentWork } from "../../../../packages/pipeline/src/hosted/studio/agent-work.ts";
 import { advanceEditorial } from "../../../../packages/pipeline/src/hosted/studio/editorial/advance.ts";
 import { editorialRenderFor } from "../../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
@@ -279,6 +280,8 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
     answers: [],
   });
   let local: StudioLocalStack;
+  const diagnosticStarted = performance.now();
+  let traceAfterClose: (() => Promise<void>) | undefined;
   try {
   local = await startStudioLocalStack({
     accounts: [OWNER_EMAIL, REVIEWER_EMAIL],
@@ -479,6 +482,34 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
       const foundBy = Date.now() + 30_000;
       while (eligibleRead === null && Date.now() < foundBy) { await pause(300); eligibleRead = await readOfCandidate(); }
     }
+    if (options.editorialGroup !== false && eligibleRead === null) {
+      const trace = async (phase: string): Promise<void> => {
+        try {
+          const [index, stage, reads, decision] = await Promise.all([
+            readAgentWorkIndex(db, address), readStageAgentState(db, address, "cut"), readStageAgentReadHead(db, address, "cut"),
+            readStudioArtifact(db, { ...address, artifactId: "edit-decision" }),
+          ]);
+          const version = (decision?.revision.revision ?? 0) + 1;
+          const media = await studioReviewMediaFor(db, address, "cut", version);
+          const writes = logged.log.transactions().flatMap((transaction, position) => transaction.writes
+            .filter((write) => /\/(?:agentWork|agentWorkIndex|agentWorkOpen|reviewMedia|editorialRenders)\//.test(write.path))
+            .map((write) => {
+              const value = write.value && typeof write.value === "object" ? write.value as Record<string, unknown> : {};
+              return { position, tag: transaction.tag, op: write.op, path: write.path, state: value["state"], kind: value["kind"], subject: value["subject"] };
+            })).slice(-50);
+          console.error(`work-continuation missing read: ${JSON.stringify({
+            phase, elapsedMs: Math.round(performance.now() - diagnosticStarted), candidateId, render: render?.state,
+            candidate: stage.candidate === null ? null : { id: stage.candidate.candidateId, state: stage.candidate.state, kind: stage.candidate.kind },
+            open: index.open, launch: index.launch ?? null, reads: reads.reads, media: media === null ? null : { id: media.record.id, state: media.state.state, failure: media.state.failure },
+            eligibleRead: await readOfCandidate(), writes,
+          })}`);
+        } catch (error) {
+          console.error(`work-continuation diagnostic failed: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      };
+      await trace("read-deadline");
+      traceAfterClose = () => trace("jobs-settled");
+    }
     let successor: WorkSuccessorFacts | null = null;
     if (options.successor !== undefined) {
       if (eligibleRead === null) throw new Error("the render made no read eligible, so there is nothing for a successor to claim");
@@ -559,6 +590,7 @@ export async function runWorkContinuation(options: WorkContinuationOptions = {})
   } finally {
     try {
       await local.close();
+      await traceAfterClose?.();
     } finally {
       outbound?.restore();
       await rm(dir, { recursive: true, force: true });
