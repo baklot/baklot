@@ -4,13 +4,11 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { studioGenerationRequest, studioStepInputs, type StudioAdmissionContext } from "../../src/hosted/studio/admission.ts";
 import { studioShotAttempts } from "../../src/hosted/studio/attempts.ts";
 import { studioRepairSteering } from "../../src/hosted/studio/check-words.ts";
-import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
-import { loadStudioRun, readStudioHead } from "../../src/hosted/studio/controller-core.ts";
 import { shotUnit, studioGenerationInputDigest, type StudioArtifactSnapshot, type StudioGenerateActionPayload, type StudioInstrumentCheck } from "../../src/hosted/studio/contract.ts";
 import { enqueueStudioGeneration, executeStudioGeneration, loadStudioGenerationContext } from "../../src/hosted/studio/generation.ts";
 import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT } from "../../src/hosted/studio/kind.ts";
-import { loadStudioReviewState, type StudioReviewState } from "../../src/hosted/studio/review.ts";
+import type { StudioReviewState } from "../../src/hosted/studio/review.ts";
 import { seedF3 } from "./fixtures/produce-production.ts";
 import { claimAction, generate, judgeStillGate, lockIntent, reviewStills, runGate, runtimeOf, seedWorld, type Spend } from "./fixtures/produce-flow.ts";
 import { enqueueFundedGeneration } from "./funding.ts";
@@ -31,17 +29,16 @@ const sizeFailure: StudioInstrumentCheck = {
   values: { w: 1024, h: 576, W: 1920, H: 1080 }, ran: "2026-11-12T00:00:00.000Z", tool: "ffprobe", toolVersion: "1", read: null },
 };
 
-/** The state of SH02 with a current approved still, with no production run behind it: enough to admit and build a request. */
+/** A real board greenlight with a synthetic approved still for request construction. */
 async function contextOf(): Promise<StudioAdmissionContext> {
  const db = new MemoryStateDatabase();
  const seeded = await seedF3(db, { clock, takeFrames: 120 });
- const loaded = await loadStudioBindingState(db, ADDRESS, seeded.release);
- const head = await readStudioHead(db, ADDRESS);
- if (head === null) throw new Error("fixture has no controller head");
+ await lockIntent(db, seeded.release);
+ const loaded = await loadStudioGenerationContext(db, ADDRESS, seeded.release);
  const still: StudioArtifactSnapshot = { ...frame, type: "shot-still", content: null, inputDigest: null };
- const artifacts = new Map(loaded.artifacts);
+ const artifacts = new Map(loaded.state.artifacts);
  artifacts.set(STILL, still);
- return { state: { ...loaded, artifacts, qualified: new Map([["approved", new Map([[shotUnit(SHOT).id, { artifactId: STILL, digest: DIGEST }]])]]) }, run: await loadStudioRun(db, ADDRESS, head), review: await loadStudioReviewState(db, ADDRESS) };
+ return { ...loaded, state: { ...loaded.state, artifacts, qualified: new Map([["approved", new Map([[shotUnit(SHOT).id, { artifactId: STILL, digest: DIGEST }]])]]) } };
 }
 
 function payloadOf(context: StudioAdmissionContext, artifact: "shot-still" | "take", steering: readonly string[], technique: string | null = null): StudioGenerateActionPayload {
@@ -151,7 +148,7 @@ describe("take steering reaches the request and the input digest", () => {
   const context = await contextOf();
   const decision = (n: number, reason: string) => ({ stage: "still", decision: "reject", reason, subject: { kind: "shot", shotId: SHOT }, id: `reject-${n}`, version: n, committedSequence: n, digests: {} });
   const record = (n: number, reason: string) => ({ version: { version: n, createdAt: "2026-11-12T09:00:00.000Z", round: { items: [{ shotId: SHOT, stillDigest: DIGEST }] } }, state: {}, decisions: [decision(n, reason)] });
-  const review = { head: { current: {} }, versions: [record(2, "The second hand is wrong."), record(1, "The first hand is wrong.")] } as unknown as StudioReviewState;
+  const review = { ...context.review, versions: [...context.review.versions, record(2, "The second hand is wrong."), record(1, "The first hand is wrong.")] } as unknown as StudioReviewState;
   const payload = payloadOf(context, "shot-still", ["Keep the room bright."]);
   expect(studioStepInputs({ ...context, review }, payload).steering).toEqual(["The first hand is wrong.", "The second hand is wrong.", "Keep the room bright."]);
  });

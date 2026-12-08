@@ -9,8 +9,9 @@
  * `{unavailable}`, and an unavailable input makes every binding and input digest that reads it unavailable.
  */
 
-import type { ControlMedium, EngineGate, StudioMedium, UnitKind } from "../../../../core/src/studio/common.ts";
+import type { ArtifactRef, ControlMedium, EngineGate, StudioMedium, UnitKind } from "../../../../core/src/studio/common.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
+import { validateShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
 import type { Json } from "../production-state.ts";
 import {
  AUDIO_UNIT,
@@ -18,6 +19,7 @@ import {
  DELIVER_UNIT,
  INTENT_UNIT,
  studioDigest,
+ studioSubjectKey,
  studioUnitOf,
  UNIT_KIND_STATION,
  type StudioArtifactSnapshot,
@@ -37,6 +39,9 @@ import {
 } from "./dependency-graph.ts";
 import { studioProductionVoiceReads, studioScoreCueSpan } from "./production-audio.ts";
 import { studioLipSyncInputDigest } from "./production-lipsync-binding.ts";
+import type { StudioProductionView } from "./controller.ts";
+import { HUMAN_CURRENCY_KEYS } from "./human-currency.ts";
+import { loadStudioShotElementRegistry } from "./shot-element-registry.ts";
 import type { WorkflowBinding } from "../workflow-graph.ts";
 
 function GRAPH(): StudioDependencyGraph { return STUDIO_DEPENDENCY_GRAPH(); }
@@ -390,10 +395,58 @@ function voiceLines(state: StudioBindingState, _parsed: StudioSelector, _params:
  }
 }
 
+/** One named study's revision, bound independently of its bytes. */
+function studyRevision(state: StudioBindingState, parsed: StudioSelector, params: Params, text: string): Outcome {
+ const argument = projectionArgument(parsed, params);
+ if ("unavailable" in argument) return argument;
+ if (matchStudioArtifactId("board-study", argument.artifactId) === null) return unavailable(`${parsed.projectionKey} needs a board study`);
+ const study = state.artifacts.get(argument.artifactId);
+ return { selector: text, entries: study === undefined ? [] : [{ id: study.artifactId, digest: studioDigest({ revision: study.revision }) }] };
+}
+
+function designPointer(value: unknown, pointer: string): unknown {
+ let current = value;
+ for (const raw of pointer.slice(1).split("/")) {
+  const key = raw.replace(/~1/g, "/").replace(/~0/g, "~");
+  if (current === null || typeof current !== "object" || !Object.hasOwn(current, key)) return null;
+  current = (current as Record<string, unknown>)[key];
+ }
+ return current ?? null;
+}
+
+/** Reader-specific element data, with reasons excluded from picture identity. */
+function shotDesign(state: StudioBindingState, parsed: StudioSelector, params: Params, text: string, reader: "board-study" | "shot-still" | "take"): Outcome {
+ const argument = projectionArgument(parsed, params);
+ if ("unavailable" in argument) return argument;
+ const shotId = matchStudioArtifactId("shot-contract", argument.artifactId)?.shotId;
+ if (shotId === undefined) return unavailable(`${parsed.projectionKey} needs a shot contract`);
+ const artifact = state.artifacts.get(argument.artifactId);
+ const checked = validateShotContract(artifact?.content);
+ if (!checked.valid) return unavailable(`${argument.artifactId} has no valid shot contract`);
+ const registry = loadStudioShotElementRegistry();
+ const entries: { id: string; digest: string }[] = [];
+ for (const choice of checked.value.design?.elements ?? []) {
+  const element = registry.byId[choice.element];
+  if (element === undefined) return unavailable(`${argument.artifactId} names unknown element ${choice.element}`);
+  const bindings = element.binds.filter((binding) => binding.reader === reader);
+  if (bindings.length === 0) continue;
+  const data = element.data.kind === "params" ? choice.params ?? null
+   : element.data.kind === "contract" ? Object.fromEntries(element.data.pointers.map((pointer) => [pointer, designPointer(checked.value, pointer)])) : null;
+  const fields = [...new Set(bindings.flatMap((binding) => binding.fields))];
+  const selected = fields.includes("*") ? data : Object.fromEntries(fields.map((pointer) => [pointer, designPointer(data, pointer)]));
+  entries.push({ id: `${shotId}#${element.id}`, digest: studioDigest({ element: element.id, fields: selected }) });
+ }
+ return { selector: text, entries: entries.length === 0 ? [{ id: `${shotId}#none`, digest: studioDigest(null) }] : sortEntries(entries) };
+}
+
 const PROJECTION_HANDLERS: Readonly<Record<string, (state: StudioBindingState, parsed: StudioSelector, params: Params, text: string) => Outcome>> = {
  "production-plan#shared-layers": sharedLayers,
  "cast#present": castPresent,
  "passage#takes": passageTakes,
+ "board-study#revision": studyRevision,
+ "shot-contract#design-for-board-study": (state, parsed, params, text) => shotDesign(state, parsed, params, text, "board-study"),
+ "shot-contract#design-for-shot-still": (state, parsed, params, text) => shotDesign(state, parsed, params, text, "shot-still"),
+ "shot-contract#design-for-take": (state, parsed, params, text) => shotDesign(state, parsed, params, text, "take"),
  "passage#previous": passagePrevious,
  "canon#refs": canonRefs,
  "voice-direction#cues": narrationCues,
@@ -821,4 +874,42 @@ export function studioArtifactCurrency(
  else if (recorded !== null && recorded !== recomputed) reasons.push(joined?.reason ?? "recorded input digest differs from the current inputs");
  const current = snapshot !== undefined && computed.ok && recorded !== null && recorded === recomputed;
  return { artifactId, current, recorded, recomputed, reasons };
+}
+
+export type StudioApprovedShotStudy =
+ | { readonly ok: true; readonly study: ArtifactRef }
+ | { readonly ok: false; readonly reason: "board_unapproved" | "sketch_missing" | "sketch_stale" | "sketch_retired" | "sketch_text_only" | "sketch_wrong_shot" };
+
+/** The current board's human greenlight authorizes only the exact indexed study of this shot. */
+export function studioApprovedShotStudy(view: Pick<StudioProductionView, "state" | "review" | "evaluation">, shotId: string): StudioApprovedShotStudy {
+ const { state, review, evaluation } = view;
+ const board = state.artifacts.get("board");
+ const index = board?.boardIndex;
+ if (board === undefined || index === undefined || studioDigest(index) !== board.digest) return { ok: false, reason: "sketch_missing" };
+ const entries = index.entries.filter((entry) => entry.shotId === shotId);
+ if (entries.length !== 1) return { ok: false, reason: "sketch_missing" };
+ const entry = entries[0]!;
+ if (entry.textOnly) return { ok: false, reason: "sketch_text_only" };
+ if (entry.study === null) return { ok: false, reason: "sketch_missing" };
+ const study = entry.study;
+ if (study.artifactId !== `board-study/${shotId}`) return { ok: false, reason: "sketch_wrong_shot" };
+ if (index.retiredStudies.some((item) => item.study.artifactId === study.artifactId && item.study.revision === study.revision && item.study.digest === study.digest)) return { ok: false, reason: "sketch_retired" };
+ const current = state.artifacts.get(study.artifactId);
+ if (current === undefined) return { ok: false, reason: "sketch_missing" };
+ if (current.type !== "board-study" || current.revision !== study.revision || current.digest !== study.digest || !studioArtifactCurrency(state, study.artifactId).current) return { ok: false, reason: "sketch_stale" };
+ if (!studioArtifactCurrency(state, "board").current) return { ok: false, reason: "board_unapproved" };
+ const intent = evaluation?.graph.stations.flatMap((station) => station.units).find((unit) => unit.id === INTENT_UNIT.id);
+ if (intent?.gates.find((gate) => gate.id === "greenlight")?.status !== "passed") return { ok: false, reason: "board_unapproved" };
+ const number = review.head?.current[studioSubjectKey("board", { kind: "production" })];
+ const currentReview = review.versions.find((item) => item.version.version === number && item.version.stage === "board" && item.version.subject.kind === "production");
+ const binding = studioRecordedDecisionBinding(state, "board", { kind: "production" });
+ if (currentReview === undefined || !binding.ok) return { ok: false, reason: "board_unapproved" };
+ const latest = new Map<string, typeof currentReview.decisions[number]>();
+ for (const decision of currentReview.decisions) {
+  if (decision.actor.kind !== "person" || decision.subject.kind !== "production" || decision.stage !== "board" || decision.decision === undefined) continue;
+  const prior = latest.get(decision.actor.accountId);
+  if (prior === undefined || prior.committedSequence < decision.committedSequence) latest.set(decision.actor.accountId, decision);
+ }
+ if (![...latest.values()].some((decision) => decision.decision === "approve" && HUMAN_CURRENCY_KEYS.every((key) => decision.digests[key] === binding.binding[key]))) return { ok: false, reason: "board_unapproved" };
+ return { ok: true, study: { artifactId: study.artifactId, revision: study.revision, digest: study.digest } };
 }

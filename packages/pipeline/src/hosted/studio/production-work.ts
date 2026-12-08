@@ -27,6 +27,7 @@ import { AUDIO_UNIT, shotUnit, studioDigest, studioProduceRefs, studioSubjectKey
 import { enqueueStudioGateAction, unitViewOf } from "./controller.ts";
 import { outstandingStudioActions, studioSerializingAmong, StudioControllerRefused, type StudioAddress } from "./controller-core.ts";
 import { enqueueStudioGeneration } from "./generation.ts";
+import { studioApprovedShotStudy } from "./graph.ts";
 import { lockStudioIntent, resolveStudioUnits } from "./lock.ts";
 import { advanceStudio, gateAuthorized } from "./loop.ts";
 import { studioLoopOptionsOf } from "./hold-writer-cutover.ts";
@@ -490,6 +491,11 @@ async function stepStills(ctx: Context, read: StudioProductionRead): Promise<boo
   if (!await inputsAccepted(ctx, read, "sources")) return false;
   for (const item of read.shots) {
     if (!stillDue(ctx, read, item) || await retryBlocked(ctx, read, item.shot.id, "still")) continue;
+    const study = studioApprovedShotStudy(read.view, item.shot.id);
+    if (!study.ok) {
+      hold(ctx, shotUnit(item.shot.id).id, "not_started", `This shot needs its approved board study (${study.reason}).`);
+      continue;
+    }
     // A later segment of a stitched passage starts on the last frame of the segment before it: that frame is cut, not generated, and costs nothing.
     const source = passageStillSource(read.view.state, item.shot.id);
     if (source !== null) {

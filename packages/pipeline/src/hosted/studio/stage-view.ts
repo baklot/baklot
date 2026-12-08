@@ -33,6 +33,9 @@ import { agentWorkAvailability } from "./agent-availability.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import { candidateNotes, readStudioAgentCandidateView, studioCandidateLineage } from "./agent-candidates.ts";
 import { studioShotCandidateQuote, type StudioShotCandidateQuote } from "./shot-plan-quote.ts";
+import { studioShotElementOffer } from "./shot-elements.ts";
+import { readStudioShotAcceptance } from "./shot-acceptance.ts";
+import type { StudioShotFilter, StudioShotPlanBlock, StudioShotsView, StudioShotView } from "./shot-phases.ts";
 import { readStudioArtifact, type StudioArtifactRead } from "./artifact-store.ts";
 import { STUDIO_RECORDINGS_CLOSED_LINE, STUDIO_RECORDINGS_CLOSED_WORDS, studioRecordingsOpen } from "./audio/recording-gate.ts";
 import { captureStudioAudioConsent, captureStudioCopiedConsent, studioAudioReviewConsent, studioConsentHeldLine, studioCopiedConsent, type StudioConsentHeldReason, type StudioCopiedConsent, type StudioRecordingConsent } from "./audio/consent.ts";
@@ -120,6 +123,8 @@ export interface StudioProductionFrameView {
   readonly viewer: StudioViewer;
   readonly productionId: string; readonly title: string; readonly scope: string;
   readonly waiting: StageId;
+  /** Picture productions, owner only. The count is of distinct shots with an action. */
+  readonly shots?: { readonly href: string; readonly waiting: number };
   readonly spend: StudioSpendView;
   /**
    * True while the production's work is held: restored from the archive and not yet resumed (resume-hold.ts). A page
@@ -179,6 +184,7 @@ export type StudioCandidatePreview = {
   readonly checks: { readonly state: "validated"; readonly line: string };
   /** Owner-only shot forecasts and the prospective study price, bound to the candidate view. */
   readonly shotQuote?: StudioShotCandidateQuote;
+  readonly shotPlan?: StudioShotPlanBlock;
 } & (
     | { readonly kind: "made"; readonly documents: readonly { readonly artifactId: string; readonly base: { readonly revision: number; readonly digest: string } | null; readonly digest: string; readonly content: Json }[] }
     | { readonly kind: "generation_request"; readonly generation: StudioCandidateGeneration }
@@ -396,7 +402,7 @@ export type StudioBlock =
   | { readonly type: "uploads"; readonly items: readonly { readonly id: string; readonly label: string; readonly line: string; readonly action: "add" | "replace" | null; readonly path: string; readonly accept: readonly string[] }[] }
   | { readonly type: "table"; readonly head: readonly string[]; readonly rows: readonly (readonly string[])[] }
   | { readonly type: "page"; readonly artifactId: string | null; readonly revision: number | null; readonly note: string; readonly scenes: readonly { readonly id: string; readonly heading: string; readonly purpose: string; readonly lines: readonly { readonly id: string; readonly beatId: string; readonly text: string; readonly path: string; readonly hold: { readonly frames: number; readonly intent: string; readonly line: string } | null }[] }[] }
-  | { readonly type: "shots"; readonly rows: readonly { readonly shot: string; readonly scene: string; readonly line: string; readonly seconds: string; readonly shows: string }[] }
+  | StudioShotPlanBlock
   | { readonly type: "beats"; readonly beats: readonly { readonly id: string; readonly order: number; readonly purpose: string; readonly line: string | null }[] }
   | { readonly type: "sketch"; readonly shotId: string; readonly media: StudioMediaRef; readonly caption: string }
   | { readonly type: "source"; readonly entries: readonly { readonly id: string | null; readonly claim: string; readonly supportingPassage: string | null; readonly useLimit: string | null; readonly published: string | null; readonly note: string | null }[] }
@@ -433,6 +439,8 @@ export interface StudioStillCard {
   readonly contract: readonly (readonly [string, string])[];
   readonly source: string; readonly stamp: StageStamp; readonly word: string; readonly line: string; readonly tries: string;
   readonly earlier: readonly { readonly still: StudioMediaRef; readonly reason: string; readonly date: string }[];
+  /** Omitted from the member projection. */
+  readonly shotHref?: string;
   /** Owner only: a held step and the price its Try again confirms. Omitted from member cards. */
   readonly retry?: { readonly stageId: "sources" | "takes"; readonly retryId: string; readonly price: StudioRetryPriceView } | null;
 }
@@ -575,6 +583,7 @@ interface StageProjection {
   readonly status: StudioStageStatus;
   /** A prepared Release whose binding and own prerequisites hold: its other stages are checked once every stage is projected. */
   readonly releasePending?: true;
+  readonly shotAcceptancePending?: true;
   readonly deliveryWork: { readonly state: string; readonly workId: string | null } | null;
 }
 interface StudioProjection {
@@ -880,9 +889,15 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
     const baseResolved = definition.id === "bridges" && selected === "bridges" && current !== null && "call" in current
       && current.call === "send_back" && current.noteIds.length > 0 && current.noteIds.every((id) =>
         notes.some((note) => note.note.id === id && (note.state === "answered" || note.state === "withdrawn")));
+    const planCandidate = definition.id === "shot-plan" && scope.medium === "picture" && current === null
+      ? (await readStageAgentState(db, address, "shot-plan")).candidate : null;
+    const acceptance = planCandidate?.state === "accepted" ? await readStudioShotAcceptance(db, address, planCandidate.candidateId) : null;
+    const shotAcceptancePending = acceptance?.state === "pending" && studioDigest(acceptance.shotRefs) === studioDigest(binding.artifacts);
     const status = baseResolved
       ? { ...baseStatus, stamp: "waiting_human" as const, word: "Waiting for you", line: "The revision is closed. Accept Transitions to continue." }
-      : studioSoundScreeningStatus(baseStatus, scope.medium, definition.id, version);
+      : shotAcceptancePending && baseStatus.stamp === "waiting_human"
+        ? { ...baseStatus, stamp: "pending" as const, word: "In progress", line: "The accepted shot list is waiting for its checks." }
+        : studioSoundScreeningStatus(baseStatus, scope.medium, definition.id, version);
     let deliveryWork: StageProjection["deliveryWork"] = null;
     if (selected === definition.id && (definition.id === "master-spec" || definition.id === "package")) {
       // Delivery work imports the stage registry, so loading it eagerly creates a registry cycle.
@@ -899,6 +914,7 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
     return {
       definition, notApplicable, binding, artifacts, source: source.source, callsHead, watchCallsHead, calls,
       notesHead: selected === definition.id ? notesHead : null, notes, decisionStage, decisionView, current, engine, version, status, deliveryWork,
+      ...(shotAcceptancePending ? { shotAcceptancePending: true as const } : {}),
       ...(releasePending ? { releasePending: true as const } : {})
     };
   }));
@@ -1052,9 +1068,45 @@ export async function readStudioProductionFrame(rt: StudioRuntime, address: Stud
   if (imported !== null) return imported.readImportedProductionFrame(rt.db, address, person, options);
   const frame = await withProjection(rt, address, person, options, null, true, async (projection) => {
     if (projection.spend === null) throw new StateValueIntegrityError("production spending was not read");
-    return frameOf(projection, address, projection.spend);
+    const result = frameOf(projection, address, projection.spend);
+    if (projection.scope.medium !== "picture") return result;
+    // The shot read model reaches the greenlight/check modules that depend on the stage registry.
+    const { studioShotsPath, studioShotsWaiting } = await import("./shot-phases.ts");
+    return { ...result, shots: { href: studioShotsPath(address.productionId), waiting: studioShotsWaiting(shotReadContext(projection, person)) } };
   });
   return { ...frame, ...await studioWorkSummary(rt.db, address) };
+}
+
+function shotReadContext(projection: StudioProjection, owner: StudioPerson) {
+  const plan = requireStage(projection, "shot-plan");
+  return {
+    production: projection.production,
+    owner,
+    accepted: plan.current !== null && "call" in plan.current && plan.current.call === "accept" && plan.status.stamp === "passed",
+    stageStatus: (id: StageId) => requireStage(projection, id).status,
+  };
+}
+
+/** The list and opened shot share the same owner and binding fences. Neither read creates an approval. */
+export async function readStudioOwnerShots(rt: StudioRuntime, address: StudioAddress, person: StudioPerson,
+  options: StudioStageViewOptions, request: { readonly filter: StudioShotFilter } | { readonly shotId: string }): Promise<StudioShotsView | StudioShotView> {
+  assertPerson(address, person);
+  if (await importedReaders(rt.db, address) !== null) throw new StudioViewRefused("not_found", "shots not found");
+  return withProjection(rt, address, person, options, null, false, async (projection) => {
+    if (projection.scope.medium !== "picture") throw new StudioViewRefused("not_found", "shots not found");
+    const { projectStudioShotRows, studioShotsList, studioOpenedShot } = await import("./shot-phases.ts");
+    const context = shotReadContext(projection, person);
+    const data = await projectStudioShotRows(rt, address, context, "shotId" in request ? request.shotId : undefined);
+    if ("filter" in request) return studioShotsList(address, projection.title, context.accepted, data.rows, request.filter);
+    if (data.rows.length === 0) throw new StudioViewRefused("not_found", "shot not found");
+    const { paused } = await studioWorkSummary(rt.db, address);
+    const availability = paused || rt.interpreter === null ? null : await studioInterpretationAvailability(rt.db, address, "shot-plan");
+    const hold = paused ? "Resume the production to request a change." : availability === null ? STUDIO_COPY.changeUnavailable
+      : availability.status === "available" ? null : `${availability.hold.why} ${availability.hold.clears}`;
+    const opened = await studioOpenedShot(rt, address, projection.title, projection.production, data, hold);
+    if (opened === null) throw new StudioViewRefused("not_found", "shot not found");
+    return opened;
+  });
 }
 
 /**
@@ -1486,6 +1538,10 @@ async function callOf(rt: StudioRuntime, address: StudioAddress, person: StudioP
       kind: "not_applicable", text: stage.notApplicable.text, links: [],
       go: stage.notApplicable.go === null ? null : link(projection, stage.notApplicable.go), next
     };
+  }
+  if (stage.shotAcceptancePending === true) {
+    const line = stage.status.line || "The accepted shot list is waiting for its checks.";
+    return { kind: "running", line, question: null, target: null, links: [] };
   }
   const transitionsReleased = definition.id === "bridges" && await readCurrentStudioSharedFreeze(rt.db, address) !== null;
   // A shot that needs a choice is owed it whatever else the stage is doing: a failed or held engine gate, or a still whose tries are used before any take exists, never hides the choices.
@@ -2421,6 +2477,20 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
     selected.notApplicable !== null || module.details === undefined ? Promise.resolve(null) : context.then((ctx) => module.details!(ctx)),
   ]);
   let madeResult = initialMade;
+  if (stageId === "shot-plan" && projection.scope.medium === "picture" && madeResult.kind === "table") {
+    const context = shotReadContext(projection, person);
+    if (context.accepted) {
+      const { projectStudioShotRows, studioAcceptedShotPlan } = await import("./shot-phases.ts");
+      const rows = await projectStudioShotRows(rt, address, context);
+      madeResult = { ...madeResult, blocks: madeResult.blocks.map((block) => block.type === "shots" ? studioAcceptedShotPlan(block, rows) : block) };
+    }
+  }
+  if (stageId === "sources" && madeResult.kind === "table" && shotReadContext(projection, person).accepted) {
+    const { studioShotsPath } = await import("./shot-phases.ts");
+    madeResult = { ...madeResult, blocks: madeResult.blocks.map((block) => block.type !== "stills" ? block : {
+      ...block, cards: block.cards.map((card) => ({ ...card, shotHref: studioShotsPath(address.productionId, card.shotId) })),
+    }) };
+  }
   let sourceFence: StudioStagePinsFence | null = null;
   if (madeResult.kind === "player") {
     const pagePins = notes.filter((note) => note.anchor?.kind === "timeline");
@@ -2555,13 +2625,30 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
             : "The request passed validation. Previous-version results are separate."
         },
       };
-      candidatePreview = candidate.kind === "made" ? {
-        ...shared, kind: "made",
-        documents: await Promise.all(candidate.documents.map(async (document) => ({
+      if (candidate.kind === "made") {
+        const documents = await Promise.all(candidate.documents.map(async (document) => ({
           artifactId: document.artifactId, base: document.base, digest: document.content.digest,
           content: await loadJsonValue(rt.db, studioProductionScope(address.accountId, address.productionId), document.content),
-        }))),
-      } : { ...shared, kind: "generation_request", generation: studioCandidateGeneration(candidate.generation!) };
+        })));
+        let shotPlan: StudioShotPlanBlock | undefined;
+        if (stageId === "shot-plan" && projection.scope.medium === "picture") {
+          const { studioProposedShotPlan, studioShotDocuments } = await import("./shot-phases.ts");
+          const { studioShotListRows } = await import("./stages/shot-plan.ts");
+          const state = projection.production.state;
+          const next = new Map(studioShotDocuments(projection.production).map(({ shot }) => [shot.id, shot]));
+          for (const document of documents) {
+            const shot = validateShotContract(document.content);
+            if (!shot.valid || document.artifactId !== `shot-contract/${shot.value.id}`) throw new StateValueIntegrityError("a candidate shot does not match its artifact");
+            next.set(shot.value.id, shot.value);
+          }
+          const shots = [...next.values()];
+          const forecast = candidateView.shotQuote?.forecast ?? null;
+          const offer = forecast === null ? null : await studioShotElementOffer(rt, address);
+          if (offer !== null && forecast?.shots.some((item) => item.forecast.offerDigest !== offer.digest)) throw new StudioStageCallRefused("view_changed", "the shot design offer moved");
+          shotPlan = studioProposedShotPlan(studioShotListRows(shots, state.artifacts.get("script")?.content, state.artifacts.get("constraints")?.content), shots, offer, forecast);
+        }
+        candidatePreview = { ...shared, kind: "made", documents, ...(shotPlan === undefined ? {} : { shotPlan }) };
+      } else candidatePreview = { ...shared, kind: "generation_request", generation: studioCandidateGeneration(candidate.generation!) };
       status = { ...status, stamp: "waiting_human", word: "Waiting for you", line: "A candidate is waiting for you.", links: [], engine: null };
       // The candidate's own starts: a decision, an editorial accept, or a noneditorial accept that starts paid work (startsOf).
       const startsWithCandidate = selected.definition.decision !== null || ["bridges", "cut", "sound-edit", "picture", "mix", "titles-captions"].includes(stageId) || starts !== null;

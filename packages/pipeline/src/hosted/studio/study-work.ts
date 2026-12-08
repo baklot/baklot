@@ -12,6 +12,8 @@ import { planStudioStudies, type StudioStudyPlan, type StudioStudyStage } from "
 import { enqueueStudioMediaJob } from "./media-jobs.ts";
 import { readStudioAfterWork, STUDIO_AFTER_WORK_LIMIT, type StudioStudyResume } from "./work-index.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, StudioWorkStopped, type StudioReviewedResumeAct } from "./resume-hold.ts";
+import { readStudioShotAcceptanceForCall } from "./stage-calls.ts";
+import { studioCallBudgetId } from "./call-budget.ts";
 import { assertStudioStudyRequestCurrent, readStudioStudyRequest, readStudioStudyRequests, setStudioStudyRequestState, studioStudyRequestPath, type StudioStudyRequest } from "./study-request.ts";
 
 /**
@@ -89,6 +91,22 @@ async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request
   const budget = await studyBudgetOption(rt.db, address, current.stageId, current.trigger);
   if (budget.spendBudgetId === undefined) {
     return { outcome: "waiting", boardChanged, reason: "The study waits for a confirmed price: the owner prices it with Make again once the spending limit and the study's cap are set." };
+  }
+  if (current.stageId === "storyboard" && current.trigger.startsWith("call:")
+    && budget.spendBudgetId === studioCallBudgetId("stage_call", current.trigger.slice("call:".length))) {
+    const accepted = await readStudioShotAcceptanceForCall(rt.db, address, current.trigger.slice("call:".length));
+    if (accepted !== null) {
+      const confirmed = accepted.studies.find((item) => item.artifactId === job.input.result.artifactId);
+      const item = accepted.items.find((entry) => entry.stageId === "storyboard" && entry.operationClass === "board-study"
+        && entry.subject === job.input.result.artifactId && entry.state === "priced");
+      if (!accepted.studiesReady || confirmed === undefined || confirmed.workDigest !== job.workDigest || item === undefined) {
+        await rt.db.transaction(async (tx) => {
+          const checked = await assertStudioStudyRequestCurrent(tx, address, current);
+          tx.set(studioStudyRequestPath(address, current.stageId), { ...checked, priceNeeded: true });
+        });
+        return { outcome: "waiting", boardChanged, reason: "the confirmed study price no longer names this work" };
+      }
+    }
   }
   if (current.priceWake !== undefined && (current.priceWake.epoch !== epoch
     || !current.priceWake.jobs.some((item) => item.logicalStepId === job.logicalStepId && item.inputDigest === job.inputDigest))) {

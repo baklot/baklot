@@ -14,13 +14,13 @@ import { studioDigest, type StudioBindingState, type StudioMediaActionPayload, t
 import { loadStudioBindingState } from "./controller.ts";
 import { outstandingStudioActions, type StudioAddress } from "./controller-core.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest } from "./graph.ts";
-import { blockingStudioActions, enqueueStudioMediaJob, studioMediaJobIdentity, type StudioMediaEnqueueOptions, type StudioMediaJobInput } from "./media-jobs.ts";
+import { blockingStudioActions, enqueueStudioMediaJob, studioMediaJobIdentity, studioShotStudyWorkDigest, type StudioMediaEnqueueOptions, type StudioMediaJobInput } from "./media-jobs.ts";
 import { StudioAdmissionHeld } from "./admission.ts";
 import { studioProductionMusicDraft, studioProductionSpeechDraft, studioProductionVoiceLines } from "./production-audio.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { studioPocStudyCurrent, studioPocStudyInputs } from "./poc-study-currency.ts";
 import { sentFeedback } from "./study-feedback.ts";
-import { readStageBinding, readStageCalls, readStageCallsHead, stageCallState, type StudioNoteSend } from "./stage-calls.ts";
+import { readStageBinding, readStageCalls, readStageCallsHead, readStudioShotAcceptanceForCall, stageCallState, type StudioNoteSend } from "./stage-calls.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 
 export type StudioStudyStage = "storyboard" | "proof-of-concept";
@@ -102,6 +102,8 @@ async function planStudioStudyInputs(rt: StudioRuntime, address: StudioAddress, 
   const initialAcceptance = await acceptedInput(rt, address, acceptanceStage, assumedAcceptance(acceptanceStage));
   if (initialAcceptance === null) return { kind: "waiting", reason: "The preceding stage has not been accepted." };
   const startedBy = { stageId: initialAcceptance.stageId, callId: initialAcceptance.callId };
+  const confirmedShots = stageId === "storyboard" && options.assume === undefined
+    ? await readStudioShotAcceptanceForCall(rt.db, address, initialAcceptance.callId) : null;
   // A pricing preview prices the studies whenever they can run, so work that is only waiting its turn is still counted.
   if (options.assume === undefined) {
     const outstanding = await outstandingStudioActions(rt.db, address);
@@ -154,11 +156,14 @@ async function planStudioStudyInputs(rt: StudioRuntime, address: StudioAddress, 
         studyAuthorization,
         result: { artifactId, type: "board-study", summary: `Storyboard study for ${shot.id}`, inputs: [] },
       };
-      const workDigest = studioDigest({
-        format: "shot-list-board-study-v1", artifactId, graphInputDigest: binding.digest, draft: input.draft,
+      const workDigest = studioShotStudyWorkDigest({
+        artifactId, graphInputDigest: binding.digest, draft: input.draft,
+        technique: input.technique, pin: input.pin, requiredCapabilities: input.requiredCapabilities ?? [],
         feedbackId: feedback?.id ?? null, replaces: current === undefined ? null : { revision: current.revision, digest: current.digest },
       });
-      jobs.push({ input, workDigest });
+      const confirmed = confirmedShots?.studies.find((item) => item.artifactId === artifactId);
+      const authorized = confirmed === undefined ? input : { ...input, studyAuthorization: { ...studyAuthorization, shotStudy: { candidateId: confirmedShots!.candidateId, workDigest: confirmed.workDigest } } };
+      jobs.push({ input: authorized, workDigest });
     }
     return jobs.length === 0 ? { kind: "complete" } : { kind: "jobs", jobs };
   }

@@ -5,15 +5,16 @@
 import { validateStudioSourceLedger } from "../../../../../core/src/studio/source-ledger.ts";
 import { hostedProductionPath } from "../../production-state.ts";
 import { StateValueIntegrityError } from "../../state-values.ts";
-import { studioArtifactCurrency } from "../graph.ts";
+import { studioApprovedShotStudy } from "../graph.ts";
 import { stillDecision } from "../production-handlers.ts";
 import { readStudioProductionRead } from "../production-read.ts";
+import { readStudioRendererWait } from "../renderer-wait.ts";
 import { dayMonthOf, failedWordsOf, heldLineOf, imageRefOf, notedShotsOf, openStillRoundOf, personNameOf, routeHoldLineOf, saysOf, stillApprovalOf, UNKNOWN_MAKER } from "../production-stage-support.ts";
 import { studioRetryOffer } from "../production-authority.ts";
 // production-price reaches the stage view and the starts, which load the stage modules: it is loaded where it is used.
 import { studioSourcesStartItems } from "../production-starts.ts";
 import { studioBoundShotStarts } from "../shot-starts.ts";
-import { studioShotContractRows, studioStillCardWords, studioStillSourceWords, studioStillsLine, studioTriesLine } from "../production-words.ts";
+import { studioShotContractRows, studioShotStudyHoldWords, studioStillCardWords, studioStillSourceWords, studioStillsLine, studioTriesLine } from "../production-words.ts";
 import { studioNothingMade, type StudioBlock, type StudioStageMade, type StudioStillCard } from "../stage-view.ts";
 import { genericStage, type StudioStageContext, type StudioStageModule, type StudioStartsContext, type StudioStartsItem } from "./generic.ts";
 
@@ -26,17 +27,21 @@ async function ledgerOf(ctx: StudioStageContext) {
 }
 
 async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
-  const read = await readStudioProductionRead(ctx.rt, ctx.address, ctx.reads);
+  const [read, rendererWaits] = await Promise.all([
+    readStudioProductionRead(ctx.rt, ctx.address, ctx.reads), readStudioRendererWait(ctx.rt.db, ctx.address),
+  ]);
   if (read.plan === null) return studioNothingMade();
   const { plan } = read;
   const review = read.view.review;
   const round = openStillRoundOf(review);
   const says = saysOf(read);
   const budget = read.view.state.policy.stillAttemptBudget;
+  const studyOf = new Map(read.shots.map(({ shot }) => [shot.id, studioApprovedShotStudy(read.view, shot.id)]));
+  const stillRendererHeld = new Set(rendererWaits.filter(({ artifact }) => artifact === "shot-still").map(({ shotId }) => shotId));
   const cards: StudioStillCard[] = await Promise.all(read.shots.map(async (item): Promise<StudioStillCard> => {
     const shotId = item.shot.id;
     const stillId = item.still.ok ? item.still.artifactId : null;
-    const sketchId = `board-study/${shotId}`;
+    const study = studyOf.get(shotId)!;
     const approval = item.gates.still === "passed" ? stillApprovalOf(review, shotId) : null;
     const earlier: StudioStillCard["earlier"][number][] = [];
     for (const reject of item.attempts?.still.rejects ?? []) {
@@ -54,7 +59,13 @@ async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
     const priced = offer === null ? null : await (await import("../production-price.ts")).studioRetryHeldPrice(ctx.rt, ctx.address, read, shotId, retryKind, offer.retryId);
     // The amount stays on the server: the card shows the line and names the digest the press binds.
     const retry = offer === null || priced === null ? null : { ...offer, price: priced.kind === "priced" ? { kind: "priced" as const, line: priced.line, digest: priced.digest } : priced };
-    const words = studioStillCardWords({
+    const heldStudy = !study.ok && stillId === null;
+    const words = heldStudy ? {
+      stamp: study.reason === "board_unapproved" ? "pending" as const : "held" as const,
+      word: study.reason === "board_unapproved" ? "Waits for Storyboard" : "Held",
+      line: studioShotStudyHoldWords(study.reason),
+    } : stillId === null && stillRendererHeld.has(shotId)
+      ? { stamp: "held" as const, word: "Held", line: "The still renderer is unavailable." } : studioStillCardWords({
       gate: item.gates.still, stillMade: stillId !== null,
       approvedBy: approval === null ? null : await personNameOf(ctx, approval.actor.accountId),
       approvedOn: approval === null ? null : dayMonthOf(approval.createdAt),
@@ -67,7 +78,7 @@ async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
     return {
       shotId, says: says.get(shotId) ?? "",
       still: stillId === null ? null : await imageRefOf(ctx, "sources", stillId),
-      sketch: studioArtifactCurrency(ctx.binding, sketchId).current ? await imageRefOf(ctx, "storyboard", sketchId) : null,
+      sketch: study.ok ? await imageRefOf(ctx, "storyboard", study.study.artifactId) : null,
       contract: studioShotContractRows(item.shot, plan),
       source: studioStillSourceWords(item.shot.stillSource), ...words,
       tries: studioTriesLine(item.attempts?.still.used ?? 0, item.attempts?.still.budget ?? budget), earlier, retry,
@@ -77,7 +88,8 @@ async function made(ctx: StudioStageContext): Promise<StudioStageMade> {
   const blocks: StudioBlock[] = [{
     type: "stills",
     round: round === null ? null : { version: round.version, line: `Round ${round.n}: ${round.shotIds.length} stills.` },
-    line: studioStillsLine({
+    line: open === null && cards.length > 0 && cards.every((card) => card.still === null && !studyOf.get(card.shotId)!.ok)
+      ? "The stills wait for their approved sketches." : studioStillsLine({
       round: open, done: read.shots.filter((item) => item.still.ok && item.still.current).length, total: read.shots.length,
       allApproved: read.shots.length > 0 && read.shots.every((item) => item.gates.still === "passed"),
     }),

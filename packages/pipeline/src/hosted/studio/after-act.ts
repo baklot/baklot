@@ -14,7 +14,7 @@ import type { StudioAgentReviewSourcePort } from "./agent-ports.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { productionMedium, readStudioCommission, studioCommissionPath } from "./commission-store.ts";
 import { requestStudioReviewMedia, studioReviewCopyHandoff } from "./review-media.ts";
-import { loadStageBindingSource, readStagePinsFence, readStageSourceFence, stageBindingFrom } from "./stage-calls.ts";
+import { finalizeStudioShotAcceptance, loadStageBindingSource, readStagePinsFence, readStageSourceFence, stageBindingFrom } from "./stage-calls.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 import { studioStageModuleFor } from "./stages/modules.ts";
 import { STUDIO_GENERATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_KIND, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
@@ -406,6 +406,7 @@ export async function afterStudioAct(rt: StudioRuntime, address: StudioAddress, 
       if (step.name === "agent" && (act.kind === "proposal_accepted" || act.kind === "plan_assessed" || act.kind === "action_finished" || act.kind === "retry")) continue;
       await assertStudioWorkActive(rt.db, address, epoch);
       if (scope !== undefined) await assertStudioReplayScope(rt.db, address, epoch, scope);
+      if (step.name === "study") await finalizeStudioShotAcceptance(rt, address, act, epoch);
       try { await step.run(rt, address, act, epoch, scope); }
       catch (error) {
         if ((scope !== undefined || epoch !== null) && error instanceof StudioFollowOnHeld) { held = true; continue; }

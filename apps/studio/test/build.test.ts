@@ -11,6 +11,7 @@ const REPO_ROOT = path.resolve(STUDIO_APP_ROOT, "../..");
 
 const SHARED_STYLES = /^l-assets-[a-f0-9]{64}\.css$/;
 const BOARD_STYLES = /^l-board-[a-f0-9]{64}\.css$/;
+const SHOTS_STYLES = /^l-shots-[a-f0-9]{64}\.css$/;
 const CHECKS_STYLES = /^l-g-[a-f0-9]{64}\.css$/;
 const EDIT_STYLES = /^l-edit-[a-f0-9]{64}\.css$/;
 const DELIV_STYLES = /^l-deliv-[a-f0-9]{64}\.css$/;
@@ -138,6 +139,20 @@ describe("studio client build", () => {
     const scripts = (await Promise.all(outputs.filter((name) => name.endsWith(".js") && name !== chunk).map((name) => readFile(path.join(first, name), "utf8")))).join("\n");
     expect(scripts).not.toContain(marker);
     expect(scripts).toContain(`import("./${chunk}")`);
+    expect(scripts).toContain(`/${sheet}`);
+  }, BUILD_TIMEOUT_MS);
+
+  test("Shots and Shot list use a provenanced stylesheet without adding the strip to app.css", async () => {
+    const outputs = await outputsOf(first);
+    const sheets = outputs.filter((name) => SHOTS_STYLES.test(name));
+    expect(sheets).toHaveLength(1);
+    const sheet = sheets[0]!;
+    const css = await readFile(path.join(first, sheet));
+    expect(sheet).toBe(`l-shots-${sha256(css).slice(7)}.css`);
+    expect(css.toString()).toContain(".shot-strip");
+    expect(await readFile(path.join(first, "app.css"), "utf8")).not.toContain(".shot-strip");
+    expect(SHELL_HTML).not.toContain(sheet);
+    const scripts = (await Promise.all(outputs.filter((name) => name.endsWith(".js")).map((name) => readFile(path.join(first, name), "utf8")))).join("\n");
     expect(scripts).toContain(`/${sheet}`);
   }, BUILD_TIMEOUT_MS);
 

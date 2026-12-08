@@ -26,6 +26,7 @@ import { setupRoutes } from "./routes/setup.ts";
 import { operatorTariffRoutes } from "./operator-tariffs.ts";
 import { studioRoutes } from "./routes/studio.ts";
 import { stageRoutes } from "./routes/stages.ts";
+import { studioShotsRoutes } from "./routes/shots.ts";
 import { archiveRoutes } from "./routes/archive.ts";
 import { studioReviewRoutes } from "./routes/review.ts";
 import { studioMediaRoutes } from "./routes/media.ts";
@@ -179,6 +180,7 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     keysRoutes(browserSessionOf),
     limitsRoutes(browserSessionOf),
     studioRoutes(runtime),
+    studioShotsRoutes(runtime),
     stageRoutes(runtime),
     archiveRoutes(runtime),
     studioReviewRoutes(runtime),

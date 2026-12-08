@@ -83,7 +83,7 @@ export interface StudioDependencyGraph {
 }
 
 /** The SHA-256 of the bytes of contracts/studio-dependency-graph.json. */
-export const STUDIO_DEPENDENCY_GRAPH_BASE_SHA256 = "ce6c3e891b67f4d6692894f8825df93d2ff12f64e10858a9a696b722dfe56c12";
+export const STUDIO_DEPENDENCY_GRAPH_BASE_SHA256 = "8a1df825dbe2f96b95eae71e1f93414cdc06c142fd80052d8b1eb5a57f5ef867";
 /** The SHA-256 of the bytes of contracts/studio-dependency-graph.schema.json. */
 export const STUDIO_DEPENDENCY_GRAPH_SCHEMA_SHA256 = "c6608725a0580987cf376866fbf4d6c063e99e8ff8d67caec3d481eccac379c9";
 
@@ -628,6 +628,10 @@ export const STUDIO_DEPENDENCY_GRAPH_BASE = {
           "edge": "generated_from"
         },
         {
+          "selector": "shot-contract#design-for-board-study(shot-contract/{shotId})",
+          "edge": "generated_from"
+        },
+        {
           "selector": "constraints#picture",
           "edge": "generated_from"
         }
@@ -793,6 +797,18 @@ export const STUDIO_DEPENDENCY_GRAPH_BASE = {
           "edge": "derives"
         },
         {
+          "selector": "board-study/{shotId}",
+          "edge": "derives"
+        },
+        {
+          "selector": "board-study#revision(board-study/{shotId})",
+          "edge": "derives"
+        },
+        {
+          "selector": "shot-contract#design-for-shot-still(shot-contract/{shotId})",
+          "edge": "generated_from"
+        },
+        {
           "selector": "shot-contract/{shotId}",
           "edge": "generated_from"
         },
@@ -823,6 +839,10 @@ export const STUDIO_DEPENDENCY_GRAPH_BASE = {
       "inputs": [
         {
           "selector": "shot-still/{shotId}@approved",
+          "edge": "generated_from"
+        },
+        {
+          "selector": "shot-contract#design-for-take(shot-contract/{shotId})",
           "edge": "generated_from"
         },
         {
@@ -1941,6 +1961,26 @@ export const STUDIO_DEPENDENCY_GRAPH_BASE = {
       "source": "artifact",
       "args": "selector",
       "description": "The accepted takes of a passage's segments."
+    },
+    "board-study#revision": {
+      "source": "artifact",
+      "args": "selector",
+      "description": "The revision of the same-shot study, independent of its content digest."
+    },
+    "shot-contract#design-for-board-study": {
+      "source": "artifact",
+      "args": "selector",
+      "description": "The optional design parameters read by the shot's sketch."
+    },
+    "shot-contract#design-for-shot-still": {
+      "source": "artifact",
+      "args": "selector",
+      "description": "The optional design parameters read by the shot's still."
+    },
+    "shot-contract#design-for-take": {
+      "source": "artifact",
+      "args": "selector",
+      "description": "The optional design parameters read by the shot's take."
     },
     "script#line": {
       "source": "artifact",

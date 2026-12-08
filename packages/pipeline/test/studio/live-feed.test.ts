@@ -203,6 +203,73 @@ describe("the live feed around a database", () => {
     expect(studioLiveRead(head, 0, "all").events).toHaveLength(3);
   });
 
+  test("stale picture result markers are internal while the finished hold refreshes only the owner", async () => {
+    const db = new MemoryStateDatabase();
+    const live = withStudioLiveFeed(db, { clock });
+    const path = `${production}/stalePictureResults/op_picture`;
+    const marker = { format: "studio-stale-picture-result-v1", productionId: address.productionId, actionId: "action_picture", operationId: "op_picture", digest: "private-digest" };
+    for (const method of ["create", "set", "delete"] as const) {
+      await live.transaction(async (tx) => {
+        if (method === "delete") tx.delete(path);
+        else tx[method](path, marker);
+      });
+      await live.flushLive();
+    }
+    let head = await readStudioLiveHead(db, address);
+    expect(head.events).toEqual([]);
+    for (const audience of ["all" as const, seeing("shot-plan"), seeing("storyboard"), seeing("shot-review")]) {
+      expect(studioLiveRead(head, 0, audience)).toEqual({ events: [], position: 0, reset: false });
+    }
+    // Finishing the media action writes the production as well as the action, which is outside the production path.
+    await live.transaction(async (tx) => {
+      tx.set(production, { revision: 2 });
+      tx.set(hostedActionPath(address.accountId, marker.actionId), { result: { outcome: "held", reason: "prohibition" } });
+    });
+    await live.flushLive();
+    head = await readStudioLiveHead(db, address);
+    expect(studioLiveRead(head, 0, "all").events).toEqual([{ seq: 1, at: AT, stages: "all", kinds: ["work"] }]);
+    expect(studioLiveRead(head, 0, seeing("storyboard")).events).toEqual([]);
+    expect(studioLiveRead(head, 0, new Set(loadStudioStageRegistry().inPhaseOrder.map((stage) => stage.id))).events).toEqual([]);
+  });
+
+  test("the shot acceptance call index is internal while its stage call and owner record notify their audiences", async () => {
+    const db = new MemoryStateDatabase();
+    const live = withStudioLiveFeed(db, { clock });
+    const callId = `call_${"a".repeat(32)}`;
+    const candidateId = `cand_${"b".repeat(32)}`;
+    const index = `${production}/shotAcceptanceCalls/${callId}`;
+    const link = { format: "studio-shot-acceptance-call-v1", productionId: address.productionId, callId, candidateId };
+    for (const method of ["create", "set", "delete"] as const) {
+      await live.transaction(async (tx) => {
+        if (method === "delete") tx.delete(index);
+        else tx[method](index, link);
+      });
+      await live.flushLive();
+    }
+    let head = await readStudioLiveHead(db, address);
+    expect(head.events).toEqual([]);
+    for (const audience of ["all" as const, seeing("shot-plan"), seeing("storyboard")]) {
+      expect(studioLiveRead(head, 0, audience)).toEqual({ events: [], position: 0, reset: false });
+    }
+    // The finalizer creates these records in the same transaction; only the stage call and owner acceptance are visible.
+    await live.transaction(async (tx) => {
+      tx.create(`${production}/stageCalls/shot-plan/records/${callId}`, { id: callId });
+      tx.set(`${production}/stageCalls/shot-plan`, { callIds: [callId] });
+      tx.create(index, link);
+      tx.set(studioShotAcceptancePath(address, candidateId), { state: "recorded", ceilingMicros: 3000 });
+    });
+    await live.flushLive();
+    head = await readStudioLiveHead(db, address);
+    expect(studioLiveRead(head, 0, seeing("shot-plan")).events).toEqual([{ seq: 1, at: AT, stages: ["shot-plan"], kinds: ["call"] }]);
+    expect(studioLiveRead(head, 0, seeing("storyboard")).events).toEqual([]);
+    expect(studioLiveRead(head, 0, "all").events).toEqual([
+      { seq: 1, at: AT, stages: ["shot-plan"], kinds: ["call"] },
+      { seq: 2, at: AT, stages: "all", kinds: ["work"] },
+    ]);
+    expect(studioLiveRead(head, 0, new Set(loadStudioStageRegistry().inPhaseOrder.map((stage) => stage.id))).events)
+      .toEqual([{ seq: 1, at: AT, stages: ["shot-plan"], kinds: ["call"] }]);
+  });
+
   test("C-D: decision-price creates, replacements and deletions invalidate only the named stage without record data", async () => {
     const db = new MemoryStateDatabase();
     const live = withStudioLiveFeed(db, { clock });

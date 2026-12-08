@@ -31,7 +31,8 @@ import { effectiveStudioArtifacts, loadStudioLayers, readStudioEffectiveDocument
 import { compileStudioPlan } from "./plan-compile.ts";
 import { readStudioPlacement } from "./projects.ts";
 import { studioInstrumentCost } from "./control-standing.ts";
-import { checkShotDesign, loadStudioShotElementRegistry, studioShotElementContext, studioShotElementOffer } from "./shot-elements.ts";
+import { checkShotDesign, studioShotElementContext, studioShotElementOffer } from "./shot-elements.ts";
+import { loadStudioShotElementRegistry } from "./shot-element-registry.ts";
 import { validateShotContract, type ShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
 import { validateConstraints } from "../../../../core/src/studio/documents/constraints.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";

@@ -12,6 +12,7 @@ import type { StudioAgentsView, StudioProposalPageView } from "../../../packages
 import type { StudioCommissionCreateBody, StudioNewProductionChoices } from "./commission-contract.ts";
 import type { StudioChangeQuoteResult, StudioChangeRequestView, StudioChangeSendResult } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
 import type { StageId, StudioNoteAnchor, StudioProductionFrameView as StudioOwnerFrameView, StudioSpendView, StudioStageView as StudioOwnerStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import type { StudioShotFilter, StudioShotsView, StudioShotView } from "../../../packages/pipeline/src/hosted/studio/shot-phases.ts";
 import type { StudioToolsView, StudioToolView, StudioTechniqueView } from "../../../packages/pipeline/src/hosted/studio/tool-views.ts";
 import type { StudioArchivedItem, StudioArchivedView } from "../../../packages/pipeline/src/hosted/studio/production-archive.ts";
 import type { StudioResumeDeferral, StudioResumeItem, StudioResumeRefusalCode, StudioResumeView } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
@@ -209,6 +210,10 @@ export const api = {
   passkeySignIn: (challenge: string, response: Record<string, unknown>) => postJson<{ status: string; accountId: string }>("/auth/passkey/verify", { challenge, response }),
   studioHome: () => getJson<StudioHomeView>(withZone("/api/studio/home")),
   productionFrame: (productionId: string, signal?: AbortSignal) => getJson<StudioProductionFrameView>(withZone(productionPath(productionId)), undefined, signal),
+  productionShots: (productionId: string, filter: StudioShotFilter, signal?: AbortSignal) =>
+    getJson<StudioShotsView>(`${productionPath(productionId)}/shots?filter=${filter}`, undefined, signal),
+  productionShot: (productionId: string, shotId: string, signal?: AbortSignal) =>
+    getJson<StudioShotView>(`${productionPath(productionId)}/shots/${encodeURIComponent(shotId)}`, undefined, signal),
   stage: (productionId: string, stageId: string, signal?: AbortSignal) => getJson<StudioStageView>(withZone(stagePath(productionId, stageId)), undefined, signal),
   deliveryTimeline: (productionId: string, revision: number) => getJson<unknown>(`${productionPath(productionId)}/delivery/timeline/${encodeURIComponent(revision)}`, sessionToken),
   deliveryLink: (productionId: string, input: { readonly stageId: "destinations" | "archive"; readonly viewDigest: string; readonly file: string }) =>

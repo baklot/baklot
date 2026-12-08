@@ -71,6 +71,7 @@ function stillCard(view: StudioStageView, card: StillCard, actions: StageScreenA
     shotState(view, card.stamp, card.word, card.line),
     view.viewer.kind !== "owner" || card.retry == null ? null : retryRegion(view, card, card.retry, actions),
     h("p", { class: "meta" }, `${card.tries}. ${card.source}`),
+    view.viewer.kind === "owner" && card.shotHref !== undefined ? h("p", { class: "meta" }, h("a", { href: card.shotHref }, "All phases of this shot")) : null,
     card.earlier.length === 0 ? null : h(
       "details",
       { class: "still-earlier" },

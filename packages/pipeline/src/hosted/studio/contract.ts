@@ -524,6 +524,8 @@ export interface StudioStudyAuthorization {
   readonly callId: string;
   readonly bindingDigest: string;
   readonly callsHeadDigest: string;
+  /** Server-recorded candidate and confirmed work for a shot-design acceptance. Absent on older calls. */
+  readonly shotStudy?: { readonly candidateId: string; readonly workDigest: string };
   readonly source: {
     readonly artifacts: string;
     readonly production: string;

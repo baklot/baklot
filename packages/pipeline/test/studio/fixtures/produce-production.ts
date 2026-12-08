@@ -14,13 +14,14 @@ import { hostedProductionPath, type Json, type Production, type StateDatabase, t
 import { loadProviderCatalog, type ProviderCatalog } from "../../../src/hosted/provider-catalog.ts";
 import { canonicalStateJson } from "../../../src/hosted/state-values.ts";
 import { operationClassSettingsPath } from "../../../src/hosted/operation-class-settings.ts";
+import { deriveStudioBoard } from "../../../src/hosted/studio/board.ts";
 import { readStudioArtifact, writeStudioArtifact, type StudioArtifactWrite } from "../../../src/hosted/studio/artifact-store.ts";
 import { loadStudioBindingState, recompileStudioPlan, startStudioIntent } from "../../../src/hosted/studio/controller.ts";
 import { readStudioHead } from "../../../src/hosted/studio/controller-core.ts";
 import { studioArtifactInputDigest } from "../../../src/hosted/studio/graph.ts";
 import { commissionStudioProduction } from "../../../src/hosted/studio/production.ts";
 import { placeStudioProduction } from "../../../src/hosted/studio/projects.ts";
-import { studioDigest, type StudioArtifactSnapshot } from "../../../src/hosted/studio/contract.ts";
+import { studioDigest, type StudioArtifactSnapshot, type StudioRuntime } from "../../../src/hosted/studio/contract.ts";
 import type { StudioCompileDocument } from "../../../src/hosted/studio/plan-compile.ts";
 import { completeGateRecords, confirmedProduceRelease, f1Artifacts, gateReleaseFor, PRE_D3C_RELEASED_DOCUMENT_CHECKS } from "./synthetic-production.ts";
 
@@ -590,8 +591,19 @@ export async function seedF3(db: StateDatabase, options: { readonly clock: () =>
   for (const artifactId of studies) {
     await ensureMedia(db, seeded, { artifactId, type: "board-study", mediaType: "image/png", origin: "generation", generator: { provider: "fal", model: "fal-ai/flux/dev" }, summary: `Board study for ${artifactId}` });
   }
-  const studyRefs: ArtifactRef[] = studies.map((artifactId) => ({ artifactId, revision: 1, digest: f3MediaDigest(artifactId) }));
-  await ensureMedia(db, seeded, { artifactId: "board", type: "board", mediaType: "image/png", origin: "transform", inputs: studyRefs, summary: "Board from the board studies" });
+  // The real board composer records its index and exact study refs. Reviews are still opened and decided by each test's driver.
+  const boardRuntime = {
+    db, release, clock, leaseMs: 60_000,
+    media: { store: {
+      async put(_owner: unknown, bytes: Uint8Array, mediaType: string, guard?: (tx: StateTransaction) => Promise<unknown>) {
+        if (guard !== undefined) await db.transaction(async (tx) => { await guard(tx); });
+        const digest = studioDigest(JSON.parse(new TextDecoder().decode(bytes)));
+        await ensureOwnedMedia(db, address, digest, mediaType, clock);
+        return { digest, bytes: bytes.byteLength, mediaType, durationSeconds: null };
+      },
+    } },
+  } as unknown as StudioRuntime;
+  if (await deriveStudioBoard(boardRuntime, address, null) === null) throw new Error("F3 board could not be derived");
 
   const bound = await loadStudioBindingState(db, address, release);
   const plan = bound.artifacts.get("production-plan");

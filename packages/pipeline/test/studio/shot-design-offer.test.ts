@@ -19,7 +19,8 @@ import { studioDigest } from "../../src/hosted/studio/contract.ts";
 import { studioAfterChange } from "../../src/hosted/studio/change.ts";
 import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
 import { planProspectiveShotStudies, planStudioStudies } from "../../src/hosted/studio/intent-generation.ts";
-import { checkShotDesign, loadStudioShotElementRegistry, studioShotDesignForecast, studioShotElementOffer } from "../../src/hosted/studio/shot-elements.ts";
+import { checkShotDesign, studioShotDesignForecast, studioShotElementOffer } from "../../src/hosted/studio/shot-elements.ts";
+import { loadStudioShotElementRegistry } from "../../src/hosted/studio/shot-element-registry.ts";
 import { ADDRESS, ACCOUNT, seedWorld } from "./fixtures/produce-flow.ts";
 import { acceptStage, setOperationCaps, studioRuntime } from "./fixtures/l-prod-world.ts";
 

@@ -1,7 +1,8 @@
 import { validateShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
 import type { StudioProductionRead } from "./production-read.ts";
-import { loadStudioShotElementRegistry, studioShotElementStartItems, type StudioShotStartItem } from "./shot-elements.ts";
+import { studioShotElementStartItems, type StudioShotStartItem } from "./shot-elements.ts";
+import { loadStudioShotElementRegistry } from "./shot-element-registry.ts";
 
 /** Resolve the current authored design, not the compiled plan's intentionally stripped copy. */
 export function studioBoundShotStarts(read: StudioProductionRead, shotId: string, options: { readonly stillAttemptsRemaining?: number; readonly takeAttempts?: number } = {}): readonly StudioShotStartItem[] | undefined {

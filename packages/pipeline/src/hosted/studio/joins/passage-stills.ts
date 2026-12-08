@@ -8,7 +8,7 @@ import { readStudioProductionView } from "../controller.ts";
 import { sameStudioCommitFence, studioCommitFence, type StudioAddress } from "../controller-core.ts";
 import { graphStateOf, studioCandidate } from "../evaluation.ts";
 import { nextAttemptNumber } from "../generation.ts";
-import { studioArtifactInputDigest } from "../graph.ts";
+import { studioApprovedShotStudy, studioArtifactInputDigest } from "../graph.ts";
 import { ownedMedia } from "../production-transforms.ts";
 import { runStudioRenderJob } from "../render-receipt.ts";
 import { STUDIO_GATE_RELEASE } from "../release-data.ts";
@@ -85,6 +85,9 @@ export async function extractStudioPassageStill(rt: StudioRuntime, address: Stud
   const state = view.state;
   const source = passageStillSource(state, shotId);
   if (source === null) throw new StateConflict(`${shotId} is not a later segment of a stitched passage.`);
+  const approved = studioApprovedShotStudy(view, shotId);
+  if (!approved.ok) throw new StateConflict(`The still of ${shotId} needs its approved board study (${approved.reason}).`);
+  const study = approved.study;
   if ("unavailable" in source) throw new StateConflict(STUDIO_PASSAGE_STILL_WAITS);
   const snapshot = state.artifacts.get(source.take.artifactId);
   if (snapshot === undefined || snapshot.type !== "take" || snapshot.digest !== source.take.digest || !snapshot.artifactId.startsWith(`take/${source.fromShotId}/`)) {
@@ -92,13 +95,28 @@ export async function extractStudioPassageStill(rt: StudioRuntime, address: Stud
   }
   const take: ArtifactRef = { artifactId: snapshot.artifactId, revision: snapshot.revision, digest: snapshot.digest };
 
+  const inputsCurrent = async (tx: StateTransaction): Promise<void> => {
+    if (!sameStudioCommitFence(await studioCommitFence(tx, address), fence)) throw new StateConflict("The take, study or board approval moved while the still was cut.");
+    const takePointer = await tx.get<{ revision: number; digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, take.artifactId));
+    if (takePointer?.revision !== take.revision || takePointer.digest !== take.digest) throw new StateConflict("The take moved while the still was cut.");
+    const studyPointer = await tx.get<{ artifactId: string; type: string; revision: number; digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, study.artifactId));
+    if (studyPointer === null || studyPointer.artifactId !== study.artifactId || studyPointer.type !== "board-study" || studyPointer.revision !== study.revision || studyPointer.digest !== study.digest) {
+      throw new StateConflict("The approved board study moved while the still was cut.");
+    }
+    await ownedMedia(tx, address, take, ["video/mp4"]);
+  };
+
   // A still already cut from this take, and current, is the one to keep: cutting again would only repeat the same frame.
   const candidate = studioCandidate(state, "shot-still", shotId);
   if (candidate.ok && candidate.current) {
     const stored = await readStudioArtifact(rt.db, { ...address, artifactId: candidate.artifactId });
     const cutFromThisTake = stored?.revision.author.kind === "system" && stored.revision.author.component === STUDIO_PASSAGE_STILL_COMPONENT
-      && stored.revision.inputs?.some((input) => input.artifactId === take.artifactId && input.revision === take.revision && input.digest === take.digest) === true;
-    if (cutFromThisTake) return { kind: "current", artifactId: candidate.artifactId, take };
+      && stored.revision.inputs?.some((input) => input.artifactId === take.artifactId && input.revision === take.revision && input.digest === take.digest) === true
+      && stored.revision.inputs?.some((input) => input.artifactId === study.artifactId && input.revision === study.revision && input.digest === study.digest) === true;
+    if (cutFromThisTake) {
+      await rt.db.transaction(inputsCurrent);
+      return { kind: "current", artifactId: candidate.artifactId, take };
+    }
   }
 
   const media = await rt.media.store.stat(address, take.digest);
@@ -111,37 +129,31 @@ export async function extractStudioPassageStill(rt: StudioRuntime, address: Stud
   const job = (body: Pick<StudioRenderJob, "command" | "params">, input: StudioRenderJob["inputs"][number]): StudioRenderJob =>
     ({ schemaVersion: 1, jobId: `tech_${randomBytes(16).toString("hex")}`, ...body, inputs: [input], deadlineMs: 600000 });
   const takeInput = { name: "take.mp4", digest: take.digest, bytes: media.bytes, mediaType: "video/mp4" } as const;
-  // The decoded frame count, which the take gate reads (`ffprobe/review-count`): a container's `nb_frames` is optional and may not match.
-  const picture = decodedPicture(await runStudioRenderJob(rt, address, job({ command: "ffprobe/review-count", params: { input: takeInput.name } }, takeInput), owner, expectedEpoch));
+  // The decoded frame count comes from the take, and every tool call is fenced on the take and study.
+  await rt.db.transaction(inputsCurrent);
+  const picture = decodedPicture(await runStudioRenderJob(rt, address, job({ command: "ffprobe/review-count", params: { input: takeInput.name } }, takeInput), owner, expectedEpoch, inputsCurrent));
   if (picture === null || picture.frames < 1) throw new StateConflict(`The take of ${source.fromShotId} has no measurable picture.`);
 
-  /** The take the still is cut from is still the accepted one, the production is unchanged, and the take's media is owned and granted. */
-  const takeCurrent = async (tx: StateTransaction): Promise<void> => {
-   if (!sameStudioCommitFence(await studioCommitFence(tx, address), fence)) throw new StateConflict("The take moved while the still was cut.");
-   const pointer = await tx.get<{ revision: number; digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, take.artifactId));
-   if (pointer?.revision !== take.revision || pointer.digest !== take.digest) throw new StateConflict("The take moved while the still was cut.");
-   await ownedMedia(tx, address, take, ["video/mp4"]);
-  };
-  // Fenced twice before the worker grants the PNG: here, so a replaced take is never cut, and again inside the grant itself.
-  await rt.db.transaction(takeCurrent);
+  await rt.db.transaction(inputsCurrent);
   const made = await runStudioRenderJob(rt, address, job({
    command: "ffmpeg/passage-still", params: { input: takeInput.name, frame: `select=eq(n\\,${picture.frames - 1})`, output: "passage-still.png" },
-  }, takeInput), owner, expectedEpoch, takeCurrent);
+  }, takeInput), owner, expectedEpoch, inputsCurrent);
   const output = made.outputs[0];
   if (made.outputs.length !== 1 || output === undefined || output.mediaType !== "image/png" || output.bytes < 1) throw new StateConflict("The tool made no still.");
+  await rt.db.transaction(inputsCurrent);
   const measured = sizeOf(await runStudioRenderJob(rt, address, job(
    { command: "ffprobe/streams", params: { input: "still.png" } }, { name: "still.png", digest: output.digest, bytes: output.bytes, mediaType: "image/png" },
-  ), owner, expectedEpoch));
+  ), owner, expectedEpoch, inputsCurrent));
   if (measured === null || measured.width !== picture.width || measured.height !== picture.height) throw new StateConflict("The still the tool made is not the take's size.");
 
   const outputRef: ArtifactRef = { artifactId, revision: 1, digest: output.digest };
   const recheck = async (tx: StateTransaction): Promise<void> => {
-   await takeCurrent(tx);
+   await inputsCurrent(tx);
    await ownedMedia(tx, address, outputRef, ["image/png"]);
   };
   await rt.db.transaction(recheck);
   const prepared = await prepareStudioArtifactWrite(rt.db, {
-    ...address, artifactId, type: "shot-still", baseRevision: null, content: null, digest: output.digest, inputDigest: context.digest, inputs: [take], lineage: { from: "sources", refs: [take] },
+    ...address, artifactId, type: "shot-still", baseRevision: null, content: null, digest: output.digest, inputDigest: context.digest, inputs: [take, study], lineage: { from: "sources", refs: [take, study] },
     author: { kind: "system", component: STUDIO_PASSAGE_STILL_COMPONENT }, origin: "transform", summary: `The last frame of the accepted take of ${source.fromShotId}, cut for ${shotId}`,
   });
   const madeAt = new Date((rt.clock ?? Date.now)()).toISOString();

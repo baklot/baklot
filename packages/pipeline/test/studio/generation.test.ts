@@ -880,7 +880,7 @@ describe("recovery, retries and fences: a provider answer is never lost or resen
     expect((await budgets.getStationBudget(PRODUCTION, "sources"))!.reservedMicros).toBe(reserved);
   });
 
-  test("a review written between authorisation and consumption does not strand the operation: it dispatches", async () => {
+  test("a review between authorization and consumption cancels the unsent operation and permits a fresh attempt", async () => {
     const w = await world();
     const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
     const lease = await claim(w.db, enqueued.actionId, enqueued.production.revision);
@@ -903,8 +903,62 @@ describe("recovery, retries and fences: a provider answer is never lost or resen
     const permit = await operations.authorizeDispatch({ operationId: begun.operation.id, productionId: PRODUCTION, expectedRevision: lease.expectedRevision, lease: lease.lease });
     await openStudioIntentReview(w.db, ADDRESS, "screening", { release: w.seeded.release, eligibleReviewersByRole: { screener: [SCREENER] }, viewingDigests: [], workingDocumentsShown: [] }, { clock });
     await decideSingle(w.db, SCREENER, "approve");
-    await operations.consumeDispatch({ permit, productionId: PRODUCTION, expectedRevision: lease.expectedRevision, lease: lease.lease, transport: begun.prepared.transport });
-    expect((await operationOf(w.db, "shot/SH02/still/1"))!.dispatchConsumed).toBe(true);
+    const consume = { permit, productionId: PRODUCTION, expectedRevision: lease.expectedRevision, lease: lease.lease, transport: begun.prepared.transport };
+    await expect(operations.consumeDispatch(consume)).rejects.toThrow("studio artifacts or reviews moved after the admission it was reserved");
+    expect(await operationOf(w.db, "shot/SH02/still/1")).toMatchObject({ state: "dispatching", dispatchConsumed: false });
+    const cancelled = await executeStudioGeneration(w.db, ADDRESS, lease, w.runtime);
+    expect(cancelled.outcome).toMatchObject({ outcome: "not_submitted", operationId: begun.operation.id, reason: "dispatch_refused" });
+    expect(await operationOf(w.db, "shot/SH02/still/1")).toMatchObject({ state: "not_submitted" });
+    expect((await new BudgetRepository(w.db, ACCOUNT).getProductionBudget(PRODUCTION))?.reservedMicros).toBe(0);
+    expect(w.transport.sent).toHaveLength(0);
+    await expect(operations.consumeDispatch(consume)).rejects.toThrow();
+
+    const retried = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+    expect(retried.actionId).not.toBe(enqueued.actionId);
+    const finished = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, retried.actionId, retried.production.revision), w.runtime);
+    expect(finished.outcome).toMatchObject({ outcome: "result", artifactId: "shot-still/SH02/1" });
+    expect(w.transport.sent).toHaveLength(1);
+    expect((await attemptsOf(w.db)).map((attempt) => attempt.outcome)).toEqual(["not_submitted", "result"]);
+  });
+
+  test("reopening the board after authorization cancels the unsent still and requires a new approval", async () => {
+    const w = await world();
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+    const lease = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+    const begun = await beginStudioGeneration(w.db, ADDRESS, lease, w.runtime);
+    const operations = new OperationRepository(w.db, ACCOUNT, {
+      maxClockSkewMs: 0,
+      clock,
+      authority: createStudioOperationAuthority({
+        db: w.db,
+        accountId: ACCOUNT,
+        transport: w.transport,
+        quotes,
+        context: async (productionId) => {
+          const loaded = await loadStudioGenerationContext(w.db, { accountId: ACCOUNT, productionId }, w.seeded.release);
+          return { state: loaded.state, run: loaded.run, review: loaded.review };
+        },
+        clock,
+      }),
+    });
+    const permit = await operations.authorizeDispatch({ operationId: begun.operation.id, productionId: PRODUCTION, expectedRevision: lease.expectedRevision, lease: lease.lease });
+    const state = await loadStudioBindingState(w.db, ADDRESS, w.seeded.release);
+    const binding = studioGateBinding(state, INTENT_UNIT, "greenlight");
+    if (!binding.ok) throw new Error(`no greenlight binding: ${binding.reasons.join("; ")}`);
+    const production = await studioProduction(w.db, ADDRESS);
+    await openStudioReviewVersion(w.db, ADDRESS, { stage: "board", subject: { kind: "production" }, binding: binding.binding, eligibleReviewersByRole: REVIEWERS, viewingDigests: [], workingDocumentsShown: [], openedAtProductionRevision: production.revision }, { clock });
+
+    const consume = { permit, productionId: PRODUCTION, expectedRevision: lease.expectedRevision, lease: lease.lease, transport: begun.prepared.transport };
+    await expect(operations.consumeDispatch(consume)).rejects.toThrow("studio artifacts or reviews moved after the admission it was reserved");
+    const cancelled = await executeStudioGeneration(w.db, ADDRESS, lease, w.runtime);
+    expect(cancelled.outcome).toMatchObject({ outcome: "not_submitted", operationId: begun.operation.id });
+    expect(await operationOf(w.db, "shot/SH02/still/1")).toMatchObject({ state: "not_submitted" });
+    expect((await new BudgetRepository(w.db, ACCOUNT).getProductionBudget(PRODUCTION))?.reservedMicros).toBe(0);
+    expect(w.transport.sent).toHaveLength(0);
+    await expect(operations.consumeDispatch(consume)).rejects.toThrow();
+    const refusal = await refusalOf(enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock }));
+    expect(refusal.message).toBe("intent has not passed");
+    expect(refusal.reasons).toContain("intent");
   });
 
   test("one preparation serves admission and dispatch: a transport whose preparation differs on every call still dispatches the one it admitted", async () => {
@@ -1467,19 +1521,41 @@ describe("recovery, retries and fences: a provider answer is never lost or resen
     const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH01", artifact: "shot-still" }, { release: w.seeded.release, clock });
     const state = await loadStudioBindingState(w.db, ADDRESS, w.seeded.release);
     const plan = state.artifacts.get("production-plan");
-    if (plan === undefined) throw new Error("F3 has no plan revision");
+    const study = state.artifacts.get("board-study/SH01");
+    if (plan === undefined || study === undefined) throw new Error("F3 has no plan or SH01 board study revision");
+    const inputs = [plan, study].map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest }));
     const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: PRODUCTION, unitId: enqueued.payload.logicalStepId, operation: "studio.transform" }, state: w.db, store: w.runtime.artifacts });
     const { digest } = await owned.put(syntheticPng(320, 180, "gradient"), "image/png");
     await writeStudioArtifact(
       w.db,
-      { lineage: { from: "sources", refs: [{ artifactId: "production-plan", revision: plan.revision, digest: plan.digest }] }, accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "shot-still/SH01/1", type: "shot-still", baseRevision: null, content: null, digest, author: SYSTEM, origin: "transform", summary: "published before the finish", inputs: [{ artifactId: "production-plan", revision: plan.revision, digest: plan.digest }], inputDigest: enqueued.payload.inputDigest },
+      { lineage: { from: "sources", refs: inputs }, accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "shot-still/SH01/1", type: "shot-still", baseRevision: null, content: null, digest, author: SYSTEM, origin: "transform", summary: "published before the finish", inputs, inputDigest: enqueued.payload.contextDigest ?? enqueued.payload.inputDigest },
       { clock },
     );
-    const finished = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, enqueued.actionId, enqueued.production.revision), w.runtime);
+    const finished = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, enqueued.actionId, enqueued.production.revision), { ...w.runtime, renderer: { async render() { throw new Error("a published transform must not render twice"); } } });
     expect(finished.outcome).toMatchObject({ outcome: "result", artifactId: "shot-still/SH01/1", revision: 1, digest });
     expect(await attemptsOf(w.db)).toHaveLength(1);
     expect(await operationOf(w.db, "shot/SH01/still/1")).toBeNull();
     expect((await budgets.getStationBudget(PRODUCTION, "sources"))!.reservedMicros).toBe(reservedBefore);
+  });
+
+  test.each(["missing", "other shot"] as const)("a published transform with %s study lineage cannot be reused", async (lineage) => {
+    const w = await world();
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH01", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    const state = await loadStudioBindingState(w.db, ADDRESS, w.seeded.release);
+    const plan = state.artifacts.get("production-plan");
+    const otherStudy = state.artifacts.get("board-study/SH02");
+    if (plan === undefined || otherStudy === undefined) throw new Error("F3 has no plan or SH02 board study revision");
+    const inputs = (lineage === "missing" ? [plan] : [plan, otherStudy]).map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest }));
+    const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: PRODUCTION, unitId: enqueued.payload.logicalStepId, operation: "studio.transform" }, state: w.db, store: w.runtime.artifacts });
+    const { digest } = await owned.put(syntheticPng(320, 180, "gradient"), "image/png");
+    await writeStudioArtifact(
+      w.db,
+      { lineage: { from: "sources", refs: inputs }, accountId: ACCOUNT, productionId: PRODUCTION, artifactId: "shot-still/SH01/1", type: "shot-still", baseRevision: null, content: null, digest, author: SYSTEM, origin: "transform", summary: "published with mismatched lineage", inputs, inputDigest: enqueued.payload.contextDigest ?? enqueued.payload.inputDigest },
+      { clock },
+    );
+    await expect(executeStudioGeneration(w.db, ADDRESS, await claim(w.db, enqueued.actionId, enqueued.production.revision), w.runtime)).rejects.toThrow("shot-still/SH01/1 is not bound to its approved board study");
+    expect(await attemptsOf(w.db)).toHaveLength(0);
+    expect(w.transport.sent).toHaveLength(0);
   });
 });
 

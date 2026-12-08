@@ -539,6 +539,10 @@
           "edge": "generated_from"
         },
         {
+          "selector": "shot-contract#design-for-board-study(shot-contract/{shotId})",
+          "edge": "generated_from"
+        },
+        {
           "selector": "constraints#picture",
           "edge": "generated_from"
         }
@@ -704,6 +708,18 @@
           "edge": "derives"
         },
         {
+          "selector": "board-study/{shotId}",
+          "edge": "derives"
+        },
+        {
+          "selector": "board-study#revision(board-study/{shotId})",
+          "edge": "derives"
+        },
+        {
+          "selector": "shot-contract#design-for-shot-still(shot-contract/{shotId})",
+          "edge": "generated_from"
+        },
+        {
           "selector": "shot-contract/{shotId}",
           "edge": "generated_from"
         },
@@ -734,6 +750,10 @@
       "inputs": [
         {
           "selector": "shot-still/{shotId}@approved",
+          "edge": "generated_from"
+        },
+        {
+          "selector": "shot-contract#design-for-take(shot-contract/{shotId})",
           "edge": "generated_from"
         },
         {
@@ -1852,6 +1872,26 @@
       "source": "artifact",
       "args": "selector",
       "description": "The accepted takes of a passage's segments."
+    },
+    "board-study#revision": {
+      "source": "artifact",
+      "args": "selector",
+      "description": "The revision of the same-shot study, independent of its content digest."
+    },
+    "shot-contract#design-for-board-study": {
+      "source": "artifact",
+      "args": "selector",
+      "description": "The optional design parameters read by the shot's sketch."
+    },
+    "shot-contract#design-for-shot-still": {
+      "source": "artifact",
+      "args": "selector",
+      "description": "The optional design parameters read by the shot's still."
+    },
+    "shot-contract#design-for-take": {
+      "source": "artifact",
+      "args": "selector",
+      "description": "The optional design parameters read by the shot's take."
     },
     "script#line": {
       "source": "artifact",

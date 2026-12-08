@@ -7,7 +7,8 @@ import {
 import { artifactTypeSchema, digestSchema, type ArtifactRef, type CreativeStation, type StudioMedium } from "../../../../core/src/studio/common.ts";
 import { validateConstraints } from "../../../../core/src/studio/documents/constraints.ts";
 import { validateShotContract, type ShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
-import { checkShotDesign, loadStudioShotElementRegistry, studioShotDesignForecast, studioShotElementOffer } from "./shot-elements.ts";
+import { checkShotDesign, studioShotDesignForecast, studioShotElementOffer } from "./shot-elements.ts";
+import { loadStudioShotElementRegistry } from "./shot-element-registry.ts";
 import { studioShotCandidateQuote, type StudioShotCandidateQuote } from "./shot-plan-quote.ts";
 import { STUDIO_SHOT_ACCEPTANCE_FORMAT, studioShotAcceptancePath, studioShotAcceptanceSchema } from "./shot-acceptance.ts";
 import { assertStudioPriceFence } from "./price-fence.ts";

@@ -56,6 +56,10 @@ import { LazySheetTimeout, loadCapabilitiesStyles } from "./lazy-sheet.ts";
 import { loadWorkspaceStyles } from "./workspace-styles.ts";
 import { loadSharedStyles } from "./shared-styles.ts";
 import { loadBoardStyles } from "./board-styles.ts";
+import { loadShotsStyles } from "./shots-styles.ts";
+// Opened-shot and filmstrip rendering stay out of the initial screen's JS, just as their stylesheet does.
+const shotsScreen = () => import("./screens/shots.ts");
+const shotScreen = () => import("./screens/shot.ts");
 import { stagePath } from "./stage/head.ts";
 import { STUDIO_BOOTED, STUDIO_UPDATED } from "./update-notice.ts";
 import type { StudioCoverage } from "../../../packages/pipeline/src/hosted/studio/provider-coverage.ts";
@@ -136,6 +140,8 @@ const HANDLERS: Readonly<Record<(typeof STUDIO_CLIENT_PATHS)[number], RouteHandl
   "/studio/:productionId/team": (context) => guarded(context, (_context, signedIn) => renderTeam(context, signedIn)),
   "/studio/:productionId/settings": (context) => guarded(context, (_context, signedIn) => renderSettings(context, signedIn)),
   "/studio/:productionId/checkpoints/:checkpoint": (context) => guarded(context, (_context, signedIn) => renderCheckpoint(context, signedIn)),
+  "/studio/:productionId/shots": (context) => guarded(context, renderShots),
+  "/studio/:productionId/shots/:shotId": (context) => guarded(context, renderShots),
   "/studio/:productionId/:stageId": (context) => guarded(context, (_context, signedIn) => renderStage(context, signedIn)),
   "/studio/:productionId/:stageId/requests/:requestId": (context) => guarded(context, renderQuote),
   "/studio/:productionId/:stageId/proposals/:proposalId": (context) => guarded(context, renderProposal),
@@ -933,6 +939,37 @@ async function renderStage(context: RouteContext, signedIn: SessionView, notice 
       context.signal,
     ),
   });
+}
+
+/** The filmstrip and an opened shot are read-only. Decisions stay on the stage pages they link to. */
+async function renderShots(context: RouteContext, signedIn: SessionView): Promise<void> {
+  const productionId = context.params.productionId ?? "";
+  const shotId = context.params.shotId;
+  const frame = await api.productionFrame(productionId, context.signal);
+  if (context.signal.aborted) return;
+  if (frame.viewer.kind !== "owner" || !("shots" in frame) || frame.shots === undefined) return renderNotFound();
+  const styled = loadShotsStyles().catch(() => undefined);
+  let content: HTMLElement;
+  if (shotId === undefined) {
+    const filter = context.query.get("filter") === "waiting" ? "waiting" : "all";
+    const [view, screen] = await Promise.all([api.productionShots(productionId, filter, context.signal).catch(unlessNotFound), shotsScreen(), styled]);
+    if (context.signal.aborted) return;
+    if (view === null) return renderNotFound();
+    content = screen.shotsScreen(view);
+  } else {
+    const [view, screen] = await Promise.all([api.productionShot(productionId, shotId, context.signal).catch(unlessNotFound), shotScreen(), styled]);
+    if (context.signal.aborted) return;
+    if (view === null) return renderNotFound();
+    content = screen.shotScreen(view, signedIn.csrfToken, (path) => router.navigate(path));
+  }
+  drawChrome({ place: null, frame });
+  show(shotId === undefined ? "shots" : "shot", `${shotId ?? "Shots"} · ${frame.title}`, [frameShell(frame, null, content)]);
+  const fragment = /^#(phase-[a-z-]+)$/.exec(location.hash)?.[1];
+  if (fragment !== undefined) {
+    const phase = document.getElementById(fragment);
+    phase?.scrollIntoView();
+    phase?.focus({ preventScroll: true });
+  }
 }
 
 function showStageNotFound(frame: StudioProductionFrameView): void {
