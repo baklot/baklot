@@ -164,9 +164,11 @@ export async function studioOwnerAdmissionFrom(
 export async function studioOwnerAdmissionMatches(
   reader: Pick<StateTransaction, "get">,
   person: { readonly accountId: string; readonly email: string },
-  stamp: StudioOwnerAdmissionStamp,
+  stamp: unknown,
 ): Promise<boolean> {
-  if (!positiveInteger(stamp.ownerTerm) || !positiveInteger(stamp.admissionGeneration)) return false;
+  if (stamp === null || typeof stamp !== "object" || Array.isArray(stamp)) return false;
+  const recorded = stamp as Record<string, unknown>;
+  if (!positiveInteger(recorded.ownerTerm) || !positiveInteger(recorded.admissionGeneration)) return false;
   const current = await studioOwnerAdmissionFrom(reader, person);
-  return current !== null && current.ownerTerm === stamp.ownerTerm && current.admissionGeneration === stamp.admissionGeneration;
+  return current !== null && current.ownerTerm === recorded.ownerTerm && current.admissionGeneration === recorded.admissionGeneration;
 }

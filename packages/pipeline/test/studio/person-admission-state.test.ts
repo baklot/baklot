@@ -103,6 +103,8 @@ describe("owner authority snapshots", () => {
     expect(stamp).toEqual({ ownerTerm: 1, admissionGeneration: 1 });
     if (stamp === null) throw new Error("owner was not admitted");
     expect(await studioOwnerAdmissionMatches(db, person, stamp)).toBe(true);
+    expect(await studioOwnerAdmissionMatches(db, person, undefined)).toBe(false);
+    expect(await studioOwnerAdmissionMatches(db, person, { ownerTerm: 1 })).toBe(false);
 
     const writeAs = (value: string) => db.transaction(async (tx) => {
       if (!await studioOwnerAdmissionMatches(tx, person, stamp)) return false;
