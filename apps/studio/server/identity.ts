@@ -107,11 +107,11 @@ export async function readIdentity(tx: Pick<StateTransaction, "get">, email: str
 }
 
 /** Writes both identity records. Call it after every read in the transaction (the store refuses a read after a write). */
-export function writeIdentity(tx: StateTransaction, email: string, accountId: string, now: number, enrolledPasskeys: number = 0, proof?: StudioProofMarker): void {
+export function writeIdentity(tx: StateTransaction, email: string, accountId: string, now: number, enrolledPasskeys: number = 0, proof?: StudioProofMarker, requireGeneration = requiresStrictAdmission(tx)): void {
   const normalized = normalizeEmail(email);
   tx.create<StudioIdentityRecord>(identityPath(normalized), { format: "studio-identity-v1", accountId, email: normalized, createdAt: now });
   tx.create<StudioAccountRecord>(accountPath(accountId), { format: "studio-account-v1", email: normalized, createdAt: now,
-    ...(proof === undefined ? (requiresStrictAdmission(tx) ? { admissionGeneration: 1 } : {}) : { proof }) });
+    ...(proof === undefined ? (requireGeneration ? { admissionGeneration: 1 } : {}) : { proof }) });
   tx.create<StoredPasskeySummary>(passkeySummaryPath(accountId), { format: "studio-passkey-summary-v1", active: enrolledPasskeys, complete: true });
 }
 

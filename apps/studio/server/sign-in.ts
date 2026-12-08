@@ -1,7 +1,7 @@
 import { randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { studioInvitationAdmitsFrom } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { requiresStrictAdmission } from "../../../packages/pipeline/src/hosted/studio/admission-reader.ts";
-import { studioOwnerTermFrom } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
+import { studioOwnerTermFrom, studioPersonGeneration } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
 import { authDatabaseUidMatches } from "./auth-database-uid.ts";
 import type { StudioMail, StudioServerDeps } from "./deps.ts";
 import { createResendSender, ResendRefusal } from "./mail.ts";
@@ -295,10 +295,14 @@ export async function verifySignInCode(deps: StudioServerDeps, rawEmail: string,
       tx.set<StudioEmailCodeRecord>(codePath(email), { ...record, attempts: record.attempts + 1 });
       return { kind: "refused" };
     }
+    const strict = deps.databaseUid !== undefined || requiresStrictAdmission(tx);
+    const admissionGeneration = strict ? (existing === null ? 1 : studioPersonGeneration(account)) : undefined;
     tx.set<StudioEmailCodeRecord>(codePath(email), { ...record, consumedAt: now });
     const accountId = existing ?? mintAccountId();
-    if (existing === null) writeIdentity(tx, email, accountId, now);
-    const token = openSession(tx, { accountId, email, origin: "email_code", now, fresh: true, ...(deps.databaseUid === undefined ? {} : { databaseUid: deps.databaseUid }) });
+    if (existing === null) writeIdentity(tx, email, accountId, now, 0, undefined, strict);
+    const token = openSession(tx, { accountId, email, origin: "email_code", now, fresh: true,
+      ...(deps.databaseUid === undefined ? {} : { databaseUid: deps.databaseUid }),
+      ...(admissionGeneration === undefined ? {} : { admissionGeneration }) });
     return { kind: "signed_in", accountId, token, expiresAt: sessionExpiryFor("email_code", now) };
   });
 }

@@ -124,6 +124,16 @@ describe("owner admission on mounted production routes", () => {
       const reapprovedClient = await registeredClient(port);
       const reapproved = await connectAgent(port, deps, owner, reapprovedClient, verifierOf());
       expect(await verifyAccessToken(deps, reapproved.access)).not.toBeNull();
+      // Model the generation that a coordinated admission-loss writer will commit; that writer is not exercised here.
+      await db.transaction(async (tx) => {
+        const account = await tx.get<Record<string, unknown>>(`studioAccounts/${ACCOUNT}`);
+        if (account === null) throw new Error("fixture account missing");
+        tx.set(`studioAccounts/${ACCOUNT}`, { ...account, admissionGeneration: 2 });
+      });
+      expect((await request(port, owner, "GET", "/auth/session")).status).toBe(401);
+      expect(await verifyAccessToken(deps, reapproved.access)).toBeNull();
+      const fresh = await signIn(deps, ACCOUNT);
+      expect((await request(port, fresh, "GET", "/auth/session")).status).toBe(200);
     });
   });
 });

@@ -2,7 +2,7 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingHttpHeaders } from "node:http";
 import type { StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { requiresStrictAdmission } from "../../../packages/pipeline/src/hosted/studio/admission-reader.ts";
-import { studioOwnerTermFrom } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
+import { studioOwnerTermFrom, studioPersonGeneration } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
 import { authDatabaseUidMatches } from "./auth-database-uid.ts";
 import type { StudioConfig } from "./config.ts";
 import type { StudioServerDeps } from "./deps.ts";
@@ -37,6 +37,7 @@ export interface StudioSessionRecord {
   readonly createdAt: number;
   readonly expiresAt: number;
   readonly databaseUid?: string;
+  readonly admissionGeneration?: number;
   readonly freshUntil?: number;
 }
 
@@ -93,7 +94,7 @@ export function sessionTokenOf(headers: IncomingHttpHeaders, cookieName: string)
 /** Creates a session inside the caller's transaction and returns its token, which the caller sets as the cookie. */
 export function openSession(
   tx: StateTransaction,
-  input: { readonly accountId: string; readonly email: string; readonly origin: SessionOrigin; readonly now: number; readonly fresh: boolean; readonly databaseUid?: string },
+  input: { readonly accountId: string; readonly email: string; readonly origin: SessionOrigin; readonly now: number; readonly fresh: boolean; readonly databaseUid?: string; readonly admissionGeneration?: number },
 ): string {
   const token = randomBytes(32).toString("hex");
   const record: StudioSessionRecord = {
@@ -104,6 +105,7 @@ export function openSession(
     createdAt: input.now,
     expiresAt: sessionExpiryFor(input.origin, input.now),
     ...(input.databaseUid === undefined ? {} : { databaseUid: input.databaseUid }),
+    ...(input.admissionGeneration === undefined ? {} : { admissionGeneration: input.admissionGeneration }),
     ...(input.fresh ? { freshUntil: input.now + FRESH_WINDOW_MS } : {}),
   };
   tx.create<StudioSessionRecord>(sessionPath(token), record);
@@ -184,6 +186,9 @@ async function evaluate(deps: StudioServerDeps, reader: Pick<StateTransaction, "
     standing = await studioStandingOf(deps.config, reader, account.email);
   } else {
     if (!(await personAdmitted(deps, reader, { email: account?.email ?? "", accountId: record.accountId, account }))) return { kind: "inadmissible" };
+    if (deps.databaseUid !== undefined || requiresStrictAdmission(reader)) {
+      if (!Number.isSafeInteger(record.admissionGeneration) || record.admissionGeneration !== studioPersonGeneration(account)) return { kind: "dead" };
+    }
     const email = normalizeEmail(account?.email ?? "");
     const owner = deps.databaseUid !== undefined || requiresStrictAdmission(reader) ? await studioOwnerTermFrom(reader, email) !== null : deps.config.accounts.includes(email);
     standing = owner ? "owner" : "member";
