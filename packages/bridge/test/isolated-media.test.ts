@@ -10,6 +10,8 @@ import { discardSource, frameTimelineInspection, IsolatedMediaClient } from "../
 import type { ArtifactDigest, ShotId } from "../../core/src/domain.ts";
 import type { ArtifactStore, AssemblyRequest, StoredArtifact, TechnicalExpectation } from "../../core/src/ports.ts";
 import { hostedContentDigest } from "../../pipeline/src/hosted/intent.ts";
+import { loadStudioPack } from "../../pipeline/src/hosted/studio/pack/load.ts";
+import { TimelineInspectionUnavailableError } from "../src/isolated-media.ts";
 
 const digest = (bytes: Uint8Array) => `sha256:${createHash("sha256").update(bytes).digest("hex")}` as ArtifactDigest;
 function fixturePng(width: number, height: number, options?: { colorType?: number; emptyIdat?: boolean }): Buffer {
@@ -431,6 +433,7 @@ describe("IsolatedMediaClient", () => {
  });
  it("requires exact isolated timeline archive and approved source-set bindings", async () => {
   const dir = await mkdtemp(join(tmpdir(), "timeline-bindings-"));
+  const decoder = loadStudioPack().code.decoder as Record<string, (path: string, request: Readonly<Record<string, unknown>>, dir: string) => Promise<unknown>>;
   try {
    const store = new MemoryTestStore(dir), archive = await store.put(Buffer.from("timeline archive"), "application/zip");
    const contentDigest = digest(Buffer.from("content")), source = digest(Buffer.from("source"));
@@ -438,6 +441,12 @@ describe("IsolatedMediaClient", () => {
    const expectedOutcome = { kind: "rendered" as const, digest: source, frames: 24, speech: [], shotBoundaries: [], cadence: { establishFrames: 0, resolveFrames: 0 }, timelineBundle: { archiveDigest: archive.digest, contentDigest } };
    const measurements = { narrationMeasurements: [], effectMeasurements: [], bedMeasurements: [], scoreMeasurement: null };
    const request = { archiveDigest: archive.digest, contentDigest, expectedSourceDigests: [source], expectedRequest, expectedOutcome, ...measurements };
+   let read = false, sent = false;
+   const unavailable = new IsolatedMediaClient({ put: store.put.bind(store), verify: store.verify.bind(store), get: async () => { read = true; return null; } }, { localRunner: async () => { sent = true; return Buffer.from("{}"); } });
+   await expect(unavailable.inspectTimelineArchive(request)).rejects.toBeInstanceOf(TimelineInspectionUnavailableError);
+   expect(read).toBe(false);
+   expect(sent).toBe(false);
+   decoder.inspect_timeline_archive = async () => null;
    const authority = { requestDigest: hostedContentDigest(expectedRequest), outcomeDigest: hostedContentDigest(expectedOutcome), measurementDigest: hostedContentDigest(measurements) };
    let response: unknown = { sourceDigest: archive.digest, archiveDigest: archive.digest, contentDigest, expectedSourceDigests: [source], verified: true, ...authority };
    const client = new IsolatedMediaClient(store, { localRunner: async (operation, metadata, bytes) => { expect(operation).toBe("inspect_timeline_archive"); expect(bytes.toString()).toBe("timeline archive"); expect(metadata).toMatchObject({ sourceDigest: archive.digest, contentDigest, expectedSourceDigests: [source] }); return Buffer.from(JSON.stringify(response)); } });
@@ -454,6 +463,44 @@ describe("IsolatedMediaClient", () => {
    await expect(client.inspectTimelineArchive(request)).rejects.toThrow("binding mismatch");
    await expect(client.inspectTimelineArchive({ ...request, expectedSourceDigests: [source, source] })).rejects.toThrow("Invalid timeline archive binding");
    await expect(client.inspectTimelineArchive({ ...request, expectedSourceDigests: [digest(Buffer.from("different source"))] })).rejects.toThrow("source set does not match");
+  } finally { delete decoder.inspect_timeline_archive; await rm(dir, { recursive: true, force: true }); }
+ });
+ it("dispatches framed archives to a linked decoder extension in a subprocess", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "timeline-worker-"));
+  try {
+   await writeFile(join(dir, "timeline.otio"), "timeline fixture");
+   const zipped = Bun.spawnSync(["zip", "-q", "archive.zip", "timeline.otio"], { cwd: dir, stdout: "pipe", stderr: "pipe" });
+   expect(zipped.exitCode).toBe(0);
+   const bytes = await readFile(join(dir, "archive.zip")), archiveDigest = digest(bytes);
+   const starter = new URL("../../../packs/starter/index.ts", import.meta.url).pathname;
+   const preload = join(dir, "preload.ts");
+   const extension = `import { pack } from ${JSON.stringify(starter)};
+import { readFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+export { default as packManifest } from ${JSON.stringify(new URL("../../../packs/starter/pack.json", import.meta.url).pathname)};
+export { default as packRelease } from ${JSON.stringify(new URL("../../../packs/starter/release.json", import.meta.url).pathname)};
+export { default as packEvidence } from ${JSON.stringify(new URL("../../../packs/starter/content/evidence.json", import.meta.url).pathname)};
+export function packRoot() { return ${JSON.stringify(new URL("../../../packs/starter/", import.meta.url).pathname)}; }
+export const packCode = { ...pack, decoder: { ...pack.decoder, inspect_timeline_archive: async (path, request) => {
+ const bytes = await readFile(path);
+ const hash = "sha256:" + createHash("sha256").update(bytes).digest("hex");
+ if (bytes.subarray(0, 4).toString("hex") !== "504b0304" || request.contentDigest !== hash) throw new Error("archive binding mismatch");
+ return { verified: true, sourceDigest: request.sourceDigest, contentDigest: hash };
+} } };`;
+   await writeFile(preload, `Bun.plugin({ name: "test-pack", setup(build) { build.onLoad({ filter: /pack-link\\.ts$/ }, () => ({ contents: ${JSON.stringify(extension)}, loader: "ts" })); } });`);
+   const worker = new URL("../inspection-worker/decode.ts", import.meta.url).pathname;
+   const run = async (payload: Buffer, contentDigest: string) => {
+    const metadata = { operation: "inspect_timeline_archive", sourceDigest: archiveDigest, contentDigest };
+    const framed = frameTimelineInspection(metadata, Readable.from([payload]));
+    const chunks: Buffer[] = []; for await (const chunk of framed.stream) chunks.push(Buffer.from(chunk));
+    return Bun.spawnSync([process.execPath, "--preload", preload, worker, "timeline-v1"], { stdin: Buffer.concat(chunks), stdout: "pipe", stderr: "pipe" });
+   };
+   const accepted = await run(bytes, archiveDigest);
+   expect(accepted.exitCode).toBe(0);
+   expect(JSON.parse(accepted.stdout.toString())).toEqual({ verified: true, sourceDigest: archiveDigest, contentDigest: archiveDigest });
+   expect((await run(bytes, digest(Buffer.from("changed binding")))).exitCode).not.toBe(0);
+   const changed = Buffer.from(bytes); changed[changed.length - 1] = changed[changed.length - 1]! ^ 1;
+   expect((await run(changed, archiveDigest)).exitCode).not.toBe(0);
   } finally { await rm(dir, { recursive: true, force: true }); }
  });
  it("frames large timeline metadata without mixing it into source bytes", async () => {
