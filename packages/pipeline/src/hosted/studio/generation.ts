@@ -365,10 +365,6 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
   const approved = studioApprovedShotStudy(context, target.shotId);
   if (!approved.ok) refuse(`a still of ${target.shotId} needs its approved board study`, [approved.reason]);
  }
- if (kind === "take" && target.authority?.kind === "retry") {
-  const blocked = studioRetryBlock(context, target.shotId, kind);
-  if (blocked !== null) refuse(`a take retry of ${target.shotId} needs its current approvals`, [blocked]);
- }
  // A person's act that reaches a held step retries the hold the run is in now. This is the run the commit below is fenced on (the production
  // revision was read before it), so what the driver read earlier, however stale, cannot spend the act on a hold that has moved, or twice.
  const act = target.authority !== undefined && studioPersonsAct(target.authority) ? target.authority : null;
@@ -377,6 +373,10 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
  // A Try again is the owner's call on one step. Its record names the shot and the kind of step, and it is no authority for any other, held or
  // not: another shot's first try, or the step that follows the one it covered, is the production's own work and is queued as finished work.
  if (act !== null && act.kind === "retry" && !(await studioActCoverage(db, address, review, act)).has(coverageKey(target.shotId, kind))) refuse(`this Try again names another step than the ${target.artifact} of ${target.shotId}`, [unit.id]);
+ if (kind === "take" && target.authority?.kind === "retry") {
+  const blocked = studioRetryBlock(context, target.shotId, kind);
+  if (blocked !== null) refuse(`a take retry of ${target.shotId} needs its current approvals`, [blocked]);
+ }
  if (target.endFrame !== undefined) refuse("a bridge take is unavailable until its continuity check is armed", ["unarmed"]);
  const steering = target.steering ?? [];
  if (!Array.isArray(steering) || steering.some((line) => typeof line !== "string" || line.trim().length === 0)) refuse("invalid generation steering", []);
