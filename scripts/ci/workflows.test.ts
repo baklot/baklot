@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) return {};
@@ -40,11 +41,24 @@ function violations(name: string, source: string): string[] {
     const attest = actions.findIndex((step) => typeof step.uses === "string" && step.uses.startsWith("actions/attest-build-provenance@") && !step.if && !step["continue-on-error"]);
     const upload = actions.findIndex((step) => typeof step.uses === "string" && step.uses.startsWith("actions/upload-artifact@"));
     if (attest < 0 || upload <= attest) errors.push("image attestation missing or skipped");
+    if (upload >= 0 && object(actions[upload].with)["retention-days"] !== 90) errors.push("staged digests must remain available for retries");
+    const concurrency = object(object(jobs.promote).concurrency);
+    if (concurrency.group !== "baklot-release-promotion" || concurrency["cancel-in-progress"] !== false || concurrency.queue !== "max") errors.push("promotion concurrency");
+    const gateSteps = object(jobs.gate).steps;
+    if (!Array.isArray(gateSteps) || !gateSteps.some((step) => object(step).run === "bash scripts/ci/check-release-immutability.sh" && !object(step).if && !object(step)["continue-on-error"])) errors.push("immutable release policy check missing");
+    const promotion = object(jobs.promote).steps;
+    const promotionSteps = Array.isArray(promotion) ? promotion.map((step) => object(step)) : [];
+    const manifestAttest = promotionSteps.findIndex((step) => typeof step.uses === "string" &&
+      step.uses.startsWith("actions/attest-build-provenance@") && !step.if && !step["continue-on-error"] &&
+      object(step.with)["subject-path"] === "${{ runner.temp }}/release-manifest.json");
+    const manifestPublish = promotionSteps.findIndex((step) => typeof step.run === "string" &&
+      step.run.includes("bash scripts/ci/publish-release-manifest.sh") && !step.if && !step["continue-on-error"]);
+    if (manifestAttest < 0 || manifestPublish <= manifestAttest) errors.push("manifest attestation or publication missing");
     for (const [job, expected] of Object.entries({
       gate: { contents: "read", actions: "read" },
       "studio-build": { contents: "read" },
       images: { contents: "read", actions: "read", packages: "write", "id-token": "write", attestations: "write" },
-      promote: { contents: "read", actions: "read", packages: "read", attestations: "read" },
+      promote: { contents: "write", actions: "read", packages: "write", attestations: "write", "id-token": "write" },
     })) {
       const actual = object(object(jobs[job]).permissions);
       if (JSON.stringify(Object.entries(actual).sort()) !== JSON.stringify(Object.entries(expected).sort())) errors.push(`release ${job} permissions`);
@@ -65,7 +79,8 @@ function violations(name: string, source: string): string[] {
           Object.entries(object(permissions)).some(([key, level]) => level === "write" &&
             !(name === "ci.yml" && job && key === "id-token") &&
             !(name === "pages.yml" && job === "deploy" && (key === "pages" || key === "id-token")) &&
-            !(name === "release-publish.yml" && job === "images" && ["packages", "id-token", "attestations"].includes(key)))) errors.push("write permission");
+            !(name === "release-publish.yml" && job === "images" && ["packages", "id-token", "attestations"].includes(key)) &&
+            !(name === "release-publish.yml" && job === "promote" && ["contents", "packages", "attestations", "id-token"].includes(key)))) errors.push("write permission");
     }
     for (const child of Object.values(record)) check(child, job);
   };
@@ -113,6 +128,10 @@ describe("workflow policy", () => {
   test("rejects an enabled promotion", () => expect(violations("release-publish.yml", realRelease.replace("  promote:\n    if: ${{ false }}", "  promote:"))).toContain("publisher must remain disabled"));
   test("rejects missing image attestation", () => expect(violations("release-publish.yml", realRelease.replace("actions/attest-build-provenance@", "other/attest@"))).toContain("image attestation missing or skipped"));
   test("rejects skipped image attestation", () => expect(violations("release-publish.yml", realRelease.replace("      - uses: actions/attest-build-provenance@", "      - if: ${{ false }}\n        uses: actions/attest-build-provenance@"))).toContain("image attestation missing or skipped"));
+  test("requires queued promotion serialization", () => expect(violations("release-publish.yml", realRelease.replace("      queue: max", "      queue: single"))).toContain("promotion concurrency"));
+  test("requires the immutable release policy check", () => expect(violations("release-publish.yml", realRelease.replace("bash scripts/ci/check-release-immutability.sh", "echo skipped"))).toContain("immutable release policy check missing"));
+  test("requires the manifest attestation", () => expect(violations("release-publish.yml", realRelease.replace("subject-path: ${{ runner.temp }}/release-manifest.json", "subject-path: other"))).toContain("manifest attestation or publication missing"));
+  test("requires retryable digest retention", () => expect(violations("release-publish.yml", realRelease.replace("retention-days: 90", "retention-days: 1"))).toContain("staged digests must remain available for retries"));
   const pages = `on:\n  push:\n    branches: [main]\npermissions:\n  contents: read\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n    permissions:\n      pages: write\n      id-token: write\n    steps:\n      - uses: actions/deploy-pages@0123456789012345678901234567890123456789\n`;
   test("allows the Pages deploy job to write Pages", () => expect(violations("pages.yml", pages)).toEqual([]));
   test("rejects Pages write outside the deploy job", () => expect(violations("pages.yml", pages.replace("  deploy:", "  build:"))).toContain("write permission"));
@@ -606,6 +625,170 @@ printf '%s' "$digest" > "$FIXTURES/registry/$name/$alias"
           expect(data.images.map((image: { digest: string }) => image.digest)).toEqual(names.map((name) => digests[name]));
           const writes = readFileSync(trace, "utf8").split("\n");
           expect(writes.filter((line) => line === "write studio v1.2.3")).toHaveLength(1);
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+describe("signed release manifest publication", () => {
+  const names = ["studio", "inspection-worker", "render-worker", "assembly-worker", "media-fetch-broker"];
+  const sha = "a".repeat(40);
+  const digests: Record<string, string> = Object.fromEntries(names.map((name, index) => [name, `sha256:${String(index + 1).repeat(64)}`]));
+  for (const [scenario, allowed] of [
+    ["new", true], ["resume-empty", true], ["resume-uploaded", true], ["published", true],
+    ["manifest-invalid", false], ["attestation-refuse", false], ["gate-refuse", false], ["policy-refuse", false],
+    ["policy-drifts", false], ["list-failure", false], ["duplicate-release", false], ["mutable", false],
+    ["asset-conflict", false], ["asset-read-failure", false], ["upload-failure", false],
+    ["upload-readback-conflict", false], ["publish-failure", false], ["unimmutable-result", false], ["native-refuse", false],
+  ] as const) {
+    test(scenario, () => {
+      const dir = mkdtempSync(join(tmpdir(), "baklot-release-manifest-"));
+      try {
+        for (const name of names) {
+          const path = join(dir, `release-digest-${name}`);
+          mkdirSync(path);
+          writeFileSync(join(path, "digest"), `${digests[name]}\n`);
+        }
+        const data = { schema: "baklot.release-manifest.v1", repository: "baklot/baklot", tag: "v1.2.3", source_sha: sha,
+          images: names.map((name) => ({ name, image: `ghcr.io/baklot/${name}`, digest: digests[name] })) };
+        if (scenario === "manifest-invalid") data.images[0].digest = digests["render-worker"];
+        const manifest = join(dir, "release-manifest.json");
+        const content = JSON.stringify(data);
+        writeFileSync(manifest, content);
+        const assetDigest = `sha256:${createHash("sha256").update(content).digest("hex")}`;
+        const trace = join(dir, "trace");
+        if (["resume-empty", "resume-uploaded", "asset-conflict"].includes(scenario)) writeFileSync(join(dir, "release-state"), "draft");
+        if (["published", "mutable"].includes(scenario)) writeFileSync(join(dir, "release-state"), "published");
+        if (["resume-uploaded", "published", "mutable"].includes(scenario)) writeFileSync(join(dir, "asset"), assetDigest);
+        if (scenario === "asset-conflict") writeFileSync(join(dir, "asset"), `sha256:${"0".repeat(64)}`);
+        writeFileSync(join(dir, "bash"), `#!/bin/bash
+set -eu
+case "\${1##*/}" in
+  release-gate.sh) test "$2" = recheck; printf 'gate\\n' >> "$TRACE"; test "$SCENARIO" != gate-refuse ;;
+  check-release-immutability.sh)
+    printf 'policy\\n' >> "$TRACE"
+    count=0
+    if [ -f "$FIXTURES/policy-count" ]; then count="$(cat "$FIXTURES/policy-count")"; fi
+    count=$((count + 1))
+    printf '%s' "$count" > "$FIXTURES/policy-count"
+    test "$SCENARIO" != policy-refuse
+    if [[ "$SCENARIO" = policy-drifts && "$count" -gt 1 ]]; then exit 1; fi ;;
+  *) exit 1 ;;
+esac
+`);
+        writeFileSync(join(dir, "gh"), `#!/bin/bash
+set -eu
+if [[ "$1" = attestation && "$2" = verify ]]; then
+  test "$#" = 13
+  test "$3" = "$FIXTURES/release-manifest.json"
+  test "$4" = --repo
+  test "$5" = baklot/baklot
+  test "$6" = --signer-workflow
+  test "$7" = baklot/baklot/.github/workflows/release-publish.yml
+  test "$8" = --signer-digest
+  test "$9" = "$EXPECTED_SHA"
+  test "\${10}" = --source-ref
+  test "\${11}" = refs/heads/main
+  test "\${12}" = --source-digest
+  test "\${13}" = "$EXPECTED_SHA"
+  printf 'attest\\n' >> "$TRACE"
+  test "$SCENARIO" != attestation-refuse
+elif [[ "$1" = api && "$2" = --paginate && "$3" = --slurp ]]; then
+  test "$#" = 4
+  if [ "$4" = 'repos/baklot/baklot/releases?per_page=100' ]; then
+    printf 'list releases\\n' >> "$TRACE"
+    test "$SCENARIO" != list-failure
+    if [[ "$SCENARIO" = duplicate-release ]]; then
+      printf '[[{"id":101,"tag_name":"v1.2.3"},{"id":102,"tag_name":"v1.2.3"}]]\\n'
+    elif [ -f "$FIXTURES/release-state" ]; then
+      state="$(cat "$FIXTURES/release-state")"
+      draft=false
+      immutable=true
+      if [ "$state" = draft ]; then draft=true; immutable=false; fi
+      if [[ "$SCENARIO" = mutable || "$SCENARIO" = unimmutable-result ]]; then immutable=false; fi
+      jq -nc --argjson draft "$draft" --argjson immutable "$immutable" '[[{id:101,tag_name:"v1.2.3",draft:$draft,immutable:$immutable}]]'
+    else
+      printf '[[]]\\n'
+    fi
+  elif [ "$4" = 'repos/baklot/baklot/releases/101/assets?per_page=100' ]; then
+    printf 'list assets\\n' >> "$TRACE"
+    test "$SCENARIO" != asset-read-failure
+    if [ -f "$FIXTURES/asset" ]; then
+      digest="$(cat "$FIXTURES/asset")"
+      jq -nc --arg digest "$digest" '[[{name:"release-manifest.json",state:"uploaded",digest:$digest}]]'
+    else
+      printf '[[]]\\n'
+    fi
+  else
+    exit 1
+  fi
+elif [[ "$1" = release && "$2" = create ]]; then
+  test "$3" = v1.2.3
+  test "$4" = --repo
+  test "$5" = baklot/baklot
+  test "$6" = --draft
+  test "$7" = --verify-tag
+  test "$8" = --latest=false
+  printf 'create draft\\n' >> "$TRACE"
+  printf draft > "$FIXTURES/release-state"
+elif [[ "$1" = api && "$2" = --method && "$3" = POST ]]; then
+  test "$4" = -H
+  test "$5" = 'Content-Type: application/octet-stream'
+  test "$6" = --input
+  test "$7" = "$FIXTURES/release-manifest.json"
+  test "$8" = 'https://uploads.github.com/repos/baklot/baklot/releases/101/assets?name=release-manifest.json'
+  printf 'upload\\n' >> "$TRACE"
+  test "$SCENARIO" != upload-failure
+  if [ "$SCENARIO" = upload-readback-conflict ]; then printf 'sha256:%064d' 0 > "$FIXTURES/asset"
+  else printf '%s' "$ASSET_DIGEST" > "$FIXTURES/asset"; fi
+  jq -nc --arg digest "$ASSET_DIGEST" '{name:"release-manifest.json",state:"uploaded",digest:$digest}'
+elif [[ "$1" = api && "$2" = --method && "$3" = PATCH ]]; then
+  test "$4" = repos/baklot/baklot/releases/101
+  test "$5" = -F
+  test "$6" = draft=false
+  printf 'publish\\n' >> "$TRACE"
+  test "$SCENARIO" != publish-failure
+  printf published > "$FIXTURES/release-state"
+  printf '{}\\n'
+elif [[ "$1" = api && "$2" = repos/baklot/baklot/releases/101 ]]; then
+  test "$(cat "$FIXTURES/release-state")" = published
+  immutable=true
+  if [ "$SCENARIO" = unimmutable-result ]; then immutable=false; fi
+  jq -nc --argjson immutable "$immutable" '{tag_name:"v1.2.3",draft:false,immutable:$immutable}'
+elif [[ "$1" = release && "$2" = verify-asset ]]; then
+  test "$3" = v1.2.3
+  test "$4" = "$FIXTURES/release-manifest.json"
+  test "$5" = --repo
+  test "$6" = baklot/baklot
+  printf 'native verify\\n' >> "$TRACE"
+  test "$SCENARIO" != native-refuse
+else
+  exit 1
+fi
+`);
+        for (const file of ["bash", "gh"]) chmodSync(join(dir, file), 0o755);
+        const env = { ...process.env, PATH: `${dir}:${process.env.PATH}`, SCENARIO: scenario, TRACE: trace, FIXTURES: dir,
+          EXPECTED_SHA: sha, ASSET_DIGEST: assetDigest, GITHUB_REPOSITORY: "baklot/baklot", GITHUB_SHA: sha,
+          RELEASE_SHA: sha, RELEASE_TAG: "v1.2.3" };
+        const invoke = (selectedEnv: typeof env) => spawnSync("/bin/bash", [join(import.meta.dir, "publish-release-manifest.sh"), dir, manifest], { env: selectedEnv, encoding: "utf8" });
+        const result = invoke(env);
+        expect(result.status).toBe(allowed ? 0 : 1);
+        const calls = existsSync(trace) ? readFileSync(trace, "utf8").split("\n") : [];
+        if (allowed) expect(calls).toContain("native verify");
+        if (["manifest-invalid", "attestation-refuse", "gate-refuse", "policy-refuse", "policy-drifts", "list-failure",
+          "duplicate-release", "mutable", "asset-conflict"].includes(scenario)) {
+          expect(calls.some((line) => ["create draft", "upload", "publish"].includes(line))).toBe(false);
+        }
+        if (!allowed && scenario !== "native-refuse") expect(calls).not.toContain("native verify");
+        if (scenario === "publish-failure" || scenario === "native-refuse") {
+          const retry = invoke({ ...env, SCENARIO: "resume" });
+          expect(retry.status).toBe(0);
+          const retried = readFileSync(trace, "utf8").split("\n");
+          expect(retried.filter((line) => line === "upload")).toHaveLength(1);
+          if (scenario === "native-refuse") expect(retried.filter((line) => line === "publish")).toHaveLength(1);
         }
       } finally {
         rmSync(dir, { recursive: true, force: true });
