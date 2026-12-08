@@ -19,8 +19,10 @@ COPY packages ./packages
 COPY ${PACK_DIR} ./${PACK_DIR}
 COPY contracts ./contracts
 COPY scripts/pack ./scripts/pack
+COPY scripts/studio/gate-release.ts ./scripts/studio/gate-release.ts
 RUN bun install --frozen-lockfile --ignore-scripts \
-    && bun scripts/pack/link.ts "$PACK_DIR" && bun "$PACK_DIR/release.ts" --check
+    && bun scripts/pack/link.ts "$PACK_DIR" && bun "$PACK_DIR/release.ts" --check \
+    && bun scripts/pack/stage-runtime.ts "$PACK_DIR" "/runtime/$PACK_DIR"
 
 FROM oven/bun:1.4.4-slim@sha256:1846adf22496bd711036aae8be147e57bdebbaea2e5264e3e0b5af1db187d9a4 AS render-root
 ARG PACK_DIR=packs/starter
@@ -40,7 +42,8 @@ COPY --from=dependencies /app/packages ./packages
 COPY contracts ./contracts
 COPY packages/bridge/render-worker/check-tools /opt/render/check-tools
 RUN chmod 755 /opt/render/check-tools
-COPY ${PACK_DIR} ./${PACK_DIR}
+COPY --from=dependencies /runtime/${PACK_DIR} ./${PACK_DIR}
+RUN bun -e 'import {loadStudioPack} from "./packages/pipeline/src/hosted/studio/pack/load.ts"; loadStudioPack()'
 
 FROM render-root AS service
 LABEL org.baklot.pack.roots="/app,/sandbox-root/app" org.baklot.pack.layers="runtime,media"

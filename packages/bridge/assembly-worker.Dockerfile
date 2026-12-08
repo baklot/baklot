@@ -1,6 +1,19 @@
 # Dedicated unprivileged Remotion assembly runner.
 # Holds no service account keys, cloud credentials, or access to Secret Manager/Firestore.
 # All inputs are strictly authorized by content digest and passed explicitly.
+FROM oven/bun:1.4.4-slim AS dependencies
+ARG PACK_DIR=packs/starter
+WORKDIR /app
+COPY package.json bun.lock tsconfig.json tsconfig.base.json ./
+COPY packages ./packages
+COPY contracts ./contracts
+COPY ${PACK_DIR} ./${PACK_DIR}
+COPY scripts/pack ./scripts/pack
+COPY scripts/studio/gate-release.ts ./scripts/studio/gate-release.ts
+RUN bun install --frozen-lockfile \
+    && bun scripts/pack/link.ts "$PACK_DIR" && bun "$PACK_DIR/release.ts" --check \
+    && bun scripts/pack/stage-runtime.ts "$PACK_DIR" "/runtime/$PACK_DIR"
+
 FROM oven/bun:1.4.4-slim AS assembler-root
 ARG PACK_DIR=packs/starter
 
@@ -51,14 +64,13 @@ ENV NODE_ENV=production
 
 WORKDIR /app
 
-COPY package.json bun.lock tsconfig.json tsconfig.base.json ./
-COPY packages ./packages
-COPY contracts ./contracts
-COPY ${PACK_DIR} ./${PACK_DIR}
-COPY scripts/pack ./scripts/pack
+COPY --from=dependencies /app/package.json /app/bun.lock /app/tsconfig.json /app/tsconfig.base.json ./
+COPY --from=dependencies /app/node_modules ./node_modules
+COPY --from=dependencies /app/packages ./packages
+COPY --from=dependencies /app/contracts ./contracts
+COPY --from=dependencies /runtime/${PACK_DIR} ./${PACK_DIR}
 COPY packages/identity/assets/fonts/*.woff2 packages/identity/assets/fonts/OFL-*.txt /opt/l-edit/fonts/
-
-RUN bun install && bun scripts/pack/link.ts "$PACK_DIR" && bun "$PACK_DIR/release.ts" --check
+RUN bun -e 'import {loadStudioPack} from "./packages/pipeline/src/hosted/studio/pack/load.ts"; loadStudioPack()'
 RUN bun run packages/assembly/src/remotion/ensure-browser.ts
 
 FROM assembler-root AS service

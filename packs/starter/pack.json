@@ -9,6 +9,8 @@
     "index.ts",
     "checks/**",
     "controls/**",
+    "catalog/providers.json",
+    "catalog/affiliates.json",
     "catalog/catalog-lock.json",
     "catalog/catalog/**",
     "content/**"

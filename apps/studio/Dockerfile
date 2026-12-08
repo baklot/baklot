@@ -16,21 +16,30 @@ COPY package.json bun.lock tsconfig.json tsconfig.base.json ./
 COPY packages ./packages
 COPY ${PACK_DIR} ./${PACK_DIR}
 COPY scripts/pack ./scripts/pack
+COPY scripts/studio/gate-release.ts ./scripts/studio/gate-release.ts
 COPY contracts ./contracts
 COPY apps/studio ./apps/studio
 
 RUN test -f apps/studio/dist/provenance.json && bun install --frozen-lockfile \
-    && bun scripts/pack/link.ts "$PACK_DIR" && bun "$PACK_DIR/release.ts" --check
+    && bun scripts/pack/link.ts "$PACK_DIR" && bun "$PACK_DIR/release.ts" --check \
+    && bun scripts/pack/stage-runtime.ts "$PACK_DIR" "/runtime/$PACK_DIR"
 
 FROM oven/bun:1.4.4-slim AS final
 
+ARG PACK_DIR=packs/starter
 ARG STUDIO_SOURCE_REVISION
 ENV NODE_ENV=production \
     PORT=8080 \
     STUDIO_SOURCE_REVISION=${STUDIO_SOURCE_REVISION}
 
 WORKDIR /app
-COPY --from=install --chown=bun:bun /app /app
+COPY --from=install --chown=bun:bun /app/package.json /app/bun.lock /app/tsconfig.json /app/tsconfig.base.json ./
+COPY --from=install --chown=bun:bun /app/node_modules ./node_modules
+COPY --from=install --chown=bun:bun /app/packages ./packages
+COPY --from=install --chown=bun:bun /app/contracts ./contracts
+COPY --from=install --chown=bun:bun /app/apps/studio ./apps/studio
+COPY --from=install --chown=bun:bun /runtime/${PACK_DIR} ./${PACK_DIR}
+RUN bun -e 'import {loadStudioPack} from "./packages/pipeline/src/hosted/studio/pack/load.ts"; loadStudioPack()'
 
 USER bun
 EXPOSE 8080
