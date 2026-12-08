@@ -687,6 +687,8 @@ export type StudioPollContext = StudioSendContext & { readonly providerJobId: st
 /** Prepares and sends one generation through a provider. The process injects it; the engine never imports a provider. `send` makes one paid request (the submit); `poll` makes one read of an acknowledged job. */
 export interface StudioMediaTransport {
   prepare(request: StudioGenerationRequest | StudioMediaRequest, context?: StudioPrepareContext): Promise<StudioPreparedTransport>;
+  /** Recheck a process route hold before consuming a dispatch permit. */
+  assertCanDispatch?(operation: ProviderOperation): void | Promise<void>;
   send(prepared: StudioPreparedTransport, context?: StudioSendContext): Promise<StudioSendResult>;
   poll?(context: StudioPollContext): Promise<StudioPollResult>;
 }

@@ -18,6 +18,7 @@ import { sandRequestShape } from "../../../core/src/sand-request-shape.ts";
 import type { CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
 import { studioShotExtraField } from "../../../core/src/studio-generation-fields.ts";
 import { operationTransportDigest, type OperationTransport } from "../../../pipeline/src/hosted/operation-state.ts";
+import { PROVIDER_POLL_EVIDENCE_MAX_BYTES } from "../../../pipeline/src/hosted/studio/poll-limits.ts";
 import { loadStudioPack } from "../../../pipeline/src/hosted/studio/pack/load.ts";
 import { loadProviderCatalog } from "../../../pipeline/src/hosted/provider-catalog.ts";
 import type {
@@ -373,7 +374,7 @@ async function sendVideo(handle: VideoHandle, context: StudioSendContext, option
     }
     case "sand": {
       if (options.sand === undefined) throw new StudioVideoRefused("sand has no configuration in this video transport");
-      const client = new SandClient(context.apiKey, safeProviderFetch(options.sand.fetch, context.apiKey));
+      const client = new SandClient(context.apiKey, boundedSandFetch(options.sand.fetch, context.apiKey));
       return submitted(async () => ({ providerJobId: await client.createPrepared(handle.prepared.body) }), context.apiKey);
     }
   }
@@ -448,7 +449,7 @@ async function pollVideo(context: StudioSendContext & { readonly providerJobId: 
   }
   if (context.operation.provider === "sand" && endpoint === "sand.video" && options.sand !== undefined) {
     if (context.operation.model !== SAND_MAGI_2 || context.operation.providerJobId !== context.providerJobId) throw new StudioVideoRefused("the poll does not match the acknowledged Sand job");
-    const tap = evidenceTap(options.sand.fetch, /\/compatible\/ark\/api\/v3\/contents\/generations\/tasks\//, context.apiKey);
+    const tap = evidenceTap(boundedSandFetch(options.sand.fetch, context.apiKey), /\/compatible\/ark\/api\/v3\/contents\/generations\/tasks\//, context.apiKey);
     const generator = new SandVideoGenerator({
       apiKey: context.apiKey, resolveAssetUrl: async () => { throw new StudioVideoRefused("poll does not publish inputs"); },
       downloadMedia: mediaOf(context, "sand.video"), fetchFn: tap.fetch,
@@ -521,6 +522,37 @@ function safeProviderFetch(base: FetchFn | undefined, secret: string): FetchFn {
     const response = await (base ?? globalThis.fetch)(input, init);
     if (responseContainsCredential(new Uint8Array(await response.clone().arrayBuffer()), secret)) throw new StudioVideoRefused("Oxen returned unsafe evidence.");
     return response;
+  };
+}
+
+/** Bound Sand's response before either the JSON parser or evidence tap buffers it. */
+function boundedSandFetch(base: FetchFn | undefined, secret: string): FetchFn {
+  return async (input, init) => {
+    const response = await (base ?? globalThis.fetch)(input, init);
+    const reader = response.body?.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    if (reader) {
+      try {
+        for (;;) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          size += chunk.value.byteLength;
+          if (size > PROVIDER_POLL_EVIDENCE_MAX_BYTES) {
+            await reader.cancel();
+            throw new StudioVideoRefused("The Sand response exceeds the evidence limit.");
+          }
+          chunks.push(chunk.value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    }
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+    if (responseContainsCredential(bytes, secret)) throw new StudioVideoRefused("The Sand response contains unsafe evidence.");
+    return new Response(size === 0 ? null : bytes, { status: response.status, statusText: response.statusText, headers: response.headers });
   };
 }
 

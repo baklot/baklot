@@ -635,7 +635,7 @@ export function studioMediaRuntimeOf(
  owner: string,
  claim?: StudioGenerationClaim,
  spool?: StudioSpoolReservation,
-): StudioMediaRuntime & { readonly modelPort: StudioModelPort; readonly clock: () => number } {
+): StudioMediaRuntime & Pick<StudioGenerationRuntime, "readPollEvidence"> & { readonly modelPort: StudioModelPort; readonly clock: () => number } {
  const io = deps.providerIo;
  const media = deps.media;
  if (io === undefined || media === undefined) throw new StateConflict("provider media services are unavailable");
@@ -695,8 +695,13 @@ export function studioMediaRuntimeOf(
    const directAudio = DIRECT_AUDIO_ENDPOINTS[route.endpointId] === true;
    if (directAudio && context !== undefined && (spool === undefined || spool.released)) throw new StateConflict("Direct audio spool was not reserved");
    const hold = studioRouteHold({ provider: request.provider, model: request.model, operationClass: request.operationClass }, route.endpointId);
-   if (hold !== null && !(request.provider === "sand" && context?.admittedTransportDigest !== undefined)) throw Object.assign(new StudioAdmissionHeld("route_unavailable", hold.sentence), { routeHoldKind: hold.kind });
+   if (hold !== null) throw Object.assign(new StudioAdmissionHeld("route_unavailable", hold.sentence), { routeHoldKind: hold.kind });
    return routed.prepare(request, context);
+  },
+  assertCanDispatch(operation) {
+   if (operation.provider !== "sand") return;
+   const hold = studioRouteHold({ provider: operation.provider, model: operation.model, operationClass: operation.operationClass ?? "shot-video" }, operation.endpointId ?? "sand.video");
+   if (hold !== null) throw new StudioAdmissionHeld("route_unavailable", hold.sentence);
   },
   async send(prepared, context) {
    if (context === undefined) throw new StateConflict("a provider send requires its claimed operation");
@@ -711,6 +716,7 @@ export function studioMediaRuntimeOf(
  };
  return {
   release, transport, quotes, artifacts: io.content, credentials, pricing, maxClockSkewMs: skew, workerId: owner, leaseMs: WORK_LEASE_MS, clock,
+  readPollEvidence: (digest) => evidenceBytes(io.content, digest),
   providerInput: (route) => studioProviderInputPolicy(deps, db, address, actionId, owner, route, clock, skew),
   async measuredDuration(target, input) {
    if (target.accountId !== address.accountId || target.productionId !== address.productionId) return null;

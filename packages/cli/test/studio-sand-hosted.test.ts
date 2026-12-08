@@ -176,3 +176,26 @@ test("Sand insufficient balance is surfaced without treating it as proof of zero
   expect(await f.db.get(reservationPath(ACCOUNT, f.operation.id))).toMatchObject({ status: "reserved", actualMicros: null });
   expect(f.calls.map(({ method }) => method)).toEqual(["POST"]);
 });
+
+test("an oversized Sand poll response is stopped before it can become terminal evidence", async () => {
+  const f = await fixture();
+  await f.ops.consumeDispatch({ ...f.binding, permit: f.permit, transport: f.prepared.transport });
+  await withHostedExecution(() => withHostedSpendAuthority(async () => {}, () => f.transport.send(f.prepared, f.context)));
+  await f.ops.recordAcknowledgement(f.permit, JOB, "ack");
+  let chunksRead = 0;
+  const chunks = Array.from({ length: 40 }, () => new Uint8Array(65_536).fill(120));
+  const oversized = () => new Response(new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (chunksRead === 0) controller.enqueue(new TextEncoder().encode('{"status":"failed","padding":"'));
+      else if (chunksRead <= chunks.length) controller.enqueue(chunks[chunksRead - 1]!);
+      else { controller.enqueue(new TextEncoder().encode('"}')); controller.close(); }
+      chunksRead++;
+    },
+  }), { status: 200, headers: { "content-type": "application/json" } });
+  const transport = createStudioVideoTransport({ sand: { catalog: () => entry, fetch: async () => oversized() }, publishStartFrame: async () => ({ url: FRAME_URL }) });
+  const context = { ...f.context, operation: { ...f.context.operation, providerJobId: JOB }, providerJobId: JOB };
+  await expect(withHostedExecution(() => withHostedSpendAuthority((observed) => f.ops.authorizePoll({ ...f.binding, operationId: f.operation.id, transport: observed }), () => transport.poll!(context)))).rejects.toThrow();
+  expect(chunksRead).toBeLessThan(25);
+  expect(await f.ops.getOperation(f.operation.id)).toMatchObject({ state: "acknowledged" });
+  expect(await f.db.get(reservationPath(ACCOUNT, f.operation.id))).toMatchObject({ status: "reserved", actualMicros: null });
+});
