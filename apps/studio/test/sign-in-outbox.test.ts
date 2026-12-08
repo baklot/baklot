@@ -205,10 +205,13 @@ describe("durable sign-in dispatch", () => {
       };
       await drainSignInOutbox({ ...h.deps, db: failing });
       expect(h.resend.messages()).toHaveLength(1);
+      const issued = await base.get<StudioEmailCodeRecord>(codePath(LISTED));
+      if (issued === null) throw new Error("issued code record missing");
       h.clock.advance(60_001);
       await drainSignInOutbox(h.deps);
       expect(h.resend.requests()).toHaveLength(2);
       expect(h.resend.messages()).toHaveLength(1);
+      expect(await base.get(codePath(LISTED))).toEqual(issued);
       expect((await verifyCode(h, LISTED, latestCode(h))).status).toBe(200);
     } finally { await h.close(); }
   });

@@ -82,7 +82,7 @@ describe("the local stack's sweep", () => {
     }
   });
 
-  test.each(["throws", "stalls"] as const)("a mail store that %s cannot block ordinary mounted work or publish health", async (mode) => {
+  test.each(["throws", "stalls", "stalls transaction"] as const)("a mail store that %s cannot block ordinary mounted work or publish health", async (mode) => {
     const db = new MemoryStateDatabase();
     const uid = "11111111-1111-4111-8111-111111111111";
     const email = "reader@example.test";
@@ -91,20 +91,31 @@ describe("the local stack's sweep", () => {
     const stack = await startStudioLocalStack({ db, accounts: [email], testOnlyDatabaseUid: uid, bundleDir: await testBundleDirectory() });
     let server: ReturnType<typeof createStudioServer> | undefined;
     const blocked = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    const finished = Promise.withResolvers<void>();
     try {
       await stack.sweep();
       const health = await db.get(SIGN_IN_SWEEP_HEALTH_PATH);
       expect(await enqueueSignIn(stack.deps, email, "independent-client", Date.now())).toEqual({ kind: "sent" });
       const failing: StateDatabase = {
-        get: async (path) => {
-          if (path === SIGN_IN_DISPATCH_PATH) {
-            if (mode === "throws") throw new Error("mail store unavailable");
+        get: async <T>(path: string) => {
+          if (path === SIGN_IN_DISPATCH_PATH && mode !== "stalls transaction") {
+            entered.resolve();
+            if (mode === "throws") { finished.resolve(); throw new Error("mail store unavailable"); }
             await blocked.promise;
+            const value = await db.get<T>(path);
+            finished.resolve();
+            return value;
           }
-          return db.get(path);
+          return db.get<T>(path);
         },
         listActions: (accountKey, productionId) => db.listActions(accountKey, productionId),
-        transaction: (body) => db.transaction(body),
+        transaction: async (body) => {
+          if (mode !== "stalls transaction") return db.transaction(body);
+          entered.resolve();
+          await blocked.promise;
+          try { return await db.transaction(body); } finally { finished.resolve(); }
+        },
       };
       const sweeper = createLocalSweeper();
       let sends = 0;
@@ -116,10 +127,13 @@ describe("the local stack's sweep", () => {
       server = createStudioServer(deps, [studioWorkRoutes(mount)]);
       const port = await listenLoopback(server);
       const audience = `${deps.config.publicOrigin}${STUDIO_WORK_SWEEP_PATH}`;
-      const response = await loopbackRequest(port, { method: "POST", path: STUDIO_WORK_SWEEP_PATH, headers: { authorization: `Bearer ${sweeper.token(audience, Date.now())}` } });
+      const pending = loopbackRequest(port, { method: "POST", path: STUDIO_WORK_SWEEP_PATH, headers: { authorization: `Bearer ${sweeper.token(audience, Date.now())}` } });
+      await Promise.race([entered.promise, pending.then(() => { throw new Error("mail store barrier was not reached"); })]);
+      const response = await pending;
       expect(response.status).toBe(200);
       expect(JSON.parse(response.body).refresh.state).toBe("complete");
       blocked.resolve();
+      await finished.promise;
       await new Promise((resolve) => setTimeout(resolve, 5));
       expect(await db.get(SIGN_IN_SWEEP_HEALTH_PATH)).toEqual(health);
       expect(sends).toBe(0);

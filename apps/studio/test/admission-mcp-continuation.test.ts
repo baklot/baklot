@@ -106,10 +106,28 @@ describe("connected result continuation", () => {
       const path = studioActJournalPath({ accountId: ACCOUNT, productionId: w.productionId });
       const journal = await w.db.get(path);
       expect(journal).not.toBeNull();
+      const entries = member(journal, "entries");
+      if (entries === null || typeof entries !== "object" || Array.isArray(entries)) throw new Error("journal entries missing");
+      const saved = Object.values(entries).find((entry) => member(member(entry, "act"), "kind") === "work_finished");
+      if (saved === undefined) throw new Error("work-finished token missing");
+      const work = w.stack.composition().work;
+      if (work?.deliverJournalAct === undefined) throw new Error("scheduler has no journal delivery");
+      const deliver = work.deliverJournalAct;
+      const delivered: { readonly key: string; readonly tokenId: string; readonly outcome: string }[] = [];
+      work.deliverJournalAct = async (address, token, epoch) => {
+        const outcome = await deliver(address, token, epoch);
+        delivered.push({ ...token, outcome });
+        return outcome;
+      };
       w.db.release.resolve();
       const response = await pending;
       expect(response.status === 401 || response.body.includes("invalid_token")).toBe(true);
       expect(await w.db.get(path)).toEqual(journal);
+      const repeated = await w.submit();
+      expect(repeated.status === 401 || repeated.body.includes("invalid_token")).toBe(true);
+      await w.stack.sweep();
+      expect(delivered).toContainEqual({ key: fieldOf(saved, "key"), tokenId: fieldOf(saved, "tokenId"), outcome: "delivered" });
+      expect(await w.db.get(path)).toBeNull();
     } finally {
       w.db.release.resolve();
       await w.stack.close();
