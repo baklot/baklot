@@ -1055,6 +1055,8 @@ export interface StudioRuntime {
   workDispatcher?: StudioWorkDispatcher | undefined;
   /** The read-only readiness the agent availability lines read. Required: the process supplies the port it uses, and nothing falls back. */
   agentReadiness: StudioAgentReadinessPort;
+  /** Strict listeners resolve this through the same admission check as agent bearer access. */
+  connectedWorkAgent?: (accountId: string) => Promise<string | null>;
   agentReviewSource?: StudioAgentReviewSourcePort;
   media?: StudioMediaRuntime;
   measure?: StudioMeasurePort;

@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
+import taskFixture from "../../../contracts/studio/agent-task/valid-pages.json";
+import { studioAgentTaskSchema } from "../../../packages/core/src/studio/agent-task.ts";
+import { agentWorkAvailability } from "../../../packages/pipeline/src/hosted/studio/agent-availability.ts";
 import type { StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { StateValueIntegrityError } from "../../../packages/pipeline/src/hosted/state-values.ts";
 import { seedStarterFixture } from "../../../packages/pipeline/test/studio/fixtures/starter-production.ts";
@@ -10,7 +13,7 @@ import { isStudioProductionArchived, studioArchivedPath } from "../../../package
 import { studioRuntimeOf } from "../server/app.ts";
 import { readIdentity } from "../server/identity.ts";
 import { loadSession, sessionPath } from "../server/session.ts";
-import { AgentAccessLost, assertAgentAccessCurrent, consentView, decideConsent, tokenRequest, verifyAccessToken } from "../server/oauth.ts";
+import { AgentAccessLost, assertAgentAccessCurrent, consentView, decideConsent, revokeAgentGrant, tokenRequest, verifyAccessToken } from "../server/oauth.ts";
 import { strictAdmissionDatabase } from "../../../packages/pipeline/src/hosted/studio/admission-reader.ts";
 import { assertStudioAccessCurrent, studioAccessFrom, studioAccessOf, StudioAccessRefused } from "../../../packages/pipeline/src/hosted/studio/access.ts";
 import { fenceStudioWorkDatabase } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
@@ -32,6 +35,55 @@ function request(port: number, session: SignedIn, method: "GET" | "POST", path: 
 }
 
 describe("owner admission on mounted production routes", () => {
+  test("assistant availability follows the same current grant authority as bearer access", async () => {
+    const db = new MemoryStateDatabase();
+    const deps = testDeps({ db, databaseUid: UID });
+    let owner = await signIn(deps, ACCOUNT);
+    await db.transaction(async (tx) => { tx.create(STUDIO_OWNER_ROSTER_PATH, initialStudioOwnerRoster([OWNER_EMAIL])); });
+    const rt = studioRuntimeOf(deps);
+    const productionId = await seedStarterFixture(rt, ACCOUNT, "assistant-authority", "assistant-authority");
+    const address = { accountId: ACCOUNT, productionId };
+    const task = studioAgentTaskSchema.parse(taskFixture);
+    const availability = (runtime = rt) => agentWorkAvailability(runtime, address, "pages", "make", { taskFor: (stage) => stage === "pages" ? task : null });
+    await withServer(deps, [], async (port) => {
+      const connect = async () => {
+        const client = await registeredClient(port);
+        const issued = await connectAgent(port, deps, owner, client, verifierOf());
+        const agent = await verifyAccessToken(deps, issued.access);
+        if (agent === null) throw new Error("fixture agent was not admitted");
+        return agent;
+      };
+      const stagePath = `/api/studio/productions/${productionId}/stages/pages`;
+      const initial = await request(port, owner, "GET", stagePath);
+      expect(initial.status).toBe(200);
+      expect((await request(port, owner, "POST", `${stagePath}/notes`, { viewDigest: fieldOf(parse(initial), "viewDigest"), body: "Revise this script." })).status).toBe(200);
+      const annotated = await request(port, owner, "GET", stagePath);
+      expect((await request(port, owner, "POST", `${stagePath}/calls`, { viewDigest: fieldOf(parse(annotated), "viewDigest"), call: "send_back" })).status).toBe(200);
+      const first = await connect();
+      expect((await availability()).state).toBe("ready");
+      const connectedView = await request(port, owner, "GET", stagePath);
+      expect(connectedView.status).toBe(200);
+      expect(fieldOf(member(parse(connectedView), "call"), "line")).toContain("Waiting for ");
+      await revokeAgentGrant(deps, ACCOUNT, first.grantId);
+      expect((await availability()).state).toBe("needs_executor");
+      const revokedView = await request(port, owner, "GET", stagePath);
+      expect(revokedView.status).toBe(200);
+      expect(fieldOf(member(parse(revokedView), "call"), "line")).toContain("Connect an assistant");
+      await connect();
+      expect((await availability()).state).toBe("ready");
+      await changeStudioOwnerRoster(db, { expectedRevision: 1, owners: [] });
+      await changeStudioOwnerRoster(db, { expectedRevision: 2, owners: [OWNER_EMAIL] });
+      expect((await availability()).state).toBe("needs_executor");
+      owner = await signIn(deps, ACCOUNT);
+      const reenteredView = await request(port, owner, "GET", stagePath);
+      expect(reenteredView.status).toBe(200);
+      expect(fieldOf(member(parse(reenteredView), "call"), "line")).toContain("Connect an assistant");
+      await connect();
+      expect((await availability()).state).toBe("ready");
+      expect((await availability(studioRuntimeOf({ ...deps, databaseUid: "22222222-2222-4222-8222-222222222222" }))).state).toBe("needs_executor");
+    });
+  });
+
   test("removing the last owner basis invalidates dormant sessions through readmission", async () => {
     const db = new MemoryStateDatabase();
     const deps = testDeps({ db, databaseUid: UID });

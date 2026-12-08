@@ -15,6 +15,7 @@ import { studioRecordingsThrough } from "../../../packages/pipeline/src/hosted/s
 import type { StudioServerDeps } from "./deps.ts";
 import { STUDIO_MAX_CLOCK_SKEW_MS } from "./clock.ts";
 import { attachLocalReleaseScope, localReleaseScopeOf } from "./local-release.ts";
+import { listEffectiveAgentGrants } from "./oauth.ts";
 import type { StudioAppComposition } from "./composition.ts";
 import { CONTENT_SECURITY_POLICY, compileRoutes, createContext, dispatchRequest, logRequestFailure, matchRoute, sendJson, type CompiledRoute, type StudioRouteModule } from "./http.ts";
 import { authRoutes } from "./routes/auth.ts";
@@ -117,6 +118,10 @@ export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
   };
   const runtime: StudioRuntime = {
     ...studioWorkerRuntimeOf(deps),
+    ...(deps.databaseUid === undefined ? {} : {
+      connectedWorkAgent: async (accountId: string) =>
+        (await listEffectiveAgentGrants(deps, accountId)).find((grant) => grant.effectiveStatus === "connected" && grant.scope === "studio:work")?.clientName ?? null,
+    }),
     ...(studioLiveInner(deps.db) instanceof MemoryStateDatabase && deps.testOnlySimulatedHoldWriterCutover !== undefined
       ? { testOnlySimulatedHoldWriterCutover: deps.testOnlySimulatedHoldWriterCutover } : {}),
     ...(deps.databaseIdentity === undefined ? {} : {
