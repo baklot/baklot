@@ -80,8 +80,12 @@ describe("Blender acquisition", () => {
   const steps = object(action.runs).steps as unknown[];
   const install = object(steps.find((step) => object(step).name === "Install Blender")).run;
   if (typeof install !== "string") throw new Error("missing Blender installation step");
+  const image = readFileSync(join(import.meta.dir, "../../packages/bridge/render-worker.Dockerfile"), "utf8");
+  const imageStep = image.match(/^RUN set -eu; \\\n(?:.*\\\n)*.*/m);
+  if (imageStep === null) throw new Error("missing Blender image installation step");
+  const targets = [["native", install], ["image", imageStep[0].slice(4).replace(/\\\n/g, " ")]] as const;
 
-  for (const [scenario, status, expectedCalls, verified, installed] of [
+  const scenarios = [
     ["primary", 0, ["primary 0"], true, true],
     ["resume", 0, ["primary 0", "primary 4"], true, true],
     ["fallback", 0, ["primary 0", "primary 4", "mirror 0"], true, true],
@@ -91,8 +95,11 @@ describe("Blender acquisition", () => {
     ["timeout", 28, ["primary 0", "primary 0", "primary 0", "primary 0", "primary 0", "primary 0"], false, false],
     ["mirror403", 22, ["primary 0", "mirror 0"], false, false],
     ["checksum", 1, ["primary 0"], true, false],
-  ] as const) {
-    test(scenario, () => {
+  ] as const;
+  for (const [target, install, scenario, status, expectedCalls, verified, installed] of targets.flatMap(
+    ([target, install]) => scenarios.map((scenario) => [target, install, ...scenario] as const),
+  )) {
+    test(`${target}: ${scenario}`, () => {
       const dir = mkdtempSync(join(tmpdir(), "blender-acquisition-"));
       try {
         const bin = join(dir, "bin");
@@ -120,15 +127,16 @@ count=0
 [[ ! -f "$RUNNER_TEMP/$host.count" ]] || read -r count < "$RUNNER_TEMP/$host.count"
 count=$((count + 1))
 printf '%s\\n' "$count" > "$RUNNER_TEMP/$host.count"
-offset="$(wc -c < "$output" | tr -d '[:space:]')"
+offset=0
+[[ ! -f "$output" ]] || offset="$(wc -c < "$output" | tr -d '[:space:]')"
 printf '%s %s\\n' "$host" "$offset" >> "$RUNNER_TEMP/calls"
 case "$SCENARIO:$host:$count" in
   resume:primary:1|fallback:primary:1) printf part >> "$output"; printf 200; exit 18 ;;
-  fallback:primary:2|mirror403:primary:1|mirror403:mirror:1) printf 403; exit 22 ;;
+  fallback:primary:2|mirror403:primary:1|mirror403:mirror:*) printf 403; exit 22 ;;
   fallback-last:primary:[1-5]) printf part >> "$output"; printf 200; exit 18 ;;
   fallback-last:primary:6) printf 403; exit 22 ;;
-  http500:primary:1) printf 500; exit 22 ;;
-  network:primary:1) printf 000; exit 6 ;;
+  http500:primary:*) printf 500; exit 22 ;;
+  network:primary:*) printf 000; exit 6 ;;
   timeout:primary:*) printf 000; exit 28 ;;
 esac
 printf archive > "$output"
@@ -143,16 +151,20 @@ printf '%s\\n' "$digest" > "$RUNNER_TEMP/verified"
 [[ "$SCENARIO" != checksum ]]
 `);
         writeFileSync(join(bin, "sudo"), '#!/bin/bash\nprintf "%s\\n" "$*" >> "$RUNNER_TEMP/installed"\n');
-        writeFileSync(join(bin, "sleep"), "#!/bin/bash\nexit 0\n");
-        for (const name of ["curl", "sha256sum", "sudo", "sleep"]) chmodSync(join(bin, name), 0o755);
-        const result = spawnSync("bash", ["-c", install], {
+        writeFileSync(join(bin, "mkdir"), '#!/bin/bash\nprintf "%s\\n" "$*" >> "$RUNNER_TEMP/installed"\n');
+        for (const name of ["sleep", "python3", "mv", "rm"]) writeFileSync(join(bin, name), "#!/bin/bash\nexit 0\n");
+        for (const name of ["curl", "sha256sum", "sudo", "mkdir", "sleep", "python3", "mv", "rm"]) chmodSync(join(bin, name), 0o755);
+        const result = spawnSync(target === "image" ? "sh" : "bash", ["-c", install], {
           encoding: "utf8",
           timeout: 10_000,
-          env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, RUNNER_TEMP: dir, SCENARIO: scenario },
+          env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, RUNNER_TEMP: dir, TMPDIR: dir, SCENARIO: scenario },
         });
         const calls = existsSync(join(dir, "calls")) ? readFileSync(join(dir, "calls"), "utf8").trim().split("\n") : [];
         expect(result.status).toBe(status);
-        expect(calls).toEqual([...expectedCalls]);
+        const expected = target === "image" && scenario === "mirror403" ? ["primary 0", ...Array<string>(6).fill("mirror 0")]
+          : target === "image" && (scenario === "http500" || scenario === "network") ? Array<string>(6).fill("primary 0")
+          : [...expectedCalls];
+        expect(calls).toEqual(expected);
         expect(existsSync(join(dir, "verified"))).toBe(verified);
         expect(existsSync(join(dir, "installed"))).toBe(installed);
       } finally {
