@@ -158,6 +158,8 @@ interface PreparedResumeSnapshot {
 /** Pending paid Shot list checks require every preview action query to be fenced in the Resume transaction. */
 async function prepareSnapshot(rt: StudioRuntime, address: StudioAddress): Promise<PreparedResumeSnapshot> {
   const original = rt.db;
+  const production = await original.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+  if (production === null || production.id !== address.productionId) throw new StudioResumeRefused("not_found", "Production not found.");
   const journal = await readStudioActJournal(original, address);
   let needsActionFence = false;
   for (const entry of Object.values(journal?.entries ?? {})) {
@@ -183,8 +185,6 @@ async function prepareSnapshot(rt: StudioRuntime, address: StudioAddress): Promi
     };
     rt = { ...rt, db: studioRecordingsThrough(observed, original) };
   }
-  const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
-  if (production === null || production.id !== address.productionId) throw new StudioResumeRefused("not_found", "Production not found.");
   const actions = await rt.db.listActions(hostedAccountKey(address.accountId), address.productionId);
   if (actions.some((action) => typeof action.id !== "string" || action.id.length === 0 || Buffer.byteLength(action.id, "utf8") > 500)
     || new Set(actions.map((action) => action.id)).size !== actions.length) throw refusal(address, "unresolved_work");
