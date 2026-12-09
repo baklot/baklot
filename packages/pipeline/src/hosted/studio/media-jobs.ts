@@ -1709,7 +1709,9 @@ async function dispatch(db: StateDatabase, address: StudioAddress, lease: Lease,
    }
   }
   const declined = payload.assetGenerationRequestId !== undefined && (await readStudioAssetFee(db, address.accountId, lease.actionId))?.declined != null;
-  if (!(error instanceof StudioCatalogChanged || error instanceof StudioRightsHeld || gone || studyGone || declined)) throw error;
+  // A freeform asset's unconsumed permit proves it did not start; closing it lets the owner make it again.
+  const assetPermitRefused = payload.assetGenerationRequestId !== undefined && payload.operationClass !== "board-study" && error instanceof StateConflict;
+  if (!(error instanceof StudioCatalogChanged || error instanceof StudioRightsHeld || gone || studyGone || declined || assetPermitRefused)) throw error;
   await operations.cancelReservedOperation(operation.id, { guard: guardClaim(address, lease, revision, runtime), unconsumedDispatch: true, ...(error instanceof StudioCatalogChanged ? { reason: "catalog_changed" as const } : gone ? { reason: gone } : {}) });
   if (error instanceof StudioCatalogChanged) return release(db, address, lease, revision, runtime, "nothing");
   if (gone) return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "prohibition", detail: gone === "listening_acceptance_gone" ? STUDIO_LISTENING_ACCEPTANCE_HELD_DETAIL : STUDIO_GREENLIGHT_HELD_DETAIL });

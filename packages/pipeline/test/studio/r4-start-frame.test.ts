@@ -14,7 +14,7 @@ import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { createStudioOperationAuthority, prepareStudioAdmission, studioGenerationRequest, studioStepInputs, type PreparedStudioAdmission, type StudioAdmissionContext } from "../../src/hosted/studio/admission.ts";
 import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
 import { loadStudioRun, readStudioHead } from "../../src/hosted/studio/controller-core.ts";
-import { shotUnit, studioArtifactIndexPath, studioArtifactPointerPath, studioDigest, studioReviewHeadPath, type StudioArtifactSnapshot, type StudioBindingState, type StudioGenerateActionPayload, type StudioMediaTransport, type StudioQuoteSource, type StudioStillRenderer } from "../../src/hosted/studio/contract.ts";
+import { shotUnit, studioArtifactIndexPath, studioArtifactPointerPath, studioDigest, studioGenerationInputDigest, studioReviewHeadPath, type StudioArtifactSnapshot, type StudioBindingState, type StudioGenerateActionPayload, type StudioMediaTransport, type StudioQuoteSource, type StudioStillRenderer } from "../../src/hosted/studio/contract.ts";
 import { beginStudioGeneration, executeStudioGeneration, loadStudioGenerationContext } from "../../src/hosted/studio/generation.ts";
 import { enqueueFundedGeneration as enqueueStudioGeneration, fundBudget } from "./funding.ts";
 import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
@@ -135,7 +135,9 @@ describe("approved still guards", () => {
   test("an approved take carries its explicit steering into the provider request", async () => {
     const r = await rig();
     const steering = ["Size: It is 1024 by 576; the plan asks for 1920 by 1080."];
-    expect(studioStepInputs(r.context, { ...r.base, steering }).steering).toEqual(steering);
+    const inputs = studioStepInputs(r.context, { ...r.base, steering, contextDigest: r.base.inputDigest, inputDigest: studioGenerationInputDigest(r.base.inputDigest, steering, null) });
+    expect(inputs.steering).toEqual(steering);
+    expect(studioGenerationRequest({ state: r.state, shotId: SHOT, operationClass: "shot-video", model: { provider: "kie", model: "kling-3.0/video" }, ...inputs }).steering).toEqual(steering);
   });
 
   for (const path of ["hand request", "missing binding", "replay", "repair", "substitution", "bridge target"] as const) {

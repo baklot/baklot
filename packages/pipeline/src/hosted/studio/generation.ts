@@ -1604,7 +1604,7 @@ async function executeTransform(db: StateDatabase, address: StudioAddress, claim
  * Executes a claimed generation or transform. An operation this action already admitted resumes from the state it persisted:
  * an unsent one is dispatched or cancelled, a dispatched one with no result finishes failed, and a recorded result finishes from
  * its revision. Otherwise the request is prepared and admitted once. A held selection finishes the action held, with a held
- * attempt that counts against no budget. A request refused before it is admitted throws StudioControllerRefused and writes nothing.
+ * attempt that counts against no budget. A confirmed stale request finishes as not submitted before admission.
  */
 export async function executeStudioGeneration(db: StateDatabase, address: StudioAddress, claim: StudioGenerationClaim, runtime: StudioGenerationRuntime): Promise<StudioGenerationFinished> {
  const clock = runtime.clock ?? Date.now;

@@ -411,7 +411,7 @@ describe("a Try again names the inputs it would run under, and is never answered
     await openStudioIntentReview(world.db, ADDRESS, "board", opening(world.release, world.owner), OPTIONS);
     expect((await sourcesCards(world)).get("SH02")!.retry).toBeNull();
     const sent = world.runtime.routed.takes.sent.length;
-    await expect(runAction(world.db, world.runtime, action.id)).rejects.toThrow("current approvals");
+    expect((await runAction(world.db, world.runtime, action.id)).outcome).toMatchObject({ outcome: "not_submitted", operationId: null, reason: "request_changed" });
     expect(world.runtime.routed.takes.sent).toHaveLength(sent);
   });
 
