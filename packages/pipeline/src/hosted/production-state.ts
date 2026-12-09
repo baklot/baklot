@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { StudioAgentWorkRecord } from "../../../core/src/studio/agent-work.ts";
 import { isStudioState, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "./studio/kind.ts";
 import type { StudioWorkFence } from "./studio/resume-hold.ts";
+import type { StudioGateActionPayload } from "./studio/contract.ts";
 
 /** Account IDs must come from the server's authenticated principal, never request data. */
 export type AccountId = string;
@@ -274,6 +275,14 @@ async function authorizeStudioGateClaim(tx: Pick<StateTransaction, "get">, accou
   if (studioReleaseScope(work, epoch) === null) return studioGateRetryAuthorizes(tx, address, action, work, epoch);
   const reviewed = release?.agentWork.find((item) => item.workId === work.workId);
   return reviewed !== undefined && reviewed.inputBindingDigest === work.inputBindingDigest && reviewed.executor === work.executor;
+ }
+ const judged = action.payload as unknown as StudioGateActionPayload;
+ if (judged?.format === STUDIO_GATE_ACTION_FORMAT && judged.authority === "instrument" && judged.cost === "judged" && judged.shotAcceptance !== undefined) {
+  // The budget module depends on production-state; defer it to avoid an initialization cycle.
+  const { assertStudioShotAcceptanceOrigin, studioCallBudgetId } = await import("./studio/call-budget.ts");
+  const accepted = await assertStudioShotAcceptanceOrigin(tx, address, judged.shotAcceptance, epoch);
+  return !action.paid && action.spendBudgetId === studioCallBudgetId("stage_call", judged.shotAcceptance.callId)
+   && ((action.authorizedEpoch ?? null) === epoch || ((action.authorizedEpoch ?? null) === accepted.authorizedEpoch && accepted.authorizedEpoch !== epoch));
  }
  if (epoch === null) return origin === null;
  const release = await readStudioReviewedRelease(tx, address, epoch);

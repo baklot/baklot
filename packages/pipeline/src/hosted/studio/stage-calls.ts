@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { newStudioCallBudget, readStudioCallBudget, studioCallBudgetId } from "./call-budget.ts";
+import { newStudioCallBudget, readStudioCallBudget, studioCallBudgetId, studioShotInstrumentStep } from "./call-budget.ts";
 import type { StudioCallCeiling } from "./starts.ts";
 import type { StudioPricedItem } from "./ceiling-types.ts";
 import { creativeStationSchema, principalSchema, type ArtifactRef, type CreativeStation, type Principal } from "../../../../core/src/studio/common.ts";
@@ -11,6 +11,7 @@ import type { StudioStageDefinition } from "../../../../core/src/studio/stage.ts
 import { validateStageCall, type StageBinding, type StageCall } from "../../../../core/src/studio/stage-call.ts";
 import { validateStageNote, validateStageNoteAnswer, validateStageNoteWithdrawal, type StageNote, type StageNoteAnchor, type StageNoteAnswer, type StageNoteWithdrawal } from "../../../../core/src/studio/stage-note.ts";
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
 import { hostedActionId } from "../controller.ts";
 import type { WorkflowBinding } from "../workflow-graph.ts";
 import { assertStateMutationBudget, bufferedTransaction, loadJsonValue, verifyPublishedJsonValue, StateValueIntegrityError } from "../state-values.ts";
@@ -21,7 +22,7 @@ import { productionMedium, readStudioCommission } from "./commission-store.ts";
 import { prepareStudioListeningAcceptance } from "./audio/acceptance-order.ts";
 import { prepareStudioDecisionConsent, studioConsentStageHeldLine, StudioConsentFenceMoved, StudioConsentHeld, withStudioConsentClearance, writeStudioDecision, type StudioDecisionSubject } from "./audio/consent-fence.ts";
 import { studioAudioPlanSources } from "./audio/plan-provenance.ts";
-import { studioArtifactPointerPath, studioDigest, studioProductionScope, type StudioArtifactSnapshot, type StudioAssertionVerifier, type StudioBindingState, type StudioPerson, type StudioRuntime } from "./contract.ts";
+import { studioArtifactPointerPath, studioDigest, studioProductionScope, type StudioArtifactSnapshot, type StudioAssertionVerifier, type StudioBindingState, type StudioCheckRead, type StudioGateActionPayload, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { iso, nowOf, readStudioHead, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { evaluateProspectiveShotSource, loadStudioBindingState, readStudioProductionView, type StudioProductionView } from "./controller.ts";
 import { studioEvidenceNodes } from "./graph.ts";
@@ -41,8 +42,8 @@ import { assertStudioWorkActive, readStudioReviewedRelease, studioResumeShotAcce
 import { readAgentWork, readStageAgentState } from "./agent-records.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 import { readStudioActJournal } from "./act-journal-store.ts";
-import { readStudioShotAcceptance, studioShotAcceptanceDigest, studioShotAcceptancePath, studioShotAcceptedStudySubset, type StudioShotAcceptance } from "./shot-acceptance.ts";
-import { loadStudioCheckCalls, studioAuthorityDecides, studioCheckStanding, studioInstrumentCost, studioSubjectMedia } from "./control-standing.ts";
+import { readStudioShotAcceptance, studioShotAcceptanceDigest, studioShotAcceptancePath, studioShotAcceptedStudySubset, studioShotAcceptedWorkIdentity, type StudioGateInstrumentSlot, type StudioShotAcceptance } from "./shot-acceptance.ts";
+import { loadStudioCheckCalls, studioAuthorityDecides, studioCheckArming, studioCheckStanding, studioInstrumentCost, studioJudgeMatches, studioSubjectMedia } from "./control-standing.ts";
 import type { StudioAct } from "./act.ts";
 import type { StudioReplayScope } from "./after-act.ts";
 import { StudioProductionWaiting } from "./held-gates.ts";
@@ -831,6 +832,7 @@ async function prepareStageCallWrites(tx: StateTransaction, address: StudioAddre
  readonly derived?: StudioResumeShotAcceptance;
  readonly studyPriceNeeded?: boolean;
  readonly reuseBudget?: boolean;
+ readonly requireExistingBudget?: boolean;
 }): Promise<{ readonly continuation: StudioActToken | null; readonly documents: readonly unknown[]; write(): void }> {
  const { call, head, now, epoch, imported } = input;
  const nextHead: StudioStageCallsHead = { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: address.productionId, stageId: call.stageId, callIds: [...(head?.callIds ?? []), call.id] };
@@ -848,6 +850,7 @@ async function prepareStageCallWrites(tx: StateTransaction, address: StudioAddre
  }
  const proposedBudget = typeof input.ceilingMicros === "number" ? newStudioCallBudget(address, studioCallBudgetId("stage_call", call.id), input.ceilingMicros, input.pricedItems ?? []) : null;
  const existingBudget = proposedBudget === null ? null : await readStudioCallBudget(tx, address, proposedBudget.value.budgetId);
+ if (input.requireExistingBudget === true && existingBudget === null) throw new StateConflict("the accepted pre-call budget is unavailable");
  if (existingBudget !== null && (input.reuseBudget !== true || existingBudget.ceilingMicros !== proposedBudget!.value.ceilingMicros || studioDigest(existingBudget.items ?? []) !== studioDigest(proposedBudget!.value.items ?? []))) throw new StateConflict("the accepted call budget changed");
  const budget = existingBudget === null ? proposedBudget : null;
  return {
@@ -976,6 +979,59 @@ export async function readStudioShotAcceptanceForCall(reader: Pick<StateTransact
  return pending;
 }
 
+/** Every priced judged request needs its own deciding verdict, joined to its accepted operation. */
+async function acceptedJudgedChecksPassed(reader: Pick<StateTransaction, "get">, address: StudioAddress, view: StudioProductionView, accepted: StudioShotAcceptance, origin: StudioResumeShotAcceptance): Promise<boolean> {
+ const slots = (accepted.slots ?? []).filter((slot): slot is StudioGateInstrumentSlot => slot.kind === "gate_instrument");
+ if (slots.length === 0) return true;
+ if (view.state.release === null || view.head === null) return false;
+ const budget = await readStudioCallBudget(reader, address, studioCallBudgetId("stage_call", accepted.callId));
+ if (budget === null || budget.ceilingMicros !== accepted.ceilingMicros || studioDigest(budget.items ?? []) !== studioDigest(accepted.items)) return false;
+ const nodes = studioEvidenceNodes(view.state);
+ for (const slot of slots) {
+  const node = nodes.find((item) => item.authority === "instrument" && item.unitKind === slot.unitKind
+   && item.gate === slot.gate && item.instrument === slot.instrument && item.station === slot.stageId);
+  if (node === undefined || !node.media.includes(slot.medium)) return false;
+  const arming = studioCheckArming({ node, medium: slot.medium, release: view.state.release, confirmed: view.checkCalls, catalog: view.checkCatalog });
+  if (arming?.judge == null || studioDigest(arming) !== slot.armingDigest || slot.checks.some((check) => !arming.checks.includes(check))) return false;
+  const actionId = hostedActionId(address.productionId, `gate/${slot.unitId}/${slot.gate}/instrument`, slot.bindingDigest);
+  const action = await reader.get<Action>(hostedActionPath(address.accountId, actionId));
+  const payload = action?.payload as unknown as StudioGateActionPayload | undefined;
+  const outcome = action?.result;
+  if (action?.status !== "succeeded" || action.productionId !== address.productionId || payload?.authority !== "instrument"
+   || payload.cost !== "judged" || payload.unitId !== slot.unitId || payload.unitKind !== slot.unitKind || payload.gate !== slot.gate
+   || payload.planRevision !== view.head.planRevision || payload.planDigest !== view.head.planDigest
+   || studioDigest(payload.binding) !== slot.bindingDigest || studioDigest(payload.shotAcceptance ?? null) !== studioDigest(origin)
+   || outcome === null || typeof outcome !== "object" || Array.isArray(outcome) || !Array.isArray(outcome.checks)) return false;
+  const checks = outcome.checks;
+  const step = studioShotInstrumentStep(actionId, slot);
+  const usage = budget.shotSlotCharges?.find((entry) => entry.slotId === studioShotAcceptedWorkIdentity(slot));
+  if (usage === undefined) return false;
+  let passed = false;
+  for (const admission of usage.admissions) {
+   if (admission.step !== step) continue;
+   const operation = await reader.get<ProviderOperation>(hostedOperationPath(address.accountId, admission.operationId));
+   if (operation === null || operation.id !== admission.operationId || operation.productionId !== address.productionId
+    || operation.parentActionId !== actionId || operation.logicalStepId !== step || operation.operationClass !== "gate-instrument"
+    || operation.stationId !== slot.stageId || operation.state !== "settled" || operation.maximumMicros > slot.maxAdmissionMicros) continue;
+   const matching = slot.checks.every((expected) => checks.some((raw) => {
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw) || raw.instrument !== slot.instrument || raw.medium !== slot.medium
+     || raw.check !== expected || raw.result !== "pass" || raw.decides === false) return false;
+    const measured = raw.measured;
+    if (measured === null || typeof measured !== "object" || Array.isArray(measured)) return false;
+    const values = measured.values, read = measured.read;
+    if (values === null || typeof values !== "object" || Array.isArray(values) || values.operation !== operation.id
+     || read === null || typeof read !== "object" || Array.isArray(read) || typeof read.instructionsDigest !== "string"
+     || read.model === null || typeof read.model !== "object" || Array.isArray(read.model)
+     || typeof read.model.provider !== "string" || typeof read.model.model !== "string") return false;
+    return studioJudgeMatches(arming.judge!, read as unknown as StudioCheckRead, view.checkCatalog);
+   }));
+   if (matching) { passed = true; break; }
+  }
+  if (!passed) return false;
+ }
+ return true;
+}
+
 /** A stage's required instrument checks must have current, passing evidence before its call is bound. */
 async function shotPlanChecksPassed(db: Pick<StateTransaction, "get">, address: StudioAddress, view: StudioProductionView, stage: StudioStageDefinition): Promise<boolean> {
  if (!view.state.plan.ok || view.head === null || view.run === null || view.evaluation === null || view.state.release === null) return false;
@@ -1031,9 +1087,10 @@ export async function finalizeStudioShotAcceptance(rt: StudioRuntime, address: S
  const journal = await readStudioActJournal(rt.db, address);
  const entry = journal?.entries[studioDigest(act)];
  if (entry === undefined || (entry.authorizedEpoch ?? null) !== pending.authorizedEpoch) throw new StudioProductionWaiting();
- const derived: StudioResumeShotAcceptance | undefined = pending.authorizedEpoch === epoch ? undefined : {
+ const origin: StudioResumeShotAcceptance = {
   candidateId, callId: pending.callId, acceptanceDigest: studioShotAcceptanceDigest(pending), journal: { key: entry.key, tokenId: entry.tokenId },
  };
+ const derived = pending.authorizedEpoch === epoch ? undefined : origin;
  if (derived !== undefined && (scope?.source.kind !== "journal" || scope.source.key !== entry.key || scope.source.tokenId !== entry.tokenId
   || !studioResumeShotAcceptanceMatches(scope.release, epoch, derived))) throw new StudioProductionWaiting();
  const candidate = (await readStageAgentState(rt.db, address, "shot-plan")).candidate;
@@ -1080,7 +1137,7 @@ export async function finalizeStudioShotAcceptance(rt: StudioRuntime, address: S
    || doc.revision.author.kind !== "person" || doc.revision.author.accountId !== pending.owner.accountId;
  })) { await obsolete(); return; }
  const stage = loadStudioStageRegistry().byId["shot-plan"];
- if (!await shotPlanChecksPassed(rt.db, address, view, stage)) throw new StudioProductionWaiting();
+ if (!await shotPlanChecksPassed(rt.db, address, view, stage) || !await acceptedJudgedChecksPassed(rt.db, address, view, pending, origin)) throw new StudioProductionWaiting();
  const binding = await stageBindingFrom(rt.db, address, loaded, stage);
  if (studioDigest(binding.artifacts) !== studioDigest(pending.shotRefs)) { await obsolete(); return; }
  const pins = await readStagePinsFence(rt.db, address, "storyboard");
@@ -1124,7 +1181,8 @@ export async function finalizeStudioShotAcceptance(rt: StudioRuntime, address: S
    || studioDigest(await readStagePinsFence(tx, address, "storyboard")) !== studioDigest(pins)
    || studioDigest({ notes: await readStageNotes(tx, address, "storyboard"), sends: await readStageNoteSends(tx, address, "storyboard") }) !== feedback) throw new StateConflict("the accepted shot list or its studies changed");
   const checkCalls = await loadStudioCheckCalls(tx, view.state.release!, view.checkCatalog);
-  if (!await shotPlanChecksPassed(tx, address, { ...view, checkCalls }, stage)) throw new StateConflict("the shot list checks changed");
+  if (!await shotPlanChecksPassed(tx, address, { ...view, checkCalls }, stage)
+   || !await acceptedJudgedChecksPassed(tx, address, { ...view, checkCalls }, pending, origin)) throw new StateConflict("the shot list checks changed");
   const currentCandidate = (await readStageAgentState(tx, address, "shot-plan")).candidate;
   if (studioDigest(currentCandidate) !== studioDigest(candidate)) throw new StateConflict("the accepted shot candidate changed");
   const head = await readStageCallsHead(tx, address, "shot-plan");
@@ -1134,7 +1192,8 @@ export async function finalizeStudioShotAcceptance(rt: StudioRuntime, address: S
   if (stageCallState(calls, binding.digest) !== null || await tx.get(studioStageCallPath(address, "shot-plan", pending.callId)) !== null
    || await tx.get(studioShotAcceptanceCallPath(address, pending.callId)) !== null) throw new StateConflict("the shot acceptance already has a call");
   const writes = await prepareStageCallWrites(tx, address, {
-   call: checked.value, head, now: nowOf(rt), epoch, imported: false, ceilingMicros: pending.ceilingMicros, pricedItems: pending.items, reuseBudget: true, studyPriceNeeded,
+   call: checked.value, head, now: nowOf(rt), epoch, imported: false, ceilingMicros: pending.ceilingMicros, pricedItems: pending.items, reuseBudget: true,
+   requireExistingBudget: pending.slots?.some((slot) => slot.kind === "gate_instrument") === true, studyPriceNeeded,
    ...(derived === undefined ? {} : { derived }),
   });
   const recorded: StudioShotAcceptance = { ...pending, state: "recorded" };

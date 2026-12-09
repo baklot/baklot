@@ -2,9 +2,9 @@ import { expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { productionBudgetPath, type Budget } from "../../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRepository } from "../../src/hosted/operation-state.ts";
+import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationAdmissionPath, OperationRepository } from "../../src/hosted/operation-state.ts";
 import { hostedOperationPath } from "../../src/hosted/operation-paths.ts";
-import { hostedActionPath, hostedProductionPath, type Action, type Lease, type Production } from "../../src/hosted/production-state.ts";
+import { hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Lease, type Production } from "../../src/hosted/production-state.ts";
 import { newStudioCallBudget, newStudioEditorialMakeConfirmation, prepareStudioCallBudgetCharge, readStudioCallBudget, STUDIO_CALL_BUDGET_FORMAT, StudioCallBudgetExceeded, studioCallBudgetId, studioCallBudgetPath, studioActionBudgetId, studioDecisionBudgetId, studioOperationBudgetId } from "../../src/hosted/studio/call-budget.ts";
 import { studioReviewDecisionPath } from "../../src/hosted/studio/contract.ts";
 import { ADDRESS, clock, startedProduction } from "./fixtures/change-harness.ts";
@@ -18,6 +18,10 @@ import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest } f
 import { studioAgentWorkId } from "../../src/hosted/studio/agent-work-id.ts";
 import { STUDIO_SHOT_ACCEPTANCE_FORMAT, studioShotAcceptancePath, studioShotAcceptanceReadFencePath, studioShotAcceptanceSchema } from "../../src/hosted/studio/shot-acceptance.ts";
 import { STUDIO_AGENT_WORK_ACTION_FORMAT, STUDIO_AGENT_WORK_ACTION_KIND, STUDIO_MEDIA_ACTION_FORMAT, STUDIO_MEDIA_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
+import { assertStudioGateInstrumentAuthority, assertStudioGateInstrumentDebit, studioShotInstrumentStep } from "../../src/hosted/studio/call-budget.ts";
+import { studioShotAcceptanceDigest } from "../../src/hosted/studio/shot-acceptance.ts";
+import { studioActJournalPath } from "../../src/hosted/studio/act-journal-store.ts";
+import { STUDIO_RESUME_HOLD_FORMAT, studioResumeActPath, studioResumeBalancePath, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 
 const NOW = clock();
 const budgetId = studioCallBudgetId("stage_call", "call_one");
@@ -654,4 +658,132 @@ test("an obsolete study is refused from its producer provenance after the active
   await expect(reserveAndSend()).rejects.toThrow("does not authorize this read");
   expect(sends).toBe(0);
   expect((await w.db.get<Budget>(productionBudgetPath(ADDRESS.accountId, ADDRESS.productionId)))?.reservedMicros).toBe(0);
+});
+
+test("accepted judged slots bind the original version and permit only two proven-unsent admissions", async () => {
+  const w = await shotReadWorld();
+  const binding = { subject: "one" };
+  const evidence = { stationId: "shot-plan", instrument: "judge", medium: "image" as const, operation: "inspect",
+    checks: ["composition", "continuity"] as [string, ...string[]], armingDigest: studioDigest("arming"), identityDigest: studioDigest("subject-1"), requestDigest: studioDigest("request") };
+  const slot = { kind: "gate_instrument" as const, stageId: "shot-plan" as const, operationClass: "gate-instrument" as const,
+    unitId: "intent", unitKind: "intent" as const, gate: "plan" as const, instrument: evidence.instrument, medium: evidence.medium,
+    operation: evidence.operation, checks: evidence.checks, bindingDigest: studioDigest(binding), armingDigest: evidence.armingDigest,
+    identityDigest: evidence.identityDigest, requestDigest: evidence.requestDigest, preCall: true as const,
+    attemptLimit: 2 as const, maxAdmissionMicros: 60_000, maximumMicros: 120_000 };
+  const item = { stageId: "shot-plan" as const, operationClass: "gate-instrument" as const, subject: "subject-1", quantity: 1, attempts: 2, state: "priced" as const, maximumMicros: 120_000 };
+  const earlier = { artifactId: "shot-contract/SH00", revision: 1, digest: studioDigest("unchanged earlier shot") };
+  const accepted = studioShotAcceptanceSchema.parse({ ...w.accepted, state: "pending", shotRefs: [earlier, ...w.accepted.shotRefs], slots: [slot], items: [item] });
+  const act = { kind: "version" as const, stageId: "shot-plan", artifactId: accepted.shotRefs[1]!.artifactId, revision: accepted.shotRefs[1]!.revision };
+  const key = studioDigest(act), tokenId = "8c955201-97fa-4d95-94e7-b41fa10c7479";
+  const origin = { candidateId: accepted.candidateId, callId: accepted.callId, acceptanceDigest: studioShotAcceptanceDigest(accepted), journal: { key, tokenId } };
+  const action = (await w.db.get<Action>(hostedActionPath(ADDRESS.accountId, w.lease.actionId)))!;
+  const { studioWorkId: _agentWorkId, ...gateAction } = action;
+  const payload = { format: STUDIO_GATE_ACTION_FORMAT, unitId: "intent", unitKind: "intent", gate: "plan", authority: "instrument", cost: "judged", binding, planRevision: 1, planDigest: studioDigest("plan"), shotAcceptance: origin };
+  const confirmed = newStudioCallBudget(ADDRESS, studioCallBudgetId("stage_call", accepted.callId), 120_000, [item]);
+  await w.db.transaction(async (tx) => {
+    tx.set(studioShotAcceptancePath(ADDRESS, accepted.candidateId), accepted);
+    tx.set(studioActJournalPath(ADDRESS), { format: "studio-act-journal-v1", entries: { [key]: { key, tokenId, act, dueAtMs: NOW, failures: 0, authorizedEpoch: null } } });
+    tx.set(studioArtifactPointerPath(ADDRESS.accountId, ADDRESS.productionId, "production-plan"), { revision: 1, digest: payload.planDigest });
+    tx.set(confirmed.path, confirmed.value);
+    tx.set(hostedActionPath(ADDRESS.accountId, action.id), { ...gateAction, kind: STUDIO_GATE_ACTION_KIND, spendBudgetId: confirmed.value.budgetId, payload });
+  });
+  const match = await assertStudioGateInstrumentAuthority(w.db, ADDRESS, action.id, w.lease, evidence);
+  expect(match?.slot).toEqual(slot);
+  for (const wrong of [
+    { ...evidence, stationId: "storyboard" }, { ...evidence, identityDigest: studioDigest("other revision") },
+    { ...evidence, requestDigest: studioDigest("other request") }, { ...evidence, checks: [...evidence.checks].reverse() },
+    { ...evidence, armingDigest: studioDigest("other judge") },
+  ]) await expect(assertStudioGateInstrumentAuthority(w.db, ADDRESS, action.id, w.lease, wrong)).rejects.toThrow();
+  const actionPath = hostedActionPath(ADDRESS.accountId, action.id);
+  const saved = (await w.db.get<Action>(actionPath))!;
+  for (const changed of [
+    { ...payload, binding: { subject: "different" } },
+    { ...payload, shotAcceptance: { ...origin, journal: { key, tokenId: "ced4d344-7e8b-40dc-8974-c9fe49eb12e1" } } },
+    { ...payload, planDigest: studioDigest("other plan") },
+  ]) {
+    await w.db.transaction(async (tx) => tx.set(actionPath, { ...saved, payload: changed }));
+    await expect(assertStudioGateInstrumentAuthority(w.db, ADDRESS, action.id, w.lease, evidence)).rejects.toThrow();
+  }
+  await w.db.transaction(async (tx) => tx.set(actionPath, saved));
+  const holdId = "77777777-7777-4777-8777-777777777777", at = new Date(NOW).toISOString(), previewDigest = studioDigest("release");
+  const release = { format: "studio-resume-act-v2", act: "resume", holdId, previewDigest, at, by: accepted.owner,
+    approvedHeadroomMicros: 120_000, instrumentGates: [], journal: [{ key, tokenId }], afterWork: [], rendererWaits: [], agentWork: [], shotAcceptances: [origin] };
+  const producer = new ProductionRepository(w.db, ADDRESS.accountId, { clock: () => NOW, maxClockSkewMs: 0 });
+  await w.db.transaction(async (tx) => {
+    tx.set(studioResumeHoldPath(ADDRESS), { format: STUDIO_RESUME_HOLD_FORMAT, holdId, archivedAt: at, archivedBy: accepted.owner,
+      source: { kind: "pause_act", id: "pause" }, state: "released", wake: "done", release: { previewDigest, at, by: accepted.owner } });
+    tx.set(studioResumeActPath(ADDRESS, holdId), release);
+    tx.set(studioResumeBalancePath(ADDRESS, holdId), { format: "studio-resume-balance-v1", holdId, approvedHeadroomMicros: 120_000, spentMicros: 0, reservedMicros: 0 });
+    tx.set(actionPath, { ...saved, status: "pending", owner: null, claimId: null, expiresAtMs: null, authorizedEpoch: null });
+  });
+  const resumedLease = await producer.claim(ADDRESS.productionId, action.id, w.revision, "resume-worker", "resume-claim", 100_000, holdId);
+  if (resumedLease === null) throw new Error("reviewed gate was not claimable");
+  expect((await assertStudioGateInstrumentAuthority(w.db, ADDRESS, action.id, resumedLease, evidence))?.slot).toEqual(slot);
+  const wrongToken = "ced4d344-7e8b-40dc-8974-c9fe49eb12e1";
+  await w.db.transaction(async (tx) => tx.set(studioResumeActPath(ADDRESS, holdId), {
+    ...release, journal: [{ key, tokenId: wrongToken }], shotAcceptances: [{ ...origin, journal: { key, tokenId: wrongToken } }],
+  }));
+  await expect(producer.claim(ADDRESS.productionId, action.id, w.revision, "resume-worker", "resume-claim", 100_000, holdId)).rejects.toThrow("not released");
+  await expect(assertStudioGateInstrumentAuthority(w.db, ADDRESS, action.id, resumedLease, evidence)).rejects.toThrow("not released");
+  await w.db.transaction(async (tx) => tx.set(studioResumeActPath(ADDRESS, holdId), release));
+  const resumedStep = studioShotInstrumentStep(action.id, slot);
+  const operations = new OperationRepository(w.db, ADDRESS.accountId, { clock: () => NOW, maxClockSkewMs: 0, authority: {
+    quote: async () => ({ provider: "fal", model: "judge", credentialRevision: 1, requestDigest: "same-request", quoteDigest: "quote",
+      maximumMicros: 10_000, stationId: "shot-plan", operationClass: "gate-instrument", shotInstrument: evidence }),
+    dispatch: async () => {}, cost: async (_tx, _operation, digest) => ({ basis: "proven_not_submitted", micros: 0, evidenceDigest: digest }),
+  } });
+  const resumed = await operations.beginOperation({ productionId: ADDRESS.productionId, expectedRevision: w.revision, lease: resumedLease, logicalStepId: resumedStep, inputBindingDigest: "same-request" });
+  expect(resumed.operation.releaseHoldId).toBe(holdId);
+  expect(await w.db.get(studioResumeBalancePath(ADDRESS, holdId))).toMatchObject({ reservedMicros: 10_000, approvedHeadroomMicros: 120_000 });
+  const freshActionId = "fresh-reviewed-gate";
+  const freshLease = { ...resumedLease, actionId: freshActionId, owner: "fresh-worker", claimId: "fresh-claim" };
+  await w.db.transaction(async (tx) => {
+    tx.set(confirmed.path, confirmed.value);
+    tx.set(studioResumeBalancePath(ADDRESS, holdId), { format: "studio-resume-balance-v1", holdId, approvedHeadroomMicros: 120_000, spentMicros: 0, reservedMicros: 0 });
+    tx.set(hostedActionPath(ADDRESS.accountId, freshActionId), { ...saved, id: freshActionId, authorizedEpoch: holdId, workEpoch: holdId,
+      owner: freshLease.owner, claimId: freshLease.claimId, epoch: freshLease.epoch, expiresAtMs: freshLease.expiresAtMs });
+    tx.set(hostedActionOperationIndexPath(ADDRESS.accountId, freshActionId), emptyActionOperationIndex(ADDRESS.productionId, freshActionId));
+  });
+  const freshStep = studioShotInstrumentStep(freshActionId, slot);
+  const fresh = await operations.beginOperation({ productionId: ADDRESS.productionId, expectedRevision: w.revision, lease: freshLease, logicalStepId: freshStep, inputBindingDigest: "same-request" });
+  expect(fresh.operation.releaseHoldId).toBe(holdId);
+  expect(await w.db.get(studioResumeBalancePath(ADDRESS, holdId))).toMatchObject({ reservedMicros: 10_000 });
+  await w.db.transaction(async (tx) => {
+    tx.delete(studioResumeHoldPath(ADDRESS));
+    tx.delete(studioResumeActPath(ADDRESS, holdId));
+    tx.set(actionPath, saved);
+    tx.delete(studioResumeBalancePath(ADDRESS, holdId));
+    tx.delete(hostedOperationPath(ADDRESS.accountId, resumed.operation.id));
+    tx.delete(hostedOperationAdmissionPath(ADDRESS.accountId, ADDRESS.productionId, resumedStep));
+    tx.delete(hostedActionPath(ADDRESS.accountId, freshActionId));
+    tx.delete(hostedActionOperationIndexPath(ADDRESS.accountId, freshActionId));
+    tx.delete(hostedOperationPath(ADDRESS.accountId, fresh.operation.id));
+    tx.delete(hostedOperationAdmissionPath(ADDRESS.accountId, ADDRESS.productionId, freshStep));
+    tx.set(hostedActionOperationIndexPath(ADDRESS.accountId, action.id), emptyActionOperationIndex(ADDRESS.productionId, action.id));
+    tx.set(confirmed.path, confirmed.value);
+  });
+  if (match === null) throw new Error("accepted slot missing");
+  const step = studioShotInstrumentStep(action.id, slot), operationId = `operation-${"1".repeat(64)}`;
+  const persistedAction = (await w.db.get<Action>(hostedActionPath(ADDRESS.accountId, action.id)))!;
+  const reserve = (id: string, amount: number) => w.db.transaction(async (tx) =>
+    (await prepareStudioCallBudgetCharge(tx, ADDRESS, persistedAction, amount, "gate-instrument", step, id, "same-request", match))());
+  await expect(reserve(operationId, 60_001)).rejects.toThrow();
+  const results = await Promise.allSettled([reserve(operationId, 50_000), reserve(`operation-${"2".repeat(64)}`, 50_000)]);
+  expect(results.map((result) => result.status)).toEqual(["fulfilled", "rejected"]);
+  const operation = { id: operationId, parentActionId: action.id, logicalStepId: step, operationClass: "gate-instrument" as const, maximumMicros: 50_000, stationId: "shot-plan" };
+  await assertStudioGateInstrumentDebit(w.db, ADDRESS, match, operation);
+  await expect(reserve(`operation-${"2".repeat(64)}`, 60_000)).rejects.toThrow("earlier Shot list");
+  for (const state of ["unknown", "acknowledged", "settled"]) {
+    await w.db.transaction(async (tx) => tx.set(hostedOperationPath(ADDRESS.accountId, operationId), {
+      ...operation, productionId: ADDRESS.productionId, inputBindingDigest: "same-request", state, actualMicros: 0, accounting: { basis: "pending" },
+    }));
+    await expect(reserve(`operation-${"2".repeat(64)}`, 1)).rejects.toThrow("not proven unsent");
+  }
+  await w.db.transaction(async (tx) => tx.set(hostedOperationPath(ADDRESS.accountId, operationId), {
+    ...operation, productionId: ADDRESS.productionId, inputBindingDigest: "same-request", state: "not_submitted", actualMicros: 0, accounting: { basis: "proven_not_submitted" },
+  }));
+  await expect(reserve(`operation-${"2".repeat(64)}`, 50_001)).rejects.toThrow("not proven unsent");
+  await reserve(`operation-${"2".repeat(64)}`, 50_000);
+  await expect(reserve(`operation-${"3".repeat(64)}`, 1)).rejects.toThrow();
+  expect((await readStudioCallBudget(w.db, ADDRESS, confirmed.value.budgetId))?.committedMicros).toBe(100_000);
 });

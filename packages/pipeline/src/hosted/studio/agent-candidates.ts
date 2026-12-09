@@ -9,7 +9,7 @@ import { validateConstraints } from "../../../../core/src/studio/documents/const
 import { validateShotContract, type ShotContract } from "../../../../core/src/studio/documents/shot-contract.ts";
 import { checkShotDesign, studioShotDesignForecast, studioShotElementOffer } from "./shot-elements.ts";
 import { loadStudioShotElementRegistry } from "./shot-element-registry.ts";
-import { studioShotCandidateQuote, type StudioShotCandidateQuote } from "./shot-plan-quote.ts";
+import { studioShotCandidateQuote, studioShotQuoteCurrent, type StudioShotCandidateQuote } from "./shot-plan-quote.ts";
 import { readStudioShotAcceptanceReadFence, STUDIO_SHOT_ACCEPTANCE_FORMAT, studioShotAcceptancePath, studioShotAcceptanceReadFencePath, studioShotAcceptanceSchema } from "./shot-acceptance.ts";
 import { assertStudioPriceFence } from "./price-fence.ts";
 import { validateStageCall } from "../../../../core/src/studio/stage-call.ts";
@@ -602,6 +602,7 @@ export async function acceptStudioAgentCandidate(rt: StudioRuntime, address: Stu
       const staged = bufferedTransaction(cleared); const tx = staged.tx;
       await assertCandidateFence(tx, address, state);
       if (prepared.shotDesign !== null) await assertShotDesignFence(rt, address, tx, prepared.shotDesign);
+      if (state.shotQuote !== null && !await studioShotQuoteCurrent(raw, state.shotQuote)) throw new StudioStageCallRefused("view_changed", "the confirmed Shot list checks or their price changed");
       await input.guard?.(tx);
       await assertRevisionNotesResolvedIn(tx, address, state.work);
       await assertShotPlanNotesResolved(tx, address, state);
@@ -612,11 +613,16 @@ export async function acceptStudioAgentCandidate(rt: StudioRuntime, address: Stu
       const journal = await prepareStudioActJournal(tx, address, (rt.clock ?? Date.now)(), state.workEpoch);
       const token = journal.append({ kind: "version", stageId: state.candidate.stageId, artifactId: first.artifactId, revision: first.revision });
       const callId = `call_${studioDigest({ stageId: state.candidate.stageId, candidateId: state.candidate.candidateId }).slice(7, 39)}`;
-      // A confirmed price is the budget the accept's hosted reads run under. A free accept has none, editorial or not.
-      const budget = state.shotQuote === null && typeof input.ceilingMicros === "number" ? newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros, input.pricedItems ?? []) : null;
-      if (budget && await tx.get(budget.path) !== null) throw new StateConflict("candidate call budget already exists");
       const quote = state.shotQuote;
       if (quote !== null && (quote.hold !== undefined || quote.forecast === null || quote.offerDigest === null)) throw new StudioStageCallRefused("not_ready", quote.hold?.line ?? "The shot list cannot be priced.", quote.hold?.line);
+      if (quote !== null && quote.callId !== callId) throw new StateConflict("the accepted Shot list call identity changed");
+      const preCall = quote?.slots.some((slot) => slot.kind === "gate_instrument") === true;
+      const ceiling = quote === null ? input.ceilingMicros : preCall ? quote.starts?.ceilings.accept : null;
+      const pricedItems = quote === null ? input.pricedItems ?? [] : quote.starts?.pricedWork?.accept.items ?? [];
+      if (preCall && (typeof ceiling !== "number" || quote?.starts?.pricedWork === undefined)) throw new StateConflict("the accepted Shot list has no finite check budget");
+      // Required pre-call checks draw on this same budget before the canonical call exists.
+      const budget = typeof ceiling === "number" ? newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), ceiling, pricedItems) : null;
+      if (budget && await tx.get(budget.path) !== null) throw new StateConflict("candidate call budget already exists");
       const priorAcceptance = quote === null ? null : await readStudioShotAcceptanceReadFence(tx, address);
       if (priorAcceptance !== null && priorAcceptance.candidateId !== state.candidate.candidateId && priorAcceptance.state !== "obsolete" && priorAcceptance.readSlotsComplete !== true) throw new StudioStageCallRefused("not_ready", "The earlier Shot list is waiting for its confirmed checks.");
       if (quote !== null && preparedRevisions.some(({ record }) => !quote.shotRefs.some((ref) => ref.artifactId === record.artifactId && ref.revision === record.revision && ref.digest === record.digest))) throw new StudioStageCallRefused("view_changed", "the published shot list differs from the quote");
@@ -656,6 +662,7 @@ async function candidateDecisionStage(reader: StudioReader, address: StudioAddre
 export async function prepareStudioAgentCandidateAccept(rt: StudioRuntime, address: StudioAddress, input: CandidateActInput): Promise<StudioDecisionWritePreparation> {
   const prepared = await prepareCandidateAcceptance(rt, address, input);
   const { state, published, layerFence } = prepared;
+  if (state.shotQuote !== null) throw new StudioStageCallRefused("not_ready", "The Shot list must be accepted from its priced stage call.");
   const decisionStage = await candidateDecisionStage(rt.db, address, state.candidate.stageId);
   if (decisionStage === null) throw new StudioStageCallRefused("not_a_decision", "this stage does not use a passkey decision");
   const consentFence = await candidateDecisionConsent(rt, address, prepared);

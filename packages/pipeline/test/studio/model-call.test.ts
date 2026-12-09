@@ -36,6 +36,11 @@ import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../src/hoste
 import { studioSendPermitsBlockArchive } from "../../src/hosted/studio/send-permit.ts";
 import { prepareStudioConsentFence, StudioConsentHeld } from "../../src/hosted/studio/audio/consent-fence.ts";
 import { ADDRESS, NOW_MS, storedText } from "./fixtures/interpretation-harness.ts";
+import { studioActJournalPath } from "../../src/hosted/studio/act-journal-store.ts";
+import { newStudioCallBudget, studioCallBudgetId, studioShotInstrumentStep } from "../../src/hosted/studio/call-budget.ts";
+import { studioArtifactPointerPath, studioArtifactRevisionPath } from "../../src/hosted/studio/contract.ts";
+import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
+import { STUDIO_SHOT_ACCEPTANCE_FORMAT, studioShotAcceptanceDigest, studioShotAcceptancePath, studioShotAcceptanceReadFencePath, studioShotAcceptanceSchema } from "../../src/hosted/studio/shot-acceptance.ts";
 import { f3Policy } from "./fixtures/produce-production.ts";
 
 const OPENAI = { provider: "openai", model: "gpt-5.4-mini-2026-03-17" } as const;
@@ -2020,4 +2025,70 @@ describe("hosted model count and Files permit wire", () => {
    expect(tracked.writes()).toBe(writes);
   } finally { resume.resolve(); warning.mockRestore(); wire.close(); }
  });
+});
+
+test("a changed accepted gate after permit consumption cannot reach the model wire", async () => {
+ const h = await harness({ address: "checks", keys: ["gemini"], models: [GEMINI] });
+ const request = { ...h.request, stationId: "shot-plan" as const };
+ const candidateId = `cand_${"a".repeat(32)}`, callId = `call_${"b".repeat(32)}`;
+ const owner = { kind: "person" as const, accountId: h.address.accountId };
+ const ref = { artifactId: "shot-contract/SH01", revision: 1, digest: studioDigest("shot") };
+ const binding = { subject: "one" };
+ const evidence = { stationId: "shot-plan", instrument: "judge", medium: "image" as const, operation: "inspect",
+  checks: ["composition"] as [string, ...string[]], armingDigest: studioDigest("arming"), identityDigest: studioDigest("subject"), requestDigest: studioDigest(request) };
+ const slot = { kind: "gate_instrument" as const, stageId: "shot-plan" as const, operationClass: "gate-instrument" as const,
+  unitId: "intent", unitKind: "intent" as const, gate: "plan" as const, instrument: evidence.instrument, medium: evidence.medium,
+  operation: evidence.operation, checks: evidence.checks, bindingDigest: studioDigest(binding), armingDigest: evidence.armingDigest,
+  identityDigest: evidence.identityDigest, requestDigest: evidence.requestDigest, preCall: true as const, attemptLimit: 2 as const,
+  maxAdmissionMicros: 500_000, maximumMicros: 1_000_000 };
+ const item = { stageId: "shot-plan" as const, operationClass: "gate-instrument" as const, subject: "subject", quantity: 1, attempts: 2, state: "priced" as const, maximumMicros: 1_000_000 };
+ const accepted = studioShotAcceptanceSchema.parse({ format: STUDIO_SHOT_ACCEPTANCE_FORMAT, state: "pending", productionId: h.address.productionId,
+  candidateId, callId, owner, authorizedEpoch: null, acceptedAt: new Date(NOW_MS).toISOString(), shotRefs: [ref], studies: [], studiesReady: true,
+  offerDigest: studioDigest("offer"), forecastDigest: studioDigest("forecast"), quoteDigest: studioDigest("quote"), startsDigest: studioDigest("starts"),
+  ceilingMicros: 1_000_000, items: [item], slots: [slot], executor: { choice: "studio", revision: 1 }, readSlotsComplete: true });
+ const act = { kind: "version" as const, stageId: "shot-plan", artifactId: ref.artifactId, revision: ref.revision };
+ const key = studioDigest(act), tokenId = "8c955201-97fa-4d95-94e7-b41fa10c7479";
+ const origin = { candidateId, callId, acceptanceDigest: studioShotAcceptanceDigest(accepted), journal: { key, tokenId } };
+ const pointer = studioArtifactPointerPath(h.address.accountId, h.address.productionId, "production-plan");
+ const budget = newStudioCallBudget(h.address, studioCallBudgetId("stage_call", callId), 1_000_000, [item]);
+ const path = hostedActionPath(h.address.accountId, h.claim.lease.actionId);
+ const action = (await h.db.get<Action>(path))!;
+ await h.db.transaction(async (tx) => {
+  tx.set(studioShotAcceptancePath(h.address, candidateId), accepted);
+  tx.set(studioShotAcceptanceReadFencePath(h.address), { format: "studio-shot-acceptance-read-fence-v1", candidateId });
+  tx.set(studioActJournalPath(h.address), { format: "studio-act-journal-v1", entries: { [key]: { key, tokenId, act, dueAtMs: NOW_MS, failures: 0, authorizedEpoch: null } } });
+  tx.set(studioArtifactRevisionPath(h.address.accountId, h.address.productionId, ref.artifactId, ref.revision), {
+   ...ref, type: "shot-contract", parentRevision: null, baseDigest: null, schemaVersion: 1, createdAt: accepted.acceptedAt,
+   author: owner, origin: "agent_proposal", proposalId: candidateId, summary: "Accepted shot",
+  });
+  tx.set(pointer, { revision: 1, digest: studioDigest("plan") });
+  tx.set(budget.path, budget.value);
+  tx.set(path, { ...action, kind: STUDIO_GATE_ACTION_KIND, authorizedEpoch: null, spendBudgetId: budget.value.budgetId,
+   payload: { format: STUDIO_GATE_ACTION_FORMAT, authority: "instrument", cost: "judged", unitId: "intent", unitKind: "intent", gate: "plan",
+    binding, planRevision: 1, planDigest: studioDigest("plan"), shotAcceptance: origin } });
+ });
+ const step = studioShotInstrumentStep(action.id, slot);
+ for (const wrong of [
+  { ...evidence, identityDigest: studioDigest("another subject") },
+  { ...evidence, requestDigest: studioDigest("another request") },
+  { ...evidence, armingDigest: studioDigest("another judge") },
+  { ...evidence, stationId: "storyboard" },
+  { ...evidence, checks: ["another check"] },
+ ]) {
+  await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, { ...h.options, logicalStepId: step, gateInstrument: wrong, callerGuard: async () => {} })).rejects.toThrow();
+  expect(await h.db.get(hostedOperationPath(h.address.accountId, hostedOperationId(h.address.productionId, step, 0)))).toBeNull();
+  expect(h.gemini.requests).toEqual([]);
+ }
+ let sendEntered = false;
+ const port: StudioModelPort = { ...h.port, async send(call, options) {
+  sendEntered = true;
+  await h.db.transaction(async (tx) => tx.set(pointer, { revision: 2, digest: studioDigest("changed") }));
+  return h.port.send(call, options);
+ } };
+ await expect(callStudioModel(h.db, h.address, h.claim, request, port, {
+  ...h.options, logicalStepId: step, gateInstrument: evidence, callerGuard: async () => {},
+ })).rejects.toThrow("the accepted gate binding moved");
+ expect(sendEntered).toBe(true);
+ expect((await firstOperation(h)).state).toBe("not_submitted");
+ expect(h.gemini.generations).toHaveLength(0);
 });

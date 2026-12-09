@@ -25,6 +25,7 @@ import type { StudioAgentReadinessPort, StudioAgentReviewSourcePort, StudioHoste
 import type { StudioMediaRuntime } from "./media-ports.ts";
 import type { StudioProgramWorker } from "../../../../bridge/src/program-client.ts";
 import type { StudioMeasurePort } from "./instruments/media/port.ts";
+import type { StudioResumeShotAcceptance } from "./resume-hold.ts";
 import type { EditJudge } from "./edit-judge.ts";
 import type { StudioProductionPort } from "./production-ports.ts";
 import type { StudioBoardIndex } from "./board-index-record.ts";
@@ -90,6 +91,8 @@ export type StudioGateActionPayload = {
   readonly binding: WorkflowBinding;
   readonly planRevision: number;
   readonly planDigest: string;
+  /** Exact owner-accepted work and journal token, not a client-selected budget. */
+  readonly shotAcceptance?: StudioResumeShotAcceptance;
 };
 
 /** The outcome an instrument or agent reports for one gate action. */
@@ -1048,6 +1051,8 @@ export interface StudioRuntime {
   db: StateDatabase;
   /** Test-only simulation, accepted only for an in-memory database. It is not rollout evidence. */
   testOnlySimulatedHoldWriterCutover?: (reader: Pick<StateTransaction, "get">) => Promise<boolean>;
+  /** Exercises the judged quote path only on an in-memory, non-production runtime; never rollout evidence. */
+  testOnlyShotJudgedQuote?: true;
   /** Which store and revision this process is. Without it no attestation is accepted and no creation receipt is written. */
   identity?: StudioStoreIdentity;
   clock?: () => number;

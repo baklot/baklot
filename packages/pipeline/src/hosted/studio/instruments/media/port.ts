@@ -4,7 +4,7 @@
  */
 import { creativeStationSchema, type ControlMedium } from "../../../../../../core/src/studio/common.ts";
 import type { StudioCheckJudge } from "../../../../../../core/src/studio/gate-release.ts";
-import type { Json } from "../../../production-state.ts";
+import type { Json, StateDatabase } from "../../../production-state.ts";
 import type { StudioAddress, StudioCommitFence } from "../../controller-core.ts";
 import { studioDigest, type StudioInstrumentMeasured, type StudioInstrumentOutcome, type StudioInputRef } from "../../contract.ts";
 import type { StudioGenerationClaim } from "../../generation-claim.ts";
@@ -128,12 +128,22 @@ export type StudioMeasureRequest = {
  readonly scope?: StudioMeasureScope | undefined;
 };
 
+export interface StudioJudgedQuoteInput {
+ readonly db: StateDatabase;
+ readonly address: StudioAddress;
+ readonly node: StudioEvidenceNode;
+ readonly request: Omit<StudioMeasureRequest, "scope">;
+}
+export type StudioJudgedQuote = { readonly identityDigest: string; readonly requestDigest: string; readonly armingDigest: string; readonly pricingDigest: string; readonly maxAdmissionMicros: number } | { readonly unavailable: string };
+
 export interface StudioMeasurePort {
  /**
   * The longest one measurement may run, in milliseconds: the port stops it there. A gate action that runs a media instrument is
   * claimed for its lease plus this, because the result commits under the lease that claimed the action. Absent: the lease alone bounds it.
   */
  readonly deadlineMs?: number;
+ /** Read-only price and request identity, using the caller's observing database. */
+ quoteJudged?(input: StudioJudgedQuoteInput): Promise<StudioJudgedQuote>;
  /** Reads and verifies files by digest, runs the operation, and returns its checks or why it could not run. */
  measure(request: StudioMeasureRequest): Promise<StudioMeasured>;
 }
@@ -255,7 +265,7 @@ export function boundStudioJudgedRequest(facts: InterpretationFacts, request: St
  const finite = bounds.filter((value): value is number => value !== null);
  if (finite.length === 0) return null;
  const modalities = [...new Set(request.parts.flatMap((part): InterpretationMediaKind[] =>
-  part.kind === "image" || part.kind === "video" || part.kind === "audio" ? [part.kind] : []))];
+  part.kind === "video" ? ["video", "image", "audio"] : part.kind === "image" || part.kind === "audio" ? [part.kind] : []))];
  const maximum = interpretationQuote(facts, { countedInput: Math.min(...finite), today, outputCap: request.maxOutputTokens, modalities });
  return maximum === null || maximum < 1 ? null : Math.min(maximum, operationCapMicros);
 }

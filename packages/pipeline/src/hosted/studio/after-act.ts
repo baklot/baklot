@@ -90,9 +90,25 @@ export function fenceStudioReplayDatabase(db: StateDatabase, address: StudioAddr
 export const STUDIO_AFTER_ACT_ORDER = ["intent", "study", "agent", "production", "editorial", "delivery"] as const;
 type StudioAdvancer = (rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope) => Promise<void>;
 
-async function advanceIntent(rt: StudioRuntime, address: StudioAddress, _act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<void> {
+async function advanceIntent(rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<void> {
+  let shotAcceptance: StudioResumeShotAcceptance | undefined;
+  if (act.kind === "version" && act.stageId === "shot-plan") {
+    const revision = await readStudioArtifact(rt.db, { ...address, artifactId: act.artifactId, revision: act.revision });
+    const candidateId = revision?.revision.origin === "agent_proposal" ? revision.revision.proposalId : undefined;
+    const accepted = candidateId === undefined ? null : await readStudioShotAcceptance(rt.db, address, candidateId);
+    if (accepted?.state === "pending" && accepted.slots?.some((slot) => slot.kind === "gate_instrument")) {
+      const { readStudioActJournal } = await import("./act-journal-store.ts");
+      const entry = (await readStudioActJournal(rt.db, address))?.entries[studioDigest(act)];
+      if (entry === undefined || (entry.authorizedEpoch ?? null) !== accepted.authorizedEpoch) throw new StudioProductionWaiting();
+      shotAcceptance = { candidateId: accepted.candidateId, callId: accepted.callId, acceptanceDigest: studioShotAcceptanceDigest(accepted),
+        journal: { key: entry.key, tokenId: entry.tokenId } };
+      if (accepted.authorizedEpoch !== expectedEpoch && (scope?.source.kind !== "journal"
+        || scope.source.key !== entry.key || scope.source.tokenId !== entry.tokenId
+        || !studioResumeShotAcceptanceMatches(scope.release, expectedEpoch, shotAcceptance))) throw new StudioProductionWaiting();
+    }
+  }
   const holdNewGates = scope === undefined && expectedEpoch !== null;
-  const result = await advanceStudio(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, editJudge: rt.editJudge, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE(), leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch, ...studioLoopOptionsOf(rt, address), ...(scope === undefined ? {} : { scope }), ...(holdNewGates ? { holdNewGates: true } : {}) });
+  const result = await advanceStudio(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, editJudge: rt.editJudge, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE(), leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch, ...studioLoopOptionsOf(rt, address), ...(scope === undefined ? {} : { scope }), ...(holdNewGates ? { holdNewGates: true } : {}), ...(shotAcceptance === undefined ? {} : { shotAcceptance }) });
   if ((scope !== undefined || holdNewGates) && result.actions.some((action) => action.step === "held")) throw new StudioFollowOnHeld();
 }
 

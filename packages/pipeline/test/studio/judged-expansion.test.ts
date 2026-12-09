@@ -3,6 +3,11 @@ import { studioDigest } from "../../src/hosted/studio/contract.ts";
 import { studioJudgedReadDigest, type StudioJudgedRead } from "../../src/hosted/studio/instruments/media/judged.ts";
 import { boundStudioJudgedOffers, boundStudioJudgedRequest, buildStudioJudgedRequest, executeStudioMediaOperation, expandStudioMediaOperation, type StudioMediaExpansion, type StudioMediaSubject, type StudioMeasureRequest } from "../../src/hosted/studio/instruments/media/port.ts";
 import type { InterpretationFacts } from "../../src/hosted/studio/interpretation-pricing.ts";
+import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
+import { studioMeasurePortOf, type StudioMeasurePortOptions } from "../../../../apps/studio/server/measure-port.ts";
+import type { StudioEvidenceNode } from "../../src/hosted/studio/dependency-graph.ts";
+import type { StudioInstrumentRegistry } from "../../src/hosted/studio/instruments/index.ts";
+import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 
 const digest = studioDigest("the same image bytes");
 const read: StudioJudgedRead = { instructions: "Classify visible content.", reasons: ["visible"], maxOutputTokens: 128 };
@@ -76,4 +81,29 @@ test("an identity-pinned quote uses the maximum of its eligible equivalent offer
  expect(boundStudioJudgedOffers(offers, request, "2026-12-01", 10_000)).toBe(2512);
  expect(boundStudioJudgedOffers([...offers, { facts: { ...expensive, mediaInputRates: {} }, identity: "shared-model" }], request, "2026-12-01", 10_000)).toBeNull();
  expect(boundStudioJudgedOffers(offers, { ...request, pin: { identity: "unknown" } }, "2026-12-01", 10_000)).toBeNull();
+});
+
+test("video reads require sourced video, image, and audio rates as runtime admission does", () => {
+ const result = built(subject(1));
+ if (!result.ok) throw new Error("the fixture must build");
+ const image = result.request.parts.find((part) => part.kind === "image");
+ if (image?.kind !== "image" || !("input" in image)) throw new Error("the fixture has no revision-bound media");
+ const video = { ...result.request, parts: [{ kind: "video" as const, input: { ...image.input, mediaType: "video/mp4" } }] };
+ const imageRate = facts.mediaInputRates!.image!;
+ expect(boundStudioJudgedRequest({ ...facts, mediaInputRates: { video: imageRate } }, video, "2026-12-01", 10_000)).toBeNull();
+ expect(boundStudioJudgedRequest({ ...facts, mediaInputRates: { video: imageRate, image: imageRate, audio: imageRate } }, video, "2026-12-01", 10_000)).not.toBeNull();
+});
+
+test("an unarmed prospective read holds without provider or media work", async () => {
+ const db = new MemoryStateDatabase();
+ const calls: string[] = [];
+ const never = (name: string) => () => { calls.push(name); throw new Error(`unexpected ${name}`); };
+ const registry = { fixture: { kind: "media", name: "fixture", labels: { text: "text" }, judged: ["text"], meter: "gate-instrument", reads: { image: read } } } as unknown as StudioInstrumentRegistry;
+ const port = studioMeasurePortOf({ db, registry, release: STUDIO_GATE_RELEASE(), media: { stat: never("stat"), readRange: never("read") },
+  worker: { measure: never("worker") }, model: { port: { count: never("count"), upload: never("upload"), send: never("send"), factsOf: never("facts") }, keys: {} },
+  clock: Date.now, maxClockSkewMs: 0 } as unknown as StudioMeasurePortOptions);
+ const node = { instrument: "fixture", station: "shot-plan", media: ["image"], authority: "instrument" } as unknown as StudioEvidenceNode;
+ const request = expandStudioMediaOperation(entry, subject(1), { checks: ["text"], judge })![0]!;
+ expect(await port.quoteJudged!({ db, address: { accountId: "account", productionId: "production" }, node, request })).toEqual({ unavailable: "The judged instrument is not armed." });
+ expect(calls).toEqual([]);
 });

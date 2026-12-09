@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { artifactRefSchema, creativeStationSchema, digestSchema, operationClassSchema } from "../../../../core/src/studio/common.ts";
+import { artifactRefSchema, controlMediumSchema, creativeStationSchema, digestSchema, engineGateSchema, operationClassSchema, unitKindSchema } from "../../../../core/src/studio/common.ts";
 import { studioAgentRoleIdSchema } from "../../../../core/src/studio/agent-charter.ts";
 import { hostedProductionPath, StateConflict, type StateTransaction } from "../production-state.ts";
 import type { StudioAddress } from "./controller-core.ts";
@@ -20,12 +20,27 @@ export const studioShotAcceptedWorkSlotSchema = z.discriminatedUnion("kind", [
  z.object({ kind: z.literal("study"), stageId: creativeStationSchema, operationClass: z.literal("board-study"), artifactId: studyArtifact, workDigest: digestSchema, attemptLimit: z.literal(1), maximumMicros }).strict(),
  z.object({ kind: z.literal("revision_read"), stageId: creativeStationSchema, operationClass: z.literal("model-review"), subject: artifactRefSchema, role: studioAgentRoleIdSchema, taskDigest: digestSchema, attemptLimit: readAttempts, maximumMicros }).strict(),
  z.object({ kind: z.literal("gate_check"), stageId: creativeStationSchema, operationClass: z.literal("model-review"), unitId: z.string().min(1), gate: z.string().min(1), role: studioAgentRoleIdSchema, bindingDigest: digestSchema, taskDigest: digestSchema, preCall: z.boolean(), attemptLimit: readAttempts, maximumMicros }).strict(),
+ z.object({ kind: z.literal("gate_instrument"), stageId: creativeStationSchema, operationClass: z.literal("gate-instrument"),
+  unitId: z.string().min(1), unitKind: unitKindSchema, gate: engineGateSchema, instrument: z.string().min(1), medium: controlMediumSchema,
+  operation: z.string().min(1), checks: z.array(z.string().min(1)).nonempty(), bindingDigest: digestSchema, armingDigest: digestSchema,
+  identityDigest: digestSchema, requestDigest: digestSchema, preCall: z.literal(true), attemptLimit: z.literal(2),
+  maxAdmissionMicros: z.number().int().positive().safe(), maximumMicros }).strict(),
  z.object({ kind: z.literal("study_read"), stageId: creativeStationSchema, operationClass: z.literal("model-review"), artifactId: studyArtifact, workDigest: digestSchema, role: studioAgentRoleIdSchema, taskDigest: digestSchema, attemptLimit: readAttempts, maximumMicros }).strict(),
-]);
+]).superRefine((slot, ctx) => {
+ if (slot.kind !== "gate_instrument") return;
+ const doubled = slot.maxAdmissionMicros * slot.attemptLimit;
+ if (!Number.isSafeInteger(doubled) || slot.maximumMicros !== doubled) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["maximumMicros"], message: "the slot must cover both admission maxima" });
+ if (new Set(slot.checks).size !== slot.checks.length) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["checks"], message: "check identities must be unique" });
+});
 export type StudioShotAcceptedWorkSlot = z.infer<typeof studioShotAcceptedWorkSlotSchema>;
+export type StudioGateInstrumentSlot = Extract<StudioShotAcceptedWorkSlot, { readonly kind: "gate_instrument" }>;
 
 /** Slot identity omits the authorized amount and attempt limit, so duplicate subjects cannot acquire two allowances. */
 export function studioShotAcceptedWorkIdentity(slot: StudioShotAcceptedWorkSlot): string {
+ if (slot.kind === "gate_instrument") {
+  const { maximumMicros: _maximum, maxAdmissionMicros: _each, attemptLimit: _attempts, ...identity } = slot;
+  return studioDigest(identity);
+ }
  if (slot.kind === "gate_check") {
   const { maximumMicros: _maximum, attemptLimit: _attempts, preCall: _preCall, ...identity } = slot;
   return studioDigest(identity);

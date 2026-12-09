@@ -16,7 +16,8 @@ import { appendOperationLedgerEntry, type OperationLedgerLayer } from "./operati
 import { isStudioChecks, isStudioLibrary, STUDIO_LIBRARY_PRODUCTION_ID } from "./studio/library.ts";
 import { prepareStudioFeeReservationInTransaction, verifyStudioFeeDispatchInTransaction } from "./studio/asset-fees.ts";
 import { assertStudioProofAdmission } from "./studio/proof-policy.ts";
-import { prepareStudioCallBudgetCharge } from "./studio/call-budget.ts";
+import { assertStudioGateInstrumentAuthority, assertStudioShotAcceptanceOrigin, prepareStudioCallBudgetCharge, type StudioGateInstrumentAuthority } from "./studio/call-budget.ts";
+import type { StudioGateActionPayload } from "./studio/contract.ts";
 export { hostedOperationPath } from "./operation-paths.ts";
 export { emptyActionOperationIndex, hostedActionOperationIndexPath, prepareActionOperationMembership, readActionOperationIndexInTransaction, verifyPreparedActionOperationMembershipInTransaction } from "./operation-index.ts";
 export type { ActionOperationIndex, PreparedActionOperationMembership } from "./operation-index.ts";
@@ -116,6 +117,8 @@ export type EstimateConsent = ReviewEstimateConsent | MediaEstimateConsent;
 export interface TrustedQuote {
  /** Studio generation records its class so a resumed poll routes the same work. Older operations do not carry it. */
  operationClass?: OperationClass;
+ /** Trusted request identity used to resolve the accepted instrument slot during reservation. */
+ shotInstrument?: StudioGateInstrumentAuthority;
  provider: string; model: string; credentialRevision: number;
  requestDigest: string; quoteDigest: string; maximumMicros: number;
  /** Estimate is a reservation amount, not a guarantee of the final charge. */
@@ -337,6 +340,17 @@ async function reviewedOperationRelease(tx: StateTransaction, accountId: string,
   && typeof payload === "object" && payload !== null && !Array.isArray(payload) && payload["authority"] === "agent"))) {
   throw new StateConflict("agent work action binding unavailable");
  }
+ if (action.kind === STUDIO_GATE_ACTION_KIND && typeof payload === "object" && payload !== null && !Array.isArray(payload)) {
+  const gate = payload as unknown as StudioGateActionPayload;
+  if (gate.authority === "instrument" && gate.cost === "judged" && gate.shotAcceptance !== undefined) {
+   const accepted = await assertStudioShotAcceptanceOrigin(tx, address, gate.shotAcceptance, epoch);
+   if ((action.authorizedEpoch ?? null) !== epoch
+    && ((action.authorizedEpoch ?? null) !== accepted.authorizedEpoch || accepted.authorizedEpoch === epoch)) {
+    throw new StateConflict("judged gate release provenance unavailable");
+   }
+   return accepted.authorizedEpoch !== epoch ? epoch ?? undefined : actionScope ?? undefined;
+  }
+ }
  const study = action.studioStudySource;
  if (study !== undefined) {
   const act = await readStudioReviewedRelease(tx, address, epoch);
@@ -508,7 +522,10 @@ export class OperationRepository {
     if (studio) {
      await assertStudioProofAdmission(tx, { accountId: this.accountId, productionId: request.productionId, operationClass, provider: quote.provider, credentialRevision: quote.credentialRevision, maximumMicros: quote.maximumMicros, now: this.now() });
      // The price the person confirmed for the call that started this work is a cap on it: the reservation counts against it here.
-     chargeBudget = await prepareStudioCallBudgetCharge(tx, { accountId: this.accountId, productionId: request.productionId }, context.action, quote.maximumMicros, operationClass, request.logicalStepId, id, request.inputBindingDigest);
+     const instrument = operationClass === "gate-instrument"
+      ? await assertStudioGateInstrumentAuthority(tx, { accountId: this.accountId, productionId: request.productionId }, context.action.id, request.lease, quote.shotInstrument)
+      : null;
+     chargeBudget = await prepareStudioCallBudgetCharge(tx, { accountId: this.accountId, productionId: request.productionId }, context.action, quote.maximumMicros, operationClass, request.logicalStepId, id, request.inputBindingDigest, instrument);
     }
     const operation: ProviderOperation = { ...quote, ...(operationClass === undefined ? {} : { operationClass }), id, productionId: request.productionId, parentActionId: context.action.id, logicalStepId: request.logicalStepId, inputBindingDigest: request.inputBindingDigest, indexOrdinal: append.ordinal, state: "reserved", dispatchNonce: null, providerJobId: null, acknowledgementDigest: null, resultDigest: null, costEvidenceDigest: null, actualMicros: null, createdAtMs: this.now(), accounting: { schema: 1, basis: "pending" }, ...(studio ? { admissionOrdinal: ordinal } : {}), ...(isStudioState(context.production.state) ? { workEpoch: request.lease.workEpoch ?? null } : {}), ...(releaseHoldId === undefined ? {} : { releaseHoldId }) };
     if (operation.estimateConsent) {

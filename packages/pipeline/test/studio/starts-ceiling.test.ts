@@ -16,7 +16,7 @@ import { AGENT_WORK_ATTEMPT_LIMIT } from "../../src/hosted/studio/agent-answers.
 import { setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { readStudioProductionSpend, readStudioStageView, studioExactMoney } from "../../src/hosted/studio/stage-view.ts";
-import { studioCallStartPlans, studioCallStarts } from "../../src/hosted/studio/starts.ts";
+import { studioCallStartPlans, studioCallStarts, studioCallStartsDetailed } from "../../src/hosted/studio/starts.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { seedF3 } from "./fixtures/produce-production.ts";
 
@@ -93,6 +93,19 @@ async function chooseDirection(world: World): Promise<void> {
   await writeStudioArtifact(world.db, { lineage: { from: "human_input" }, ...world.address, artifactId: "premise", type: "premise", baseRevision: null, content: { schemaVersion: 1, statement: "A room changes as the day passes." }, author, origin: "human_edit", summary: "Premise" });
   await writeStudioArtifact(world.db, { lineage: { from: "human_input" }, ...world.address, artifactId: "directions", type: "directions", baseRevision: null, content: { schemaVersion: 1, chosen: "warm", alternatives: { warm: { text: "Warm light across a quiet room." }, cold: { text: "Blue light." } } }, author, origin: "human_edit", summary: "Directions" });
 }
+
+test("prospective judged requests appear once each in the accepted price", async () => {
+  const { rt, address } = await seeded(STUDY_CAP);
+  const priced = [
+    { stageId: "shot-plan", operationClass: "gate-instrument", subject: "request/one", quantity: 1, attempts: 2, state: "priced", maximumMicros: 100 },
+    { stageId: "shot-plan", operationClass: "gate-instrument", subject: "request/two", quantity: 1, attempts: 2, state: "priced", maximumMicros: 200 },
+  ] as const;
+  const detail = await studioCallStartsDetailed(rt, address, "shot-plan", undefined, { kind: "complete" }, undefined, priced);
+  expect(detail?.pricedWork?.accept.items.filter((item) => item.operationClass === "gate-instrument")).toEqual([...priced]);
+  expect(detail?.ceilings.accept).toBe(300);
+  expect(detail?.starts.accept?.line).toContain(studioExactMoney(300));
+  await expect(studioCallStartsDetailed(rt, address, "shot-plan", undefined, { kind: "complete" }, undefined, [priced[0], priced[0]])).rejects.toThrow("duplicate prospective gate price");
+});
 
 test("accepting the shot list prints the most its storyboard studies can cost: admission's ceiling for the studies the planner would make", async () => {
   const world = await seeded(STUDY_CAP);
@@ -369,7 +382,6 @@ import { studioDigest } from "../../src/hosted/studio/contract.ts";
 import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { openStudioReviewVersion, studioRoundArtifactDigest } from "../../src/hosted/studio/review.ts";
 import { studioStageNotePath, studioStageNotesHeadPath } from "../../src/hosted/studio/stage-calls.ts";
-import { studioCallStartsDetailed } from "../../src/hosted/studio/starts.ts";
 
 test("picture stage prices match their saved ceiling and the room admission reads", async () => {
   const world = await seeded(STUDY_CAP);

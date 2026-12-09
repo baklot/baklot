@@ -7,16 +7,20 @@ import { validateAccountedOperation } from "../operation-accounting.ts";
 import { readOperationLedger, ledgerAmounts } from "../operation-ledger.ts";
 import { readOperationClassSettingsInTransaction } from "../operation-class-settings.ts";
 import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
-import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Production, type StateTransaction } from "../production-state.ts";
+import { hostedActionId } from "../controller.ts";
+import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
 import { readStudioActJournal } from "./act-journal-store.ts";
+import { studioActionSetRecorder, studioActionSetsHold, type StudioActionSetFact } from "./action-fence.ts";
+import { studioRecordingsThrough } from "./audio/recording-gate.ts";
 import { readAgentExecutor, type AgentExecutorChoice } from "./agent-executor.ts";
+import { readStudioCallBudget, studioCallBudgetId, studioShotInstrumentStep } from "./call-budget.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
 import type { StudioAgentAct, StudioAgentContinuationPreview } from "./agent-work.ts";
 import { agentWorkOpenFits, effectiveAgentExecutor, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "./agent-records.ts";
 import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioHeadPath, type StudioCompileFailure, type StudioGateActionPayload, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
-import { readStudioShotAcceptance, studioShotAcceptanceDigest } from "./shot-acceptance.ts";
+import { readStudioShotAcceptance, studioShotAcceptanceDigest, studioShotAcceptedWorkIdentity } from "./shot-acceptance.ts";
 import type { StudioResumeShotAcceptance } from "./resume-hold.ts";
 import { readStudioHoldFollowOn } from "./follow-on.ts";
 import { STUDIO_GATE_ACTION_KIND } from "./kind.ts";
@@ -148,16 +152,42 @@ interface PreparedResumeSnapshot {
   readonly studyEffects: readonly { readonly request: StudioStudyRequest; readonly projection: StudioStudyContinuation | null; readonly order: readonly { readonly logicalStepId: string; readonly inputDigest: string }[] | null }[];
   readonly studyRequestsDigest: string;
   readonly delivery: StudioDeliveryContinuation;
+  readonly actionFacts?: readonly StudioActionSetFact[];
 }
 
-/** Outside listing detects newly enqueued actions through the production-revision fence. */
+/** Pending paid Shot list checks require every preview action query to be fenced in the Resume transaction. */
 async function prepareSnapshot(rt: StudioRuntime, address: StudioAddress): Promise<PreparedResumeSnapshot> {
+  const original = rt.db;
+  const journal = await readStudioActJournal(original, address);
+  let needsActionFence = false;
+  for (const entry of Object.values(journal?.entries ?? {})) {
+    if (entry.act.kind !== "version" || entry.act.stageId !== "shot-plan") continue;
+    const raw = await original.get<unknown>(studioArtifactRevisionPath(address.accountId, address.productionId, entry.act.artifactId, entry.act.revision));
+    const revision = validateStudioRevision(raw);
+    if (!revision.valid) { needsActionFence = true; continue; }
+    if (revision.value.origin !== "agent_proposal" || revision.value.proposalId === undefined) continue;
+    const acceptance = await readStudioShotAcceptance(original, address, revision.value.proposalId);
+    if (acceptance?.state === "pending" && acceptance.slots?.some((slot) => slot.kind === "gate_instrument")) needsActionFence = true;
+  }
+  const recorder = needsActionFence ? studioActionSetRecorder(address) : null;
+  if (recorder !== null) {
+    const observed: StateDatabase = {
+      get: original.get.bind(original),
+      async listActions(accountKey, productionId) {
+        const actions = await original.listActions(accountKey, productionId);
+        try { recorder.record(accountKey, productionId, actions); }
+        catch { throw new StateConflict("resume snapshot moved"); }
+        return actions;
+      },
+      transaction: original.transaction.bind(original),
+    };
+    rt = { ...rt, db: studioRecordingsThrough(observed, original) };
+  }
   const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   if (production === null || production.id !== address.productionId) throw new StudioResumeRefused("not_found", "Production not found.");
   const actions = await rt.db.listActions(hostedAccountKey(address.accountId), address.productionId);
   if (actions.some((action) => typeof action.id !== "string" || action.id.length === 0 || Buffer.byteLength(action.id, "utf8") > 500)
     || new Set(actions.map((action) => action.id)).size !== actions.length) throw refusal(address, "unresolved_work");
-  const journal = await readStudioActJournal(rt.db, address);
   const acts = Object.values(journal?.entries ?? {}).filter((entry) =>
     entry.act.kind !== "proposal_accepted" && entry.act.kind !== "plan_assessed" && entry.act.kind !== "retry");
   const agentEffects: { key: string; projection: StudioAgentContinuationPreview }[] = [];
@@ -214,12 +244,18 @@ async function prepareSnapshot(rt: StudioRuntime, address: StudioAddress): Promi
   const delivery = await prepareStudioDeliveryContinuation(rt, address);
   return {
     production, actions, journalDigest: studioDigest(journal), agentEffects, gateProjection, waitDigest: studioDigest(waits), rendererEffects,
-    intentProjection, afterWorkDigest: studioDigest(afterWork), studyEffects, studyRequestsDigest: studioDigest(studyRequests), delivery
+    intentProjection, afterWorkDigest: studioDigest(afterWork), studyEffects, studyRequestsDigest: studioDigest(studyRequests), delivery,
+    ...(recorder === null ? {} : { actionFacts: recorder.facts() }),
   };
 }
 
 /** Reads all authoritative inputs in one transaction; never contacts a provider or writes. */
 async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, address: StudioAddress, prepared: PreparedResumeSnapshot): Promise<ResumeSnapshot> {
+  if (prepared.actionFacts !== undefined) {
+    const status = await studioActionSetsHold(tx, prepared.actionFacts);
+    if (status === "unsupported") throw refusal(address, "unresolved_work");
+    if (status === "moved") throw new StateConflict("resume snapshot moved");
+  }
   const [index, production, fence, hold, rawTitle, budget, executor, settings, agentIndex, accountOpen, waits, journal, afterWork, head, plan] = await Promise.all([
     tx.get<unknown>(studioIndexPath(address.accountId)), tx.get<Production>(hostedProductionPath(address.accountId, address.productionId)),
     readStudioWorkFence(tx, address), readStudioResumeHold(tx, address), tx.get<unknown>(studioTitlePath(address.accountId, address.productionId)),
@@ -488,6 +524,61 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
     if (prepared.intentProjection.state === "unresolved") unresolved = true;
     rows.push({ stageId: null, operationClass: null, item: { id: `after-work:${id}`, kind: "continuation", label: "Continue finished work", availability: action.status === "succeeded" || action.status === "failed" ? "ready" : "waiting", cost: "no_studio_charge" } });
   }
+  const approvedJournal = Object.values(journal?.entries ?? {}).map(({ key, tokenId }) => ({ key, tokenId })).sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
+  const shotAcceptances: StudioResumeShotAcceptance[] = [];
+  for (const entry of Object.values(journal?.entries ?? {})) {
+    if (entry.act.kind !== "version" || entry.act.stageId !== "shot-plan") continue;
+    const act = entry.act;
+    const raw = await tx.get<unknown>(studioArtifactRevisionPath(address.accountId, address.productionId, entry.act.artifactId, entry.act.revision));
+    const revision = validateStudioRevision(raw);
+    if (!revision.valid || revision.value.artifactId !== entry.act.artifactId || revision.value.revision !== entry.act.revision) { unresolved = true; continue; }
+    if (revision.value.origin !== "agent_proposal" || revision.value.proposalId === undefined) continue;
+    const accepted = await readStudioShotAcceptance(tx, address, revision.value.proposalId);
+    if (accepted === null || accepted.state !== "pending") continue;
+    if (!accepted.shotRefs.some((ref) => ref.artifactId === act.artifactId && ref.revision === act.revision && ref.digest === revision.value.digest)) { unresolved = true; continue; }
+    shotAcceptances.push({ candidateId: accepted.candidateId, callId: accepted.callId, acceptanceDigest: studioShotAcceptanceDigest(accepted), journal: { key: entry.key, tokenId: entry.tokenId } });
+  }
+  shotAcceptances.sort((a, b) => a.candidateId.localeCompare(b.candidateId));
+  if (new Set(shotAcceptances.map((item) => item.candidateId)).size !== shotAcceptances.length || new Set(shotAcceptances.map((item) => item.callId)).size !== shotAcceptances.length) unresolved = true;
+  // Pending priced checks keep their original Shot list budget; Resume only supplies the separate release headroom.
+  const paidShotGates = new Map<string, { readonly origin: StudioResumeShotAcceptance; readonly ready: boolean }>();
+  let remainingShotChecks = 0;
+  for (const origin of shotAcceptances) {
+    const accepted = await readStudioShotAcceptance(tx, address, origin.candidateId);
+    if (accepted === null || accepted.state !== "pending" || studioShotAcceptanceDigest(accepted) !== origin.acceptanceDigest) { unresolved = true; continue; }
+    const slots = (accepted.slots ?? []).filter((slot) => slot.kind === "gate_instrument");
+    if (slots.length === 0) continue;
+    const budgetId = studioCallBudgetId("stage_call", accepted.callId);
+    const callBudget = await readStudioCallBudget(tx, address, budgetId);
+    if (callBudget === null || callBudget.ceilingMicros !== accepted.ceilingMicros || studioDigest(callBudget.items ?? []) !== studioDigest(accepted.items)) { unresolved = true; continue; }
+    for (const slot of slots) {
+      const actionId = hostedActionId(address.productionId, `gate/${slot.unitId}/${slot.gate}/instrument`, slot.bindingDigest);
+      const step = studioShotInstrumentStep(actionId, slot);
+      const slotId = studioShotAcceptedWorkIdentity(slot);
+      const usage = callBudget.shotSlotCharges?.find((entry) => entry.slotId === slotId);
+      let remaining = slot.maximumMicros;
+      if (usage !== undefined) {
+        if (usage.admissions.length !== 1 || usage.admissions[0]?.step !== step) remaining = 0;
+        else {
+          const prior = await tx.get<ProviderOperation>(hostedOperationPath(address.accountId, usage.admissions[0].operationId));
+          if (prior?.state !== "not_submitted" || prior.actualMicros !== 0 || prior.accounting?.basis !== "proven_not_submitted"
+            || prior.productionId !== address.productionId || prior.parentActionId !== actionId || prior.logicalStepId !== step
+            || prior.maximumMicros !== usage.committedMicros) remaining = 0;
+          else remaining = Math.max(0, Math.min(slot.maxAdmissionMicros, slot.maximumMicros - usage.committedMicros));
+        }
+      }
+      const ready = remaining > 0;
+      const priorGate = paidShotGates.get(actionId);
+      if (priorGate !== undefined && studioDigest(priorGate.origin) !== studioDigest(origin)) unresolved = true;
+      paidShotGates.set(actionId, { origin, ready: ready && (priorGate?.ready ?? true) });
+      remainingShotChecks += remaining;
+      if (!Number.isSafeInteger(remainingShotChecks)) unresolved = true;
+      rows.push({ stageId: slot.stageId, operationClass: "gate-instrument", item: {
+        id: `shot-check:${slotId}`, kind: "gate", label: `${slot.unitId}: ${slot.gate} check`,
+        availability: ready ? "ready" : "blocked", cost: "priced_at_start",
+      } });
+    }
+  }
   const instrumentGates: StudioResumeGate[] = [];
   const approvalReads: StudioResumeApprovalRead[] = [];
   for (let i = 0; i < prepared.actions.length; i++) {
@@ -547,8 +638,12 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
       continue;
     }
     const free = payload.cost === "free";
-    const blocked = !free;
-    if (!blocked) instrumentGates.push({ actionId: action.id, fingerprint: action.fingerprint });
+    const paidGate = paidShotGates.get(action.id);
+    const paid = payload.cost === "judged" && paidGate?.ready === true && payload.shotAcceptance !== undefined
+      && studioDigest(payload.shotAcceptance) === studioDigest(paidGate.origin)
+      && action.spendBudgetId === studioCallBudgetId("stage_call", paidGate.origin.callId);
+    const blocked = !free && !paid;
+    if (free) instrumentGates.push({ actionId: action.id, fingerprint: action.fingerprint });
     rows.push({
       stageId: null, operationClass: null, item: {
         id: `gate:${action.id}`, kind: "gate", label: `${payload.unitId}: ${payload.gate} check`,
@@ -561,7 +656,8 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
   rows.push(...prepared.delivery.rows.map(({ stageId, item }) => ({ stageId, item, operationClass: null })));
   rows.sort((a, b) => a.item.kind.localeCompare(b.item.kind) || a.item.label.localeCompare(b.item.label) || a.item.id.localeCompare(b.item.id));
   const releasableMetered = rows.filter((row) => row.item.availability !== "blocked" && row.item.cost === "priced_at_start");
-  let unavailable = budget.breached || budget.spentMicros + budget.reservedMicros > budget.limitMicros || (releasableMetered.length > 0 && room(budget) <= 0);
+  let unavailable = budget.breached || budget.spentMicros + budget.reservedMicros > budget.limitMicros
+    || remainingShotChecks > room(budget) || (releasableMetered.length > 0 && room(budget) <= 0);
   const byStage = new Map(stages.map((stage, i) => [stage.id as string, stageBudgets[i] ?? null]));
   for (const row of releasableMetered) {
     if (row.operationClass !== null && operationCapFor(settings as OperationClassSettings | null, row.operationClass).kind !== "set") unavailable = true;
@@ -575,22 +671,6 @@ async function snapshotInTransaction(tx: StateTransaction, rt: StudioRuntime, ad
     const stageBudget = byStage.get(scope.stationId);
     if (stageBudget !== undefined && stageBudget !== null && (!validBudget(stageBudget) || stageBudget.breached || room(stageBudget) <= 0)) unavailable = true;
   }
-  const approvedJournal = Object.values(journal?.entries ?? {}).map(({ key, tokenId }) => ({ key, tokenId })).sort((a, b) => a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
-  const shotAcceptances: StudioResumeShotAcceptance[] = [];
-  for (const entry of Object.values(journal?.entries ?? {})) {
-    if (entry.act.kind !== "version" || entry.act.stageId !== "shot-plan") continue;
-    const act = entry.act;
-    const raw = await tx.get<unknown>(studioArtifactRevisionPath(address.accountId, address.productionId, entry.act.artifactId, entry.act.revision));
-    const revision = validateStudioRevision(raw);
-    if (!revision.valid || revision.value.artifactId !== entry.act.artifactId || revision.value.revision !== entry.act.revision) { unresolved = true; continue; }
-    if (revision.value.origin !== "agent_proposal" || revision.value.proposalId === undefined) continue;
-    const accepted = await readStudioShotAcceptance(tx, address, revision.value.proposalId);
-    if (accepted === null || accepted.state !== "pending") continue;
-    if (!accepted.shotRefs.some((ref) => ref.artifactId === act.artifactId && ref.revision === act.revision && ref.digest === revision.value.digest)) { unresolved = true; continue; }
-    shotAcceptances.push({ candidateId: accepted.candidateId, callId: accepted.callId, acceptanceDigest: studioShotAcceptanceDigest(accepted), journal: { key: entry.key, tokenId: entry.tokenId } });
-  }
-  shotAcceptances.sort((a, b) => a.candidateId.localeCompare(b.candidateId));
-  if (new Set(shotAcceptances.map((item) => item.candidateId)).size !== shotAcceptances.length || new Set(shotAcceptances.map((item) => item.callId)).size !== shotAcceptances.length) unresolved = true;
   approvedAfterWork.sort((a, b) => a.actionId < b.actionId ? -1 : a.actionId > b.actionId ? 1 : 0);
   const agentWork = [...approvedAgents.values()].sort((a, b) => a.workId < b.workId ? -1 : a.workId > b.workId ? 1 : 0);
   approvalReads.sort((a, b) => a.workId < b.workId ? -1 : a.workId > b.workId ? 1 : 0);
