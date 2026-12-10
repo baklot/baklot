@@ -293,6 +293,10 @@ function sameFrame(a: ArtifactRef, b: ArtifactRef): boolean {
  return a.artifactId === b.artifactId && a.revision === b.revision && a.digest === b.digest;
 }
 
+function matchesBoundStudy(payload: StudioGenerateActionPayload, study: ArtifactRef): boolean {
+ return payload.study != null && payload.study.artifactId === `board-study/${payload.shotId}` && sameFrame(payload.study, study);
+}
+
 interface StillStudyGuard {
  readonly study: ArtifactRef;
  readonly guard: (reader: Pick<StateTransaction, "get">) => Promise<void>;
@@ -305,6 +309,7 @@ async function prepareStillStudyGuard(db: StateDatabase, address: StudioAddress,
  const view = await readStudioProductionView(db, address, release);
  const study = studioBoundStillStudy(view, payload);
  if (study === null || !sameStudioCommitFence(await studioCommitFence(db, address), fence)) throw new StateConflict("the approved board study moved while it was read");
+ if (!matchesBoundStudy(payload, study)) refuse("the bound board study moved after this still was queued", [payload.shotId]);
  return {
   study,
   async guard(reader) {
@@ -335,6 +340,9 @@ async function preparePictureGuard(db: StateDatabase, address: StudioAddress, re
  const startFrame = start === null ? null : snapshot === undefined ? null : { artifactId: snapshot.artifactId, revision: snapshot.revision, digest: snapshot.digest };
  if (start !== null && (startFrame === null || startFrame.digest !== start.digest)) throw new StudioControllerRefused("the approved start frame moved", [payload.shotId]);
  if (!sameStudioCommitFence(fence, await studioCommitFenceReviewLast(db, address))) throw new StateConflict("picture inputs moved while they were read");
+ if (payload.artifact === "shot-still" && (study === null || !matchesBoundStudy(payload, study))) {
+  refuse("the bound board study moved after this still was queued", [payload.shotId]);
+ }
  return {
   study, startFrame, context,
   async guard(reader) {
@@ -420,9 +428,11 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
  if (unknown !== null) refuse(`submission_unknown: ${unit.id} holds operation ${unknown}, whose submission is unknown`, ["submission_unknown", unknown]);
  const shot = planShotOf(state, target.shotId);
  const kind: "still" | "take" = target.artifact === "take" ? "take" : "still";
+ let study: ArtifactRef | null = null;
  if (kind === "still") {
   const approved = studioApprovedShotStudy(context, target.shotId);
   if (!approved.ok) refuse(`a still of ${target.shotId} needs its approved board study`, [approved.reason]);
+  study = approved.study;
  }
  // A person's act that reaches a held step retries the hold the run is in now. This is the run the commit below is fenced on (the production
  // revision was read before it), so what the driver read earlier, however stale, cannot spend the act on a hold that has moved, or twice.
@@ -488,6 +498,7 @@ async function enqueueStudioGenerationWithWait(db: StateDatabase, address: Studi
   planRevision: head.planRevision,
   planDigest: head.planDigest,
   ...(inputDigest === contextDigest ? {} : { contextDigest }),
+  ...(kind === "still" ? { study } : {}),
   startFrame,
   steering: [...steering],
   technique,
@@ -912,11 +923,14 @@ async function finishUnadmittedStale(db: StateDatabase, address: StudioAddress, 
  await assertClaimHeld(db, address, claim, runtime);
  const fence = await studioCommitFence(db, address);
  let refused: StudioControllerRefused | null = null;
- try { await preparePictureGuard(db, address, runtime.release, payload); }
+ try {
+  if (payload.mode === "transform") await prepareStillStudyGuard(db, address, runtime.release, payload);
+  else await preparePictureGuard(db, address, runtime.release, payload);
+ }
  catch (error) { if (!(error instanceof StudioControllerRefused)) throw error; refused = error; }
  if (refused === null || !sameStudioCommitFence(fence, await studioCommitFenceReviewLast(db, address))) throw original;
  const outcome: StudioGenerationOutcome = { outcome: "not_submitted", operationId: null, reason: "request_changed", detail: refused.message };
- return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: null, artifactId: null, outcome: "not_submitted" }, (runtime.clock ?? Date.now)()), outcome, "succeeded", async (tx) => {
+ return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: payload.mode, operationId: null, artifactId: null, outcome: "not_submitted" }, (runtime.clock ?? Date.now)()), outcome, "succeeded", async (tx) => {
   await unadmittedGuard(address, claim, payload)(tx);
   if (!sameStudioCommitFence(fence, await studioCommitFence(tx, address))) throw new StateConflict("picture inputs moved before obsolete work finished");
  });
@@ -1190,7 +1204,7 @@ async function finishPublishedPicture(db: StateDatabase, address: StudioAddress,
  const stored = await readStudioArtifact(db, { ...address, artifactId });
  if (stored === null || stored.revision.operationId !== operation.id || stored.pointer.digest !== digest
   || stored.revision.inputDigest !== (payload.contextDigest ?? payload.inputDigest)) throw new StateConflict("recorded picture result has no matching operation and input");
- if (payload.artifact === "shot-still" && !stored.revision.inputs?.some((ref) => ref.artifactId === `board-study/${payload.shotId}`)) {
+ if (payload.artifact === "shot-still" && "study" in payload && !stored.revision.inputs?.some((ref) => matchesBoundStudy(payload, ref))) {
   throw new StateConflict("recorded still has no same-shot study lineage");
  }
  if (payload.artifact === "take" && payload.startFrame != null && !stored.revision.inputs?.some((ref) => sameFrame(ref, payload.startFrame!))) {
@@ -1481,13 +1495,20 @@ async function executeTransform(db: StateDatabase, address: StudioAddress, claim
  const clock = runtime.clock ?? Date.now;
  let startFrame: ArtifactRef | null = null;
  let guard: ((tx: Pick<StateTransaction, "get">) => Promise<void>) | undefined;
- const study = await prepareStillStudyGuard(db, address, runtime.release, payload);
- if (study !== null) {
-  guard = async (tx) => {
-   await generationPublicationGuard(address, claim, runtime, null)(tx);
-   await study.guard(tx);
-  };
-  await db.transaction(guard);
+ let study: StillStudyGuard | null;
+ try {
+  study = await prepareStillStudyGuard(db, address, runtime.release, payload);
+  if (study !== null) {
+   const bound = study;
+   guard = async (tx) => {
+    await generationPublicationGuard(address, claim, runtime, null)(tx);
+    await bound.guard(tx);
+   };
+   await db.transaction(guard);
+  }
+ } catch (error) {
+  if (error instanceof StudioControllerRefused || error instanceof StateConflict) return finishUnadmittedStale(db, address, claim, runtime, context, payload, error);
+  throw error;
  }
  if (payload.artifact === "take") {
   // A take starts from the still a person approved. Read the state and its fence together, then keep that fence until the take is published.

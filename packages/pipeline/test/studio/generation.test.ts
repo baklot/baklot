@@ -54,7 +54,8 @@ import {
   type StudioSendResult,
   type StudioStillRenderer,
 } from "../../src/hosted/studio/contract.ts";
-import { studioArtifactInputDigest, studioEvidenceNodes, studioGateBinding } from "../../src/hosted/studio/graph.ts";
+import { studioApprovedShotStudy, studioArtifactInputDigest, studioEvidenceNodes, studioGateBinding } from "../../src/hosted/studio/graph.ts";
+import { studioShotAttempts } from "../../src/hosted/studio/attempts.ts";
 import { studioInstrumentCost } from "../../src/hosted/studio/control-standing.ts";
 import { STUDIO_INSTRUMENTS } from "../../src/hosted/studio/instruments/index.ts";
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
@@ -79,7 +80,7 @@ import { createStudioOperationAuthority, StudioAdmissionHeld } from "../../src/h
 import type { RightsRecord } from "../../../core/src/studio/rights.ts";
 import { readStudioRightsRecord, recordStudioRights, studioRightsHistoryPath, studioRightsPath } from "../../src/hosted/studio/rights-ledger.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../../src/hosted/workflow-graph.ts";
-import { F3_ACCOUNT_ID, F3_OWNER_ID, F3_PRODUCTION_ID, F3_SHOT_IDS, seedF3, type F3Seeded } from "./fixtures/produce-production.ts";
+import { F3_ACCOUNT_ID, F3_CUE_IDS, F3_OWNER_ID, F3_PRODUCTION_ID, F3_SHOT_IDS, f3Documents, f3MediaDigest, seedF3, type F3Seeded } from "./fixtures/produce-production.ts";
 import { enqueueFundedGeneration as enqueueStudioGeneration } from "./funding.ts";
 
 /**
@@ -316,9 +317,23 @@ async function installProduce(db: StateDatabase, release: F3Seeded["release"]): 
   }));
 }
 
-async function world(options: { readonly intent?: boolean } = {}): Promise<World> {
+async function world(options: { readonly intent?: boolean; readonly stillSource?: "source_excerpt" } = {}): Promise<World> {
   const db = new MemoryStateDatabase();
-  const seeded = await seedF3(db, { clock, takeFrames: 120 });
+  const custom = options.stillSource === undefined ? undefined : {
+    address: ADDRESS,
+    documents: f3Documents({ takeFrames: 120 }).map((doc) => {
+      if (doc.artifactId !== "shot-contract/SH01") return doc;
+      const content = doc.content as Record<string, Json>;
+      return { ...doc, content: { ...content, performance: {
+        ...(content.performance as Record<string, Json>),
+        source: { kind: "source_excerpt", artifactDigest: studioDigest("source clip"), evidenceDigest: studioDigest("source evidence") },
+      } } };
+    }),
+    shotIds: F3_SHOT_IDS,
+    cueIds: F3_CUE_IDS,
+    mediaDigest: async (artifactId: string) => f3MediaDigest(artifactId),
+  };
+  const seeded = await seedF3(db, { clock, takeFrames: 120, ...(custom === undefined ? {} : { custom }) });
   if (options.intent !== false) await installProduce(db, seeded.release);
   const transport = new RecordingTransport();
   const runtime: StudioGenerationRuntime = { release: seeded.release, transport, quotes, renderer, artifacts: new MemoryArtifacts(), credentials: { forOperation: async () => "test-key", forRead: async () => "test-key" }, downloadMedia: async () => { throw new Error("the 10a fixture downloads nothing through the broker"); }, pricing: { trustedTariffKeys: {}, quoteMaxAgeMs: null }, maxClockSkewMs: 0, clock };
@@ -732,6 +747,86 @@ describe("cancel, failure, transforms and the outstanding action (L29, L30, L37)
     expect(artifact!.revision.origin).toBe("transform");
     expect(artifact!.revision.inputs?.length).toBeGreaterThan(0);
     expect(await attemptsOf(w.db)).toEqual([expect.objectContaining({ mode: "transform", operationId: null, outcome: "result" })]);
+  });
+
+  test("a composite whose board approval was withdrawn finishes unsubmitted without using an attempt", async () => {
+    const w = await world();
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH01", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    const before = await loadStudioGenerationContext(w.db, ADDRESS, w.seeded.release);
+    const used = studioShotAttempts({ ...before, policy: before.state.policy, shotId: "SH01" }).still.used;
+    const board = await openStudioIntentReview(w.db, ADDRESS, "board", { release: w.seeded.release, eligibleReviewersByRole: REVIEWERS, viewingDigests: [], workingDocumentsShown: [] }, { clock });
+    const prepared = await prepareStudioDecision(w.db, ADDRESS, { actor: APPROVER_1, version: board.version, decision: { value: "reject", reason: "The composition needs to change." } }, { clock });
+    await recordStudioDecision(w.db, ADDRESS, { challengeId: prepared.challengeId, actor: APPROVER_1, response: { challengeId: prepared.challengeId, credentialId: CREDENTIAL } }, { verifier, clock });
+
+    let renders = 0;
+    const renderer: StudioStillRenderer = { ...w.runtime.renderer!, async render(input) { renders++; return w.runtime.renderer!.render(input); } };
+    const lease = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+    const finished = await executeStudioGeneration(w.db, ADDRESS, lease, { ...w.runtime, renderer });
+    expect(finished.outcome).toMatchObject({ outcome: "not_submitted", operationId: null, reason: "request_changed" });
+    expect(await w.db.get<Action>(hostedActionPath(ACCOUNT, enqueued.actionId))).toMatchObject({ status: "succeeded", owner: null, claimId: null });
+    const attempts = await attemptsOf(w.db);
+    expect(attempts).toEqual([expect.objectContaining({ mode: "transform", operationId: null, outcome: "not_submitted" })]);
+    expect(studioShotAttempts({ ...before, run: { ...before.run, attempts }, policy: before.state.policy, shotId: "SH01" }).still.used).toBe(used);
+    expect(await new ProductionRepository(w.db, ACCOUNT, { maxClockSkewMs: 0, clock }).claim(PRODUCTION, enqueued.actionId, finished.production.revision, "worker", "claim-again", LEASE_MS)).toBeNull();
+    expect(renders).toBe(0);
+    expect(w.transport.prepared).toHaveLength(0);
+    expect(w.transport.sent).toHaveLength(0);
+    expect(await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "shot-still/SH01/1" })).toBeNull();
+  });
+
+  test("source excerpt stills render only while their queued board study remains approved", async () => {
+    for (const withdrawn of [false, true]) {
+      const w = await world({ stillSource: "source_excerpt" });
+      const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH01", artifact: "shot-still" }, { release: w.seeded.release, clock });
+      expect(enqueued.payload.mode).toBe("transform");
+      const before = await loadStudioGenerationContext(w.db, ADDRESS, w.seeded.release);
+      const used = studioShotAttempts({ ...before, policy: before.state.policy, shotId: "SH01" }).still.used;
+      if (withdrawn) {
+        const board = await openStudioIntentReview(w.db, ADDRESS, "board", { release: w.seeded.release, eligibleReviewersByRole: REVIEWERS, viewingDigests: [], workingDocumentsShown: [] }, { clock });
+        const prepared = await prepareStudioDecision(w.db, ADDRESS, { actor: APPROVER_1, version: board.version, decision: { value: "reject", reason: "Use another study." } }, { clock });
+        await recordStudioDecision(w.db, ADDRESS, { challengeId: prepared.challengeId, actor: APPROVER_1, response: { challengeId: prepared.challengeId, credentialId: CREDENTIAL } }, { verifier, clock });
+      }
+      let renders = 0;
+      const renderer: StudioStillRenderer = { ...w.runtime.renderer!, async render(input) { renders++; return w.runtime.renderer!.render(input); } };
+      const finished = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, enqueued.actionId, enqueued.production.revision), { ...w.runtime, renderer });
+      expect(finished.outcome).toMatchObject(withdrawn
+        ? { outcome: "not_submitted", operationId: null, reason: "request_changed" }
+        : { outcome: "result", artifactId: "shot-still/SH01/1", operationId: null });
+      expect(renders).toBe(withdrawn ? 0 : 1);
+      expect(w.transport.sent).toHaveLength(0);
+      const attempts = await attemptsOf(w.db);
+      expect(attempts).toEqual([expect.objectContaining({ mode: "transform", operationId: null, outcome: withdrawn ? "not_submitted" : "result" })]);
+      if (withdrawn) {
+        expect(studioShotAttempts({ ...before, run: { ...before.run, attempts }, policy: before.state.policy, shotId: "SH01" }).still.used).toBe(used);
+        expect(await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "shot-still/SH01/1" })).toBeNull();
+      }
+    }
+  });
+
+  test("a transient composite guard conflict does not finish valid work as stale", async () => {
+    const w = await world();
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH01", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    const lease = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+    const pointerPath = studioArtifactPointerPath(ACCOUNT, PRODUCTION, "board-study/SH01");
+    let fail = true, renders = 0;
+    const db: StateDatabase = {
+      get: (path) => w.db.get(path),
+      listActions: (accountId, productionId) => w.db.listActions(accountId, productionId),
+      transaction: (body) => w.db.transaction((tx) => body({
+        ...tx,
+        get<T>(path: string) {
+          if (path === pointerPath && fail) { fail = false; throw new StateConflict("transient guard conflict"); }
+          return tx.get<T>(path);
+        },
+      })),
+    };
+    const renderer: StudioStillRenderer = { ...w.runtime.renderer!, async render(input) { renders++; return w.runtime.renderer!.render(input); } };
+    await expect(executeStudioGeneration(db, ADDRESS, lease, { ...w.runtime, renderer })).rejects.toThrow("transient guard conflict");
+    expect(fail).toBe(false);
+    expect(await attemptsOf(w.db)).toHaveLength(0);
+    expect(await w.db.get<Action>(hostedActionPath(ACCOUNT, enqueued.actionId))).toMatchObject({ status: "running", claimId: lease.lease.claimId });
+    expect(renders).toBe(0);
+    expect(w.transport.sent).toHaveLength(0);
   });
 
   test("an outstanding action blocks a second enqueue", async () => {
@@ -1962,6 +2057,146 @@ describe("S7 review corrections: one execution per claim, a hold that yields to 
     expect(await attemptsOf(w.db)).toHaveLength(1);
     expect((await readStudioArtifact(w.db, { accountId: ACCOUNT, productionId: PRODUCTION, artifactId: STILL_ID }))!.revision.revision).toBe(1);
   });
+
+  test("study binding is written at enqueue for generated and composite stills", async () => {
+    for (const shotId of ["SH01", "SH02"] as const) {
+      const w = await world();
+      const context = await loadStudioGenerationContext(w.db, ADDRESS, w.seeded.release);
+      const approved = studioApprovedShotStudy(context, shotId);
+      if (!approved.ok) throw new Error(`missing approved study for ${shotId}`);
+      const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId, artifact: "shot-still" }, { release: w.seeded.release, clock });
+      expect(enqueued.payload.study).toEqual(approved.study);
+    }
+  });
+
+  test("study binding refuses a changed reference before admission", async () => {
+    const w = await world();
+    const context = await loadStudioGenerationContext(w.db, ADDRESS, w.seeded.release);
+    const approved = studioApprovedShotStudy(context, "SH02");
+    if (!approved.ok) throw new Error("missing approved study");
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+    const path = hostedActionPath(ACCOUNT, enqueued.actionId);
+    await w.db.transaction(async (tx) => {
+      const action = await tx.get<Action>(path);
+      if (action === null) throw new Error("missing action");
+      tx.set(path, { ...action, payload: { ...(action.payload as Record<string, Json>), study: { ...approved.study, revision: approved.study.revision + 1 } } });
+    });
+    const lease = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+    await expect(beginStudioGeneration(w.db, ADDRESS, lease, w.runtime)).rejects.toThrow();
+    expect(await operationOf(w.db, "shot/SH02/still/1")).toBeNull();
+    expect(w.transport.sent).toHaveLength(0);
+  });
+
+  test("study binding rejects a mismatched composite marker before rendering", async () => {
+    const w = await world();
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, { shotId: "SH01", artifact: "shot-still" }, { release: w.seeded.release, clock });
+    const path = hostedActionPath(ACCOUNT, enqueued.actionId);
+    await w.db.transaction(async (tx) => {
+      const action = await tx.get<Action>(path);
+      if (action === null) throw new Error("missing action");
+      tx.set(path, { ...action, payload: { ...(action.payload as Record<string, Json>), study: null } });
+    });
+    let renders = 0;
+    const renderer: StudioStillRenderer = { ...w.runtime.renderer!, async render(input) { renders++; return w.runtime.renderer!.render(input); } };
+    const finished = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, enqueued.actionId, enqueued.production.revision), { ...w.runtime, renderer });
+    expect(finished.outcome).toMatchObject({ outcome: "not_submitted", operationId: null, reason: "request_changed" });
+    expect(renders).toBe(0);
+    expect(w.transport.sent).toHaveLength(0);
+    expect(await attemptsOf(w.db)).toEqual([expect.objectContaining({ mode: "transform", outcome: "not_submitted" })]);
+  });
+
+  test("study binding never admits legacy unsubmitted work with a different input digest", async () => {
+    const w = await world();
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+    const path = hostedActionPath(ACCOUNT, enqueued.actionId);
+    await w.db.transaction(async (tx) => {
+      const action = await tx.get<Action>(path);
+      if (action === null) throw new Error("missing action");
+      const payload: Record<string, Json> = { ...(action.payload as Record<string, Json>), inputDigest: studioDigest({ legacy: "old-input" }) };
+      delete payload.study;
+      delete payload.contextDigest;
+      tx.set(path, { ...action, payload });
+    });
+    const finished = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, enqueued.actionId, enqueued.production.revision), w.runtime);
+    expect(finished.outcome).toMatchObject({ outcome: "not_submitted", operationId: null, reason: "request_changed" });
+    expect(await operationOf(w.db, "shot/SH02/still/1")).toBeNull();
+    expect(w.transport.prepared).toHaveLength(0);
+    expect(w.transport.sent).toHaveLength(0);
+  });
+
+  test("study binding never admits an unmarked action even when its input digest is current", async () => {
+    const w = await world();
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+    const path = hostedActionPath(ACCOUNT, enqueued.actionId);
+    await w.db.transaction(async (tx) => {
+      const action = await tx.get<Action>(path);
+      if (action === null) throw new Error("missing action");
+      const payload: Record<string, Json> = { ...(action.payload as Record<string, Json>) };
+      delete payload.study;
+      tx.set(path, { ...action, payload });
+    });
+    const finished = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, enqueued.actionId, enqueued.production.revision), w.runtime);
+    expect(finished.outcome).toMatchObject({ outcome: "not_submitted", operationId: null, reason: "request_changed" });
+    expect(await operationOf(w.db, "shot/SH02/still/1")).toBeNull();
+    expect(w.transport.prepared).toHaveLength(0);
+    expect(w.transport.sent).toHaveLength(0);
+  });
+
+  for (const crash of ["before", "after"] as const) {
+    test(`study binding recovers a legacy ${crash === "before" ? "acknowledged" : "result-ready"} published still without study lineage`, async () => {
+      const w = await world();
+      const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+      const first = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+      crashOnce(w.db, crash, stateIs("result_ready"));
+      await expect(executeStudioGeneration(w.db, ADDRESS, first, w.runtime)).rejects.toThrow(`crashed ${crash} commit`);
+      const operation = await operationOf(w.db, "shot/SH02/still/1");
+      expect(operation?.state).toBe(crash === "before" ? "acknowledged" : "result_ready");
+      const published = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: STILL_ID });
+      if (published === null || published.revision.inputs === undefined) throw new Error("missing published lineage");
+      const path = hostedActionPath(ACCOUNT, enqueued.actionId);
+      await w.db.transaction(async (tx) => {
+        const action = await tx.get<Action>(path);
+        if (action === null) throw new Error("missing action");
+        const payload = { ...(action.payload as Record<string, Json>) };
+        delete payload.study;
+        tx.set(path, { ...action, payload });
+        tx.set(studioArtifactRevisionPath(ACCOUNT, PRODUCTION, STILL_ID, published.revision.revision), {
+          ...published.revision,
+          inputs: published.revision.inputs!.filter((ref) => ref.artifactId !== "board-study/SH02"),
+        });
+      });
+      const finished = await executeStudioGeneration(w.db, ADDRESS, await laterClaim(w.db, enqueued.actionId, first.expectedRevision), { ...w.runtime, clock: LATER });
+      expect(finished.outcome).toMatchObject({ outcome: "result", artifactId: STILL_ID, operationId: operation!.id, digest: published.pointer.digest });
+      expect(w.transport.sent).toHaveLength(1);
+      expect(await attemptsOf(w.db)).toHaveLength(1);
+    });
+  }
+
+  for (const lineage of ["wrong-revision", "null-marker"] as const) {
+    test(`study binding refuses a published still with ${lineage}`, async () => {
+      const w = await world();
+      const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+      const first = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+      crashOnce(w.db, "before", stateIs("result_ready"));
+      await expect(executeStudioGeneration(w.db, ADDRESS, first, w.runtime)).rejects.toThrow("crashed before commit");
+      const published = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: STILL_ID });
+      const expected = published?.revision.inputs?.find((ref) => ref.artifactId === "board-study/SH02");
+      if (published === null || expected === undefined || published.revision.inputs === undefined) throw new Error("missing published study");
+      const path = hostedActionPath(ACCOUNT, enqueued.actionId);
+      await w.db.transaction(async (tx) => {
+        const action = await tx.get<Action>(path);
+        if (action === null) throw new Error("missing action");
+        tx.set(path, { ...action, payload: { ...(action.payload as Record<string, Json>), study: lineage === "null-marker" ? null : expected } });
+        if (lineage === "wrong-revision") tx.set(studioArtifactRevisionPath(ACCOUNT, PRODUCTION, STILL_ID, published.revision.revision), {
+          ...published.revision,
+          inputs: published.revision.inputs!.map((ref) => ref.artifactId === expected.artifactId ? { ...ref, revision: ref.revision + 1 } : ref),
+        });
+      });
+      await expect(executeStudioGeneration(w.db, ADDRESS, await laterClaim(w.db, enqueued.actionId, first.expectedRevision), { ...w.runtime, clock: LATER })).rejects.toThrow("recorded still has no same-shot study lineage");
+      expect(w.transport.sent).toHaveLength(1);
+      expect(await attemptsOf(w.db)).toHaveLength(0);
+    });
+  }
 
   test("a published still finishes from its recorded lineage even after its study moves", async () => {
     const w = await world();

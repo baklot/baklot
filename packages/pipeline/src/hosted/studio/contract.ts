@@ -444,6 +444,8 @@ export type StudioGenerateActionPayload = {
   readonly planDigest: string;
   /** The graph context retained for attempt accounting and artifact currency when request steering changes. */
   readonly contextDigest?: string;
+  /** New stills bind the exact approved study; actions stored before this field have none. */
+  readonly study?: ArtifactRef | null;
   /** New takes bind the exact approved still; actions stored before this field have none. */
   readonly startFrame?: ArtifactRef | null;
   /** Reserved for a bridge request, which its owning lane gates. A take with one is refused until that check is armed. */
