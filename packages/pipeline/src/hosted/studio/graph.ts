@@ -886,6 +886,16 @@ export function studioArtifactCurrency(
  const joined = snapshot?.joined === undefined || !computed.ok ? null : studioJoinedCurrentDigest(state, computed.digest, snapshot.joined);
  const recomputed = joined === null ? (computed.ok ? computed.digest : null) : joined.digest;
  let legacy = computed.ok ? computed.legacyDigest : null;
+ // Main did not bind stills to sketches. Keep its stills only while the current sketch still has main's input identity.
+ if (legacy !== null && recorded === legacy && found.type === "shot-still") {
+  const studyId = `board-study/${found.params.shotId}`;
+  const study = state.artifacts.get(studyId);
+  if (study?.type !== "board-study") legacy = null;
+  else {
+   const studyInputs = artifactInputDigests(state, studyId, true);
+   if (!studyInputs.ok || studyInputs.legacyDigest === null || study.inputDigest !== studyInputs.legacyDigest) legacy = null;
+  }
+ }
  if (legacy !== null && snapshot?.joined !== undefined) legacy = studioJoinedCurrentDigest(state, legacy, snapshot.joined).digest;
  const current = snapshot !== undefined && computed.ok && recorded !== null && (recorded === recomputed || recorded === legacy);
  const reasons: string[] = [];

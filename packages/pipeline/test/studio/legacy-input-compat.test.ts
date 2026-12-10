@@ -1,19 +1,21 @@
 import { describe, expect, test } from "bun:test";
 import { createSyntheticFactory } from "../../../core/test/synthetic-factory.ts";
 import type { EngineGate } from "../../../core/src/studio/common.ts";
+import { validateReviewDecision, validateReviewVersion } from "../../../core/src/studio/review.ts";
 import { loadPipeline } from "../../src/load.ts";
 import type { BacklotRunState } from "../../src/run.ts";
 import { buildStudioBindingState } from "../../src/hosted/studio/binding-state.ts";
 import { studioShotAttempts } from "../../src/hosted/studio/attempts.ts";
 import { studioStepInputs } from "../../src/hosted/studio/admission.ts";
-import { shotUnit, studioDigest, type StudioArtifactSnapshot, type StudioAttempt, type StudioBindingState, type StudioQualifiedEntry, type StudioQualifiedTable, type StudioQualifier, type StudioRunValue } from "../../src/hosted/studio/contract.ts";
+import { INTENT_UNIT, shotUnit, studioDigest, studioSubjectKey, type StudioArtifactSnapshot, type StudioAttempt, type StudioBindingState, type StudioQualifiedEntry, type StudioQualifiedTable, type StudioQualifier, type StudioRunValue } from "../../src/hosted/studio/contract.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "../../src/hosted/studio/dependency-graph.ts";
+import { studioBoardIndexSchema } from "../../src/hosted/studio/board-index-record.ts";
 import { evaluateStudio } from "../../src/hosted/studio/evaluation.ts";
-import { resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDigest, studioGateBinding } from "../../src/hosted/studio/graph.ts";
+import { resolveStudioSelector, studioApprovedShotStudy, studioArtifactCurrency, studioArtifactInputDigest, studioGateBinding, studioRecordedDecisionBinding } from "../../src/hosted/studio/graph.ts";
 import { STUDIO_REVIEW_HEAD_FORMAT, STUDIO_REVIEW_VERSION_STATE_FORMAT, STUDIO_RUN_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { studioLipSyncInputDigest } from "../../src/hosted/studio/production-lipsync-binding.ts";
-import type { StudioReviewState } from "../../src/hosted/studio/review.ts";
-import type { Json } from "../../src/hosted/production-state.ts";
+import { studioHumanAuthority, type StudioReviewState } from "../../src/hosted/studio/review.ts";
+import type { Json, Production } from "../../src/hosted/production-state.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../../src/hosted/workflow-graph.ts";
 import { F1_PRODUCTION_ID, confirmedProduceRelease, f1Artifacts, f1Policy, f1Release, mediaSnapshot } from "./fixtures/synthetic-production.ts";
 
@@ -259,36 +261,144 @@ describe("main-written attempts remain charged after upgrade", () => {
   });
 });
 
+function withReapprovedBoard(state: StudioBindingState): StudioBindingState {
+  const study = state.artifacts.get(STUDY);
+  const board = state.artifacts.get("board");
+  if (study === undefined || board === undefined) throw new Error("board fixture is incomplete");
+  const boardIndex = studioBoardIndexSchema.parse({
+    format: "studio-board-index-v1",
+    entries: [{ shotId: SHOT, textOnly: false, study: { artifactId: STUDY, revision: study.revision, digest: study.digest } }],
+    retiredStudies: [],
+  });
+  const current = stateOf([...state.artifacts.values()].map((item) => item.artifactId === "board" ? {
+    ...board, revision: board.revision + 1, digest: studioDigest(boardIndex), inputDigest: inputDigest(state, "board"), boardIndex,
+  } : item));
+  const subject = { kind: "production" } as const;
+  const binding = studioRecordedDecisionBinding(current, "board", subject);
+  if (!binding.ok) throw new Error(binding.reasons.join("; "));
+  const actor = { kind: "person", accountId: "reviewer-1" } as const;
+  const version = validateReviewVersion({
+    schemaVersion: 1, productionId: F1_PRODUCTION_ID, stage: "board", subject, version: 1, binding: binding.binding,
+    eligibleReviewersByRole: { approver: [actor] }, viewingDigests: [], workingDocumentsShown: [], policySnapshotVersion: 1, createdAt: AT,
+  });
+  const decision = validateReviewDecision({
+    schemaVersion: 1, id: "board-approval", version: 1, digests: binding.binding, actor, createdAt: AT, committedSequence: 2,
+    subject, stage: "board", policySnapshotVersion: 1, eligibilityAtDecision: { role: "approver", scope: "production", grantedAt: AT },
+    credentialId: "fixture-credential", challengeId: "challenge-1", decision: "approve",
+  });
+  if (!version.valid || !decision.valid) throw new Error("invalid board review fixture");
+  const review: StudioReviewState = {
+    head: { format: STUDIO_REVIEW_HEAD_FORMAT, productionId: F1_PRODUCTION_ID, sequence: 2, nextVersion: 2, current: { [studioSubjectKey("board", subject)]: 1 } },
+    versions: [{ version: version.value, state: { format: STUDIO_REVIEW_VERSION_STATE_FORMAT, version: 1, openedAtProductionRevision: 1, decisionIds: ["board-approval"] }, decisions: [decision.value] }],
+  };
+  const instrument = studioGateBinding(current, INTENT_UNIT, "greenlight", "instrument");
+  if (!instrument.ok) throw new Error(instrument.reasons.join("; "));
+  const factory = createSyntheticFactory();
+  const loaded = loadPipeline(factory.path);
+  factory.cleanup();
+  if (!loaded.ok) throw new Error(JSON.stringify(loaded.problems));
+  const run = { schemaVersion: 1, id: "board-run", pipelineId: loaded.spec.id, status: "active", activeStationIndex: 0, stations: [
+    { slug: "intent", status: "active", lockedAt: null, units: [{ id: INTENT_UNIT.id, outputs: [], requiredGates: ["greenlight"], beats: [], gates: { greenlight: { status: "pass", detail: "fixture" } } }] },
+    { slug: "produce", status: "pending", lockedAt: null, units: [] },
+    { slug: "deliver", status: "pending", lockedAt: null, units: [] },
+  ], createdAt: AT, updatedAt: AT } as BacklotRunState;
+  const policyWithOwner = { ...POLICY, memberships: [...POLICY.memberships, { ...POLICY.memberships[0]!, role: "owner" as const }] };
+  const human = studioHumanAuthority(review, policyWithOwner, { id: F1_PRODUCTION_ID, revision: 1 } as Production, "fixture-account");
+  const evidence: WorkflowEvidence = { station: "intent", unitId: INTENT_UNIT.id, gate: "greenlight", binding: instrument.binding, evidenceId: "board-instrument", instrumentAvailable: true, result: "pass", authority: "instrument", recordedAt: AT };
+  const evaluation = evaluateStudio({ state: current, run: { format: STUDIO_RUN_FORMAT, run, evidence: [evidence] }, human, policy: POLICY, pipeline: loaded.spec, productionId: F1_PRODUCTION_ID, confirmed: RELEASE.confirmed });
+  expect(studioArtifactCurrency(current, "board")).toMatchObject({ current: true, reasons: [] });
+  const greenlight = evaluation.graph.stations.flatMap((station) => station.units).find((unit) => unit.id === INTENT_UNIT.id)?.gates.find((gate) => gate.id === "greenlight");
+  expect(greenlight).toMatchObject({ status: "passed" });
+  expect(studioApprovedShotStudy({ state: current, review, evaluation }, SHOT)).toEqual({
+    ok: true, study: { artifactId: STUDY, revision: study.revision, digest: study.digest },
+  });
+  return current;
+}
+
 // Exercise the real evaluator, not only a hand-populated qualified table.
-test("unchanged main-written still and take remain approved and accepted", () => {
+function evaluateLegacyShot(state: StudioBindingState) {
   const factory = createSyntheticFactory();
   const loaded = loadPipeline(factory.path);
   factory.cleanup();
   if (!loaded.ok) throw new Error(JSON.stringify(loaded.problems));
   const pipeline = loaded.spec;
-  const state = stateOf();
   const graphBinding = (gate: EngineGate, authority?: "instrument" | "agent"): WorkflowBinding => {
     const bound = studioGateBinding(state, shotUnit(SHOT), gate, authority);
     if (!bound.ok) throw new Error(bound.reasons.join("; "));
     return bound.binding;
   };
-  expect(graphBinding("still")).toEqual(LEGACY_STILL_HUMAN);
-  expect(graphBinding("still", "instrument")).toEqual(LEGACY_STILL_INSTRUMENT);
-  expect(graphBinding("technical", "instrument")).toEqual(LEGACY_TAKE_TECHNICAL);
-  expect(graphBinding("review", "agent")).toEqual(LEGACY_TAKE_REVIEW);
   const evidence = (gate: EngineGate, authority: "instrument" | "agent"): WorkflowEvidence => ({
-    station: "produce", unitId: `shot/${SHOT}`, gate, binding: gate === "still" ? LEGACY_STILL_INSTRUMENT : gate === "review" ? LEGACY_TAKE_REVIEW : LEGACY_TAKE_TECHNICAL,
+    station: "produce", unitId: `shot/${SHOT}`, gate, binding: graphBinding(gate, authority),
     evidenceId: `${gate}-${authority}`, instrumentAvailable: true, result: "pass", authority, recordedAt: AT,
   });
-  const binding = LEGACY_STILL_HUMAN;
+  const binding = graphBinding("still");
   const review = { station: "produce", unitId: `shot/${SHOT}`, gate: "still", binding: { stageId: "still", artifactDigest: binding.artifactDigest, inputDigest: binding.inputDigest, rubricDigest: binding.rubricDigest, configDigest: binding.configDigest, eligibleReviewers: ["reviewer-1"], ownerId: "f1-owner", policyVersion: "1" }, productionId: F1_PRODUCTION_ID, productionRevision: 1, reviewVersion: "1", currentReviewVersion: "1" } as const;
   const approval: WorkflowEvidence = { station: "produce", unitId: `shot/${SHOT}`, gate: "still", binding, evidenceId: "human-approval", instrumentAvailable: true, result: "pass", authority: "human", reviewerId: "reviewer-1", policyVersion: "1", productionId: F1_PRODUCTION_ID, productionRevision: 1, reviewVersion: "1", recordedAt: AT };
   const unit = { id: `shot/${SHOT}`, outputs: [], requiredGates: ["still", "technical", "review"], beats: [], gates: { still: { status: "pass", detail: "fixture" }, technical: { status: "pass", detail: "fixture" }, review: { status: "pass", detail: "fixture" } } };
   const run = { schemaVersion: 1, id: "legacy-run", pipelineId: pipeline.id, status: "active", activeStationIndex: 0, stations: [{ slug: "intent", status: "active", lockedAt: null, units: [] }, { slug: "produce", status: "pending", lockedAt: null, units: [unit] }, { slug: "deliver", status: "pending", lockedAt: null, units: [] }], createdAt: AT, updatedAt: AT } as BacklotRunState;
   const result = evaluateStudio({ state, run: { format: STUDIO_RUN_FORMAT, run, evidence: [] }, human: { humanAuthority: { production: { id: F1_PRODUCTION_ID, revision: 1, ownerId: "f1-owner" }, reviews: [review] }, evidence: [approval, evidence("still", "instrument"), evidence("technical", "instrument"), evidence("review", "agent")] }, policy: POLICY, pipeline, productionId: F1_PRODUCTION_ID, confirmed: RELEASE.confirmed });
+  return { result, graphBinding };
+}
+
+test("unchanged main-written still and take remain approved and accepted", () => {
+  const state = stateOf();
+  const { result, graphBinding } = evaluateLegacyShot(state);
+  expect(graphBinding("still")).toEqual(LEGACY_STILL_HUMAN);
+  expect(graphBinding("still", "instrument")).toEqual(LEGACY_STILL_INSTRUMENT);
+  expect(graphBinding("technical", "instrument")).toEqual(LEGACY_TAKE_TECHNICAL);
+  expect(graphBinding("review", "agent")).toEqual(LEGACY_TAKE_REVIEW);
   expect(result.qualified.get("approved")?.get(`shot/${SHOT}`)).toEqual(entry(still));
   expect(result.qualified.get("accepted")?.get(`shot/${SHOT}`)).toEqual(entry(take));
   const live = { ...state, qualified: result.qualified };
   expect(resolveStudioSelector(live, "shot-still/{shotId}@approved", { shotId: SHOT })).toMatchObject({ entries: [{ id: STILL, digest: still.digest }] });
   expect(resolveStudioSelector(live, "take/{shotId}@accepted", { shotId: SHOT })).toMatchObject({ entries: [{ id: TAKE, digest: take.digest }] });
+});
+
+for (const bytes of ["same", "different"] as const) {
+  test(`a post-upgrade sketch with ${bytes} bytes withdraws the legacy still and take`, () => {
+    const before = stateOf();
+    const currentStudyInput = inputDigest(before, STUDY);
+    expect(currentStudyInput).not.toBe(LEGACY.study);
+    const after = withReapprovedBoard(stateOf(artifacts().map((item) => item.artifactId === STUDY ? {
+      ...item,
+      revision: item.revision + 1,
+      digest: bytes === "same" ? item.digest : `sha256:${"e".repeat(64)}`,
+      inputDigest: currentStudyInput,
+    } : item)));
+    expect(studioArtifactCurrency(after, STUDY)).toMatchObject({ current: true, reasons: [] });
+    expect(attempts(after, [attempt("still", LEGACY.still, "result", 1, STILL)]).still.used).toBe(1);
+    const currentStillInput = inputDigest(after, STILL);
+    const newStillState = stateOf([...after.artifacts.values()].map((item) => item.artifactId === STILL ? { ...item, inputDigest: currentStillInput } : item));
+    expect(studioArtifactCurrency(newStillState, STILL)).toMatchObject({ current: true, reasons: [] });
+
+    // A main-written sketch with the same revision and bytes leaves the rebound still gate passed.
+    const legacySketchState = stateOf([...after.artifacts.values()].map((item) => item.artifactId === STUDY ? { ...item, inputDigest: LEGACY.study } : item));
+    const control = evaluateLegacyShot(legacySketchState).result;
+    const controlStillGate = control.graph.stations.flatMap((station) => station.units).find((unit) => unit.id === `shot/${SHOT}`)?.gates.find((gate) => gate.id === "still");
+    expect(controlStillGate?.status).toBe("passed");
+    expect(control.qualified.get("approved")?.get(`shot/${SHOT}`)).toEqual(entry(still));
+
+    // Rebind the gate evidence to the replacement state so only candidate currency can withdraw the approval.
+    const { result } = evaluateLegacyShot(after);
+    expect(result.candidates[`shot/${SHOT}`]?.still).toMatchObject({
+      ok: true, artifactId: STILL, current: false, reasons: ["recorded input digest differs from the current inputs"],
+    });
+    expect(result.qualified.get("approved")?.get(`shot/${SHOT}`)).toEqual({
+      unavailable: `@approved for shot/${SHOT}: candidate_stale: ${STILL}`,
+    });
+    const live = { ...after, qualified: result.qualified };
+    expect(resolveStudioSelector(live, "shot-still/{shotId}@approved", { shotId: SHOT })).toMatchObject({ unavailable: expect.stringContaining("candidate_stale") });
+    expect(resolveStudioSelector(live, "take/{shotId}@accepted", { shotId: SHOT })).toMatchObject({ unavailable: expect.any(String) });
+  });
+}
+
+test("an unidentifiable current sketch cannot grant legacy still currency", () => {
+  for (const inputDigest of [null, `sha256:${"f".repeat(64)}`]) {
+    const state = stateOf(artifacts().map((item) => item.artifactId === STUDY ? { ...item, inputDigest } : item));
+    expect(studioArtifactCurrency(state, STILL)).toMatchObject({ current: false });
+  }
+  const missing = stateOf(artifacts().filter((item) => item.artifactId !== STUDY));
+  expect(studioArtifactCurrency(missing, STILL)).toMatchObject({ current: false });
+  const wrongType = stateOf(artifacts().map((item) => item.artifactId === STUDY ? { ...item, type: "shot-still" as const } : item));
+  expect(studioArtifactCurrency(wrongType, STILL)).toMatchObject({ current: false });
 });
