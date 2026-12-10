@@ -8,7 +8,7 @@ import type { StudioEvidenceNode } from "../dependency-graph.ts";
 import type { EditJudge } from "../edit-judge.ts";
 import { loadStudioPack } from "../pack/load.ts";
 import type { StudioJudgedRead } from "./media/judged.ts";
-import type { StudioMeasureMeter, StudioMediaOperation, StudioMediaSubjects } from "./media/port.ts";
+import type { StudioMeasureMeter, StudioMediaExpansion, StudioMediaOperation, StudioMediaSubjects } from "./media/port.ts";
 
 export { assertStudioInstrumentsMetered } from "../pack/api.ts";
 
@@ -46,6 +46,8 @@ export type StudioMediaInstrumentEntry = StudioInstrumentCommon & {
  readonly reads?: Readonly<Partial<Record<ControlMedium, StudioJudgedRead>>>;
  readonly emptyMeansNotApplicable?: true;
  readonly subject: (state: StudioBindingState, unit: StudioUnitRef) => StudioMediaSubjects;
+ /** When present, this deterministic request expansion is used by both pricing and execution. */
+ readonly expand?: StudioMediaExpansion;
  readonly operation: StudioMediaOperation;
 };
 

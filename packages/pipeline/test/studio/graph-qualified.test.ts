@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import shot from "../../../../contracts/studio/documents/shot-contract/valid-sample-ep01-in01.json";
 import {
   studioDigest,
   type StudioArtifactSnapshot,
@@ -10,7 +11,8 @@ import {
   type StudioQualifier,
   type StudioSubject,
 } from "../../src/hosted/studio/contract.ts";
-import { resolveStudioSelector, studioDecisionBinding } from "../../src/hosted/studio/graph.ts";
+import { resolveStudioSelector, studioArtifactInputDigest, studioDecisionBinding } from "../../src/hosted/studio/graph.ts";
+import { compiledShotContract } from "../../src/hosted/studio/plan-compile.ts";
 import type { StudioPolicySnapshot } from "../../../core/src/studio/policy.ts";
 import type { WorkflowBinding } from "../../src/hosted/workflow-graph.ts";
 
@@ -265,5 +267,54 @@ describe("studioDecisionBinding: the escalation of a shot (L22)", () => {
   test("a stage with no decision node is refused", () => {
     const result = studioDecisionBinding(stateOf({ artifacts: baseArtifacts() }), "no-such-stage", SH02);
     expect(result.ok).toBe(false);
+  });
+});
+
+describe("per-shot design and study bindings", () => {
+  function designState(size: string, reason: string, secondSize = "wide", studyRevision = 1, studyDigest = studioDigest("study-one")): StudioBindingState {
+    const first = { ...shot, design: { elements: [{ element: "camera", reason, params: { size } }] } };
+    const second = { ...shot, id: "in02", design: { elements: [{ element: "camera", reason: "Frame the second shot.", params: { size: secondSize } }] } };
+    const firstCompiled = compiledShotContract(first);
+    const secondCompiled = compiledShotContract(second);
+    if ("unavailable" in firstCompiled || "unavailable" in secondCompiled) throw new Error("fixture contract did not compile");
+    const snapshot = (artifactId: string, type: StudioArtifactSnapshot["type"], content: StudioArtifactSnapshot["content"]): StudioArtifactSnapshot =>
+      ({ artifactId, type, content, revision: 1, digest: studioDigest(content), inputDigest: null });
+    return stateOf({
+      shots: { in01: firstCompiled, in02: secondCompiled },
+      artifacts: [
+        snapshot("shot-contract/in01", "shot-contract", first),
+        snapshot("shot-contract/in02", "shot-contract", second),
+        snapshot("canon", "canon", { entries: [{ key: "prop:lantern" }] }),
+        { artifactId: "board-study/in01", type: "board-study", revision: studyRevision, digest: studyDigest, content: null, inputDigest: null },
+        { artifactId: "board-study/in02", type: "board-study", revision: 1, digest: studioDigest("study-two"), content: null, inputDigest: null },
+      ],
+    });
+  }
+
+  test("binds camera parameters, not the owner's reason or another shot's design", () => {
+    const original = designState("close", "Keep the lantern in frame.");
+    const reasonOnly = designState("close", "Hold the lantern in frame.");
+    const otherShot = designState("close", "Keep the lantern in frame.", "close");
+    const changed = designState("medium", "Keep the lantern in frame.");
+    for (const reader of ["board-study", "shot-still", "take"]) {
+      const selector = `shot-contract#design-for-${reader}(shot-contract/{shotId})`;
+      const resolve = (state: StudioBindingState) => resolveStudioSelector(state, selector, { shotId: "in01" });
+      expect(resolve(reasonOnly)).toEqual(resolve(original));
+      expect(resolve(otherShot)).toEqual(resolve(original));
+      expect(resolve(changed)).not.toEqual(resolve(original));
+    }
+    expect(studioArtifactInputDigest(reasonOnly, "board-study/in01")).toEqual(studioArtifactInputDigest(original, "board-study/in01"));
+    expect(studioArtifactInputDigest(changed, "board-study/in01")).not.toEqual(studioArtifactInputDigest(original, "board-study/in01"));
+  });
+
+  test("still identity follows its study digest and revision, not another shot's study", () => {
+    const original = designState("close", "Keep the lantern in frame.");
+    const revised = designState("close", "Keep the lantern in frame.", "wide", 2);
+    const replaced = designState("close", "Keep the lantern in frame.", "wide", 1, studioDigest("other-bytes"));
+    const first = studioArtifactInputDigest(original, "shot-still/in01/1");
+    expect(first.ok).toBe(true);
+    expect(studioArtifactInputDigest(revised, "shot-still/in01/1")).not.toEqual(first);
+    expect(studioArtifactInputDigest(replaced, "shot-still/in01/1")).not.toEqual(first);
+    expect(studioArtifactInputDigest(revised, "shot-still/in02/1")).toEqual(studioArtifactInputDigest(original, "shot-still/in02/1"));
   });
 });

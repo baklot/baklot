@@ -67,6 +67,12 @@ export interface StudioLegacyResumeAct extends StudioResumeActBase {
 export interface StudioResumeStudyJob { readonly logicalStepId: string; readonly inputDigest: string }
 /** A study request this release starts. Its jobs are the only identities the sweep may enqueue for it. */
 export interface StudioResumeStudy { readonly stageId: "storyboard" | "proof-of-concept"; readonly trigger: string; readonly jobs: readonly StudioResumeStudyJob[] }
+export interface StudioResumeShotAcceptance {
+  readonly candidateId: string;
+  readonly callId: string;
+  readonly acceptanceDigest: string;
+  readonly journal: StudioResumeJournal;
+}
 export interface StudioReviewedResumeAct extends StudioResumeActBase {
   readonly format: "studio-resume-act-v2";
   readonly approvedHeadroomMicros: number;
@@ -80,6 +86,8 @@ export interface StudioReviewedResumeAct extends StudioResumeActBase {
   readonly approvalReads?: readonly StudioResumeApprovalRead[];
   /** Study requests this owner's Resume released; absent on earlier v2 acts. */
   readonly studies?: readonly StudioResumeStudy[];
+  /** A pending one-click acceptance released with its exact original journal token. */
+  readonly shotAcceptances?: readonly StudioResumeShotAcceptance[];
   /**
    * Present only when the owner resumed without updating a plan that does not compile (#285). It records the findings the owner
    * read. A deferral names nothing: every list is empty, no headroom is approved and no intent effect is reviewed.
@@ -143,6 +151,16 @@ function person(value: unknown, accountId: string): value is StudioPerson {
   return object(value) && Object.keys(value).sort().join(",") === "accountId,kind" && value.kind === "person" && value.accountId === accountId;
 }
 const boundedText = (value: unknown): value is string => typeof value === "string" && value.length > 0 && Buffer.byteLength(value, "utf8") <= 500;
+
+export function isStudioResumeShotAcceptance(value: unknown): value is StudioResumeShotAcceptance {
+  return object(value) && Object.keys(value).sort().join(",") === "acceptanceDigest,callId,candidateId,journal"
+    && typeof value.candidateId === "string" && /^cand_[a-f0-9]{32}$/.test(value.candidateId)
+    && typeof value.callId === "string" && /^call_[a-f0-9]{32}$/.test(value.callId)
+    && typeof value.acceptanceDigest === "string" && digest.test(value.acceptanceDigest)
+    && object(value.journal) && Object.keys(value.journal).sort().join(",") === "key,tokenId"
+    && typeof value.journal.key === "string" && digest.test(value.journal.key)
+    && typeof value.journal.tokenId === "string" && uuid.test(value.journal.tokenId);
+}
 function orderedEntries(value: unknown, limit: number, key: string, valid: (entry: Record<string, unknown>) => boolean): boolean {
   if (!Array.isArray(value) || value.length > limit) return false;
   let previous = "";
@@ -261,6 +279,7 @@ export async function readStudioResumeAct(reader: Pick<StateTransaction, "get">,
   if (Object.hasOwn(value, "intent")) expectedKeys.push("intent");
   if (Object.hasOwn(value, "approvalReads")) expectedKeys.push("approvalReads");
   if (Object.hasOwn(value, "studies")) expectedKeys.push("studies");
+  if (Object.hasOwn(value, "shotAcceptances")) expectedKeys.push("shotAcceptances");
   if (Object.hasOwn(value, "deferral")) expectedKeys.push("deferral");
   if (Object.keys(value).sort().join(",") !== expectedKeys.sort().join(",")
     || (Object.hasOwn(value, "intent") && !validIntent(value.intent))
@@ -282,6 +301,15 @@ export async function readStudioResumeAct(reader: Pick<StateTransaction, "get">,
       && typeof entry.inputBindingDigest === "string" && digest.test(entry.inputBindingDigest)
       && (entry.executor === "assistant" || entry.executor === "studio")
       && creativeStationSchema.safeParse(entry.stageId).success && studioAgentRoleIdSchema.safeParse(entry.role).success))
+    || (Object.hasOwn(value, "shotAcceptances") && !orderedEntries(value.shotAcceptances, 32, "candidateId", (entry) =>
+      Object.keys(entry).sort().join(",") === "acceptanceDigest,callId,candidateId,journal"
+      && typeof entry.candidateId === "string" && /^cand_[a-f0-9]{32}$/.test(entry.candidateId)
+      && typeof entry.callId === "string" && /^call_[a-f0-9]{32}$/.test(entry.callId)
+      && typeof entry.acceptanceDigest === "string" && digest.test(entry.acceptanceDigest)
+      && object(entry.journal) && Object.keys(entry.journal).sort().join(",") === "key,tokenId"
+      && typeof entry.journal.key === "string" && digest.test(entry.journal.key)
+      && typeof entry.journal.tokenId === "string" && uuid.test(entry.journal.tokenId)
+      && Array.isArray(value.journal) && value.journal.some((item) => object(item) && item.key === (entry.journal as Record<string, unknown>).key && item.tokenId === (entry.journal as Record<string, unknown>).tokenId)))
     || (Object.hasOwn(value, "studies") && !validStudies(value.studies))
     || (Object.hasOwn(value, "deferral") && !validDeferral(value.deferral))
     || Buffer.byteLength(JSON.stringify(value), "utf8") > STUDIO_RESUME_MANIFEST_MAX_BYTES) throw new StateConflict("invalid resume wake manifest");
@@ -297,12 +325,19 @@ export async function readStudioResumeAct(reader: Pick<StateTransaction, "get">,
       actionIds.add(entry.actionId);
     }
   }
+  if (Array.isArray(value.shotAcceptances)) {
+    const calls = new Set<string>(), roots = new Set<string>();
+    for (const entry of value.shotAcceptances as unknown as StudioResumeShotAcceptance[]) {
+      if (calls.has(entry.callId) || roots.has(entry.journal.key)) throw new StateConflict("invalid resume wake manifest");
+      calls.add(entry.callId); roots.add(entry.journal.key);
+    }
+  }
   if (Object.hasOwn(value, "deferral")) {
     // A deferral names nothing, so a release carrying one can never authorize any work, whatever else it was written to say.
     const none = (list: unknown): boolean => Array.isArray(list) && list.length === 0;
     const intent = value.intent;
     if (value.approvedHeadroomMicros !== 0 || !none(value.instrumentGates) || !none(value.journal) || !none(value.afterWork) || !none(value.rendererWaits)
-      || !none(value.agentWork) || !none(value.approvalReads) || Object.hasOwn(value, "studies")
+      || !none(value.agentWork) || !none(value.approvalReads) || Object.hasOwn(value, "studies") || Object.hasOwn(value, "shotAcceptances")
       || !object(intent) || intent.compile !== null || intent.start !== null || intent.replan !== null) throw new StateConflict("invalid resume wake manifest");
   }
   return value as unknown as StudioReviewedResumeAct;
@@ -368,6 +403,15 @@ export async function readStudioReviewedRelease(reader: Pick<StateTransaction, "
     throw new StateConflict("reviewed resume release unavailable");
   }
   return act;
+}
+
+/** The resumed continuation is named by its original token and immutable accepted work, never by an inferred future action. */
+export function studioResumeShotAcceptanceMatches(release: StudioReviewedResumeAct, epoch: string | null, expected: StudioResumeShotAcceptance): boolean {
+  return epoch !== null && release.holdId === epoch
+    && release.journal.some((item) => item.key === expected.journal.key && item.tokenId === expected.journal.tokenId)
+    && (release.shotAcceptances?.some((item) => item.candidateId === expected.candidateId && item.callId === expected.callId
+      && item.acceptanceDigest === expected.acceptanceDigest && item.journal.key === expected.journal.key
+      && item.journal.tokenId === expected.journal.tokenId) ?? false);
 }
 
 /**

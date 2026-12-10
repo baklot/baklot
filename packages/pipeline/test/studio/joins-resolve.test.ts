@@ -25,7 +25,12 @@ describe("a stitched passage resolves and a bridge never does", () => {
     if (source === null || "unavailable" in source) throw new Error("SH04 has no previous take");
     const still = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "shot-still/SH04/1" });
     expect(still?.revision).toMatchObject({ type: "shot-still", origin: "transform", author: { kind: "system", component: "studio.passage-still" } });
-    expect(still?.revision.inputs).toEqual([{ artifactId: source.take.artifactId, revision: 1, digest: source.take.digest }]);
+    const study = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "board-study/SH04" });
+    if (study === null) throw new Error("SH04 has no board study");
+    expect(still?.revision.inputs).toEqual([
+      { artifactId: source.take.artifactId, revision: 1, digest: source.take.digest },
+      { artifactId: "board-study/SH04", revision: study.pointer.revision, digest: study.pointer.digest },
+    ]);
     const sent: readonly unknown[] = [...world.runtime.routed.stills.fal.requests, ...world.runtime.routed.stills.atlas.requests];
     expect(sent.length).toBeGreaterThan(0);
     expect(sent.some((request) => JSON.stringify(request).includes("SH04"))).toBe(false);

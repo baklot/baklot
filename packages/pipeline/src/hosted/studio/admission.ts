@@ -8,6 +8,7 @@
  */
 import type { ProductionPlanShotV3, ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
 import type { StudioEscalationApplied } from "../../../../core/src/studio/escalation-applied.ts";
+import type { ArtifactRef } from "../../../../core/src/studio/common.ts";
 import { knownValue, type CatalogEntry, type ModelCapability } from "../../../../core/src/provider-catalog-entry.ts";
 import { resolveRoutingRule, validateRoutingRecord, type RoutingRecordRevision } from "../../../../core/src/routing-record.ts";
 import { operationCapFor, validateOperationClassSettings, type OperationCap, type OperationClassSettings } from "../../../../core/src/operation-class-settings.ts";
@@ -23,7 +24,11 @@ import { loadProviderCatalog, unitPrice, type ProviderCatalog } from "../provide
 import { ledgerAmounts, type OperationLedgerLayer } from "../operation-ledger.ts";
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Lease, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { studioShotAttempts } from "./attempts.ts";
+import { graphStateOf, type StudioEvaluation } from "./evaluation.ts";
+import { studioApprovedShotStudy, studioArtifactInputDigest } from "./graph.ts";
+import { studioPictureDesign, studioPictureDesignPrompt } from "./shot-design-render.ts";
 import { coverageKey, studioActCoverage, studioActPaths, studioActUseOf } from "./production-authority.ts";
+import { studioRetryBlock } from "./retry-prerequisites.ts";
 import { StudioControllerRefused, studioProduction, type StudioAddress } from "./controller-core.ts";
 import { shotUnit, studioArtifactPointerPath, studioGenerationInputDigest, studioReviewHeadPath, type StudioAdmissionHoldReason, type StudioBindingState, type StudioGenerateActionPayload, type StudioGenerationRequest, type StudioMediaTransport, type StudioPreparedTransport, type StudioPricing, type StudioQuoteSource, type StudioRunValue, type StudioStartFrame } from "./contract.ts";
 import { STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND } from "./kind.ts";
@@ -46,6 +51,7 @@ export interface StudioAdmissionContext {
  readonly state: StudioBindingState;
  readonly run: StudioRunValue;
  readonly review: StudioReviewState;
+ readonly evaluation?: StudioEvaluation | null;
  readonly applied?: readonly StudioEscalationApplied[];
 }
 
@@ -290,13 +296,15 @@ export function studioGenerationRequest(input: StudioGenerationRequestInput): St
   throw new StudioControllerRefused("a still takes no start frame", [input.shotId]);
  }
  if (input.endFrame !== undefined) throw new StudioControllerRefused("a bridge take is unavailable until its continuity check is armed", ["unarmed"]);
+ const design = studioPictureDesign(input.state, input.shotId, video ? "take" : "shot-still");
+ if (!design.ok) throw new StudioControllerRefused("the shot design is unavailable", [design.reason]);
  return {
   schemaVersion: 1,
   operationClass: input.operationClass,
   shotId: input.shotId,
   provider: input.model.provider,
   model: input.model.model,
-  prompt: shot.prompt,
+  prompt: studioPictureDesignPrompt(shot.prompt, design.elements),
   steering: [...input.steering],
   width: plan.resolution.width,
   height: plan.resolution.height,
@@ -417,6 +425,22 @@ async function fenceOf(reader: Pick<StateTransaction, "get">, accountId: string,
  return { artifacts, reviewSequence: head === null ? null : head.sequence };
 }
 
+/** Recheck the current human-approved study and the exact graph binding queued for this still. */
+export function studioBoundStillStudy(
+ context: Pick<StudioAdmissionContext, "state" | "review" | "evaluation">,
+ payload: StudioGenerateActionPayload,
+): ArtifactRef | null {
+ if (payload.artifact !== "shot-still") return null;
+ const approved = studioApprovedShotStudy({ state: context.state, review: context.review, evaluation: context.evaluation ?? null }, payload.shotId);
+ if (!approved.ok) throw new StudioControllerRefused(`a still of ${payload.shotId} needs its approved board study`, [approved.reason]);
+ const input = studioArtifactInputDigest(graphStateOf(context.state), `${payload.artifact}/${payload.shotId}/${payload.attempt}`);
+ if (!input.ok || input.digest !== (payload.contextDigest ?? payload.inputDigest)
+  || studioGenerationInputDigest(input.digest, payload.steering ?? [], payload.technique ?? null) !== payload.inputDigest) {
+  throw new StudioControllerRefused("the input of this action moved after it was queued", [payload.logicalStepId]);
+ }
+ return approved.study;
+}
+
 /**
  * The start frame and the steering of one step, read from the state the step is admitted against (L28, L21). A resumed
  * operation rebuilds its request from the same reads, so the request is the one the preparation made. A take binds the
@@ -434,6 +458,18 @@ export function studioStepInputs(context: StudioAdmissionContext, payload: Studi
  if (!Array.isArray(steering) || steering.some((line) => typeof line !== "string" || line.trim().length === 0)
   || (payload.technique != null && (typeof payload.technique !== "string" || payload.technique.trim().length === 0))) {
   throw new StudioControllerRefused("invalid generation steering", [payload.shotId]);
+ }
+ studioBoundStillStudy(context, payload);
+ if (payload.artifact === "take") {
+  const input = studioArtifactInputDigest(graphStateOf(context.state), `take/${payload.shotId}/${payload.attempt}`);
+  if (!input.ok || input.digest !== (payload.contextDigest ?? payload.inputDigest)
+   || studioGenerationInputDigest(input.digest, steering, payload.technique ?? null) !== payload.inputDigest) {
+   throw new StudioControllerRefused("the input of this action moved after it was queued", [payload.logicalStepId]);
+  }
+ }
+ if (payload.artifact === "take" && payload.authority?.kind === "retry") {
+  const blocked = studioRetryBlock(context, payload.shotId, "take");
+  if (blocked !== null) throw new StudioControllerRefused(`a take retry of ${payload.shotId} needs its current approvals`, [blocked]);
  }
  const attempts = studioShotAttempts({ state: context.state, run: context.run, review: context.review, policy: context.state.policy, shotId: payload.shotId, applied: context.applied });
  const counted = payload.artifact === "shot-still" ? attempts.still : attempts.take;
@@ -734,7 +770,6 @@ export async function prepareStudioAdmission(input: StudioAdmissionInput): Promi
 
  const { startFrame, steering } = studioStepInputs(context, payload);
  const assertCurrent = async (): Promise<void> => {
-  if (operationClass !== "shot-video") return;
   const current = await fenceOf(db, accountId, productionId);
   if (current.artifacts !== fence.artifacts || current.reviewSequence !== fence.reviewSequence) throw new StateConflict("studio artifacts or reviews moved after the admission it was prepared");
   await verifyBoundStartFrame(db, { accountId, productionId }, payload);
@@ -913,7 +948,7 @@ export function createStudioOperationAuthority(options: StudioOperationAuthority
    await verifyRights(tx, operation.productionId, operationClass, operation.stationId, context.action.payload);
    verifyCatalog(operation.catalogRevision);
    if (operation.readmissionBound && await studioReadmissionRemaining(tx, { accountId, productionId: operation.productionId }, operation.parentActionId, operation.readmissionBound) < operation.maximumMicros) throw new StateConflict("the original request ceiling is exceeded");
-   if (operation.state !== "reserved" && (operation.state !== "dispatching" || operationClass !== "shot-video")) return; // consume keeps the earlier artifact fence, but a take rechecks its approved still
+   if (operation.state !== "reserved" && (operation.state !== "dispatching" || (operationClass !== "shot-video" && operationClass !== "shot-still"))) return;
    if (operation.studioFence === undefined) throw new StateConflict("studio operation carries no state fence");
    await verifyFence(tx, operation.productionId, operation.studioFence, "it was reserved");
    await verifyBoundStartFrame(tx, { accountId, productionId: operation.productionId }, payload!);

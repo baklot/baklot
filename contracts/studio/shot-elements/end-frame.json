@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "id": "end-frame",
+  "name": "End frame",
+  "sentence": "Specify the final image of a take.",
+  "fixed": false,
+  "form": "plan",
+  "modifies": null,
+  "phase": {
+    "stage": "sources",
+    "rank": 4
+  },
+  "data": {
+    "kind": "params",
+    "schema": "contracts/studio/shot-element-params/end-frame.schema.json"
+  },
+  "binds": [],
+  "makes": null,
+  "ask": null,
+  "work": [],
+  "requires": {
+    "sources": [
+      "generated"
+    ],
+    "elements": [],
+    "capabilities": [],
+    "asks": []
+  },
+  "checks": [],
+  "approval": {
+    "rides": "shot-plan",
+    "line": "Accepted with the Shot list."
+  },
+  "pick": {
+    "when": [],
+    "never": []
+  },
+  "licence": {
+    "tools": [],
+    "models": "none"
+  },
+  "status": "blocked",
+  "blockedBy": [
+    {
+      "kind": "implementation",
+      "ref": "end-frame",
+      "line": "End-frame generation and review are not available yet."
+    }
+  ]
+}

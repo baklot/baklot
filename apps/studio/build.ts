@@ -70,12 +70,13 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
   const styleFiles = (await listFiles(stylesDir)).filter((file) => !file.includes("/") && file.endsWith(".css"));
   const sharedStyleFiles = styleFiles.filter((file) => file.startsWith("65-l-assets"));
   const boardStyleFiles = styleFiles.filter((file) => file.startsWith("80-l-board"));
+  const shotsStyleFiles = styleFiles.filter((file) => file.startsWith("82-l-shots"));
   const checksStyleFiles = styleFiles.filter((file) => file.startsWith("90-l-g"));
   const editStyleFiles = styleFiles.filter((file) => file.startsWith("80-l-edit"));
   const workspaceStyleFiles = styleFiles.filter((file) => file.startsWith("85-l-workspace"));
   const capabilitiesStyleFiles = styleFiles.filter((file) => file.startsWith("86-l-capabilities"));
   const delivStyleFiles = styleFiles.filter((file) => file.startsWith("85-l-deliv"));
-  const lazyStyleFiles = [...sharedStyleFiles, ...boardStyleFiles, ...checksStyleFiles, ...workspaceStyleFiles, ...editStyleFiles, ...capabilitiesStyleFiles, ...delivStyleFiles];
+  const lazyStyleFiles = [...sharedStyleFiles, ...boardStyleFiles, ...shotsStyleFiles, ...checksStyleFiles, ...workspaceStyleFiles, ...editStyleFiles, ...capabilitiesStyleFiles, ...delivStyleFiles];
   const appStyleFiles = styleFiles.filter((file) => !lazyStyleFiles.includes(file));
   const sharedStyles = new Uint8Array(await (await bundleStyles(stylesDir, sharedStyleFiles)).arrayBuffer());
   const sharedStyleName = `l-assets-${digest(sharedStyles).slice(7)}.css`;
@@ -83,6 +84,9 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
   const boardStyles = new Uint8Array(await (await bundleStyles(stylesDir, boardStyleFiles)).arrayBuffer());
   const boardStyleName = `l-board-${digest(boardStyles).slice(7)}.css`;
   await Bun.write(path.join(outDir, boardStyleName), boardStyles);
+  const shotsStyles = new Uint8Array(await (await bundleStyles(stylesDir, shotsStyleFiles)).arrayBuffer());
+  const shotsStyleName = `l-shots-${digest(shotsStyles).slice(7)}.css`;
+  await Bun.write(path.join(outDir, shotsStyleName), shotsStyles);
   const checksStyles = new Uint8Array(await (await bundleStyles(stylesDir, checksStyleFiles)).arrayBuffer());
   const checksStyleName = `l-g-${digest(checksStyles).slice(7)}.css`;
   await Bun.write(path.join(outDir, checksStyleName), checksStyles);
@@ -114,6 +118,7 @@ export async function buildStudioBundle(options: { readonly outDir?: string } = 
       STUDIO_CHECKS_STYLESHEET_URL: JSON.stringify(`/${checksStyleName}`), STUDIO_WORKSPACE_STYLESHEET_URL: JSON.stringify(`/${workspaceStyleName}`),
       STUDIO_EDIT_STYLESHEET_URL: JSON.stringify(`/${editStyleName}`), STUDIO_CAPABILITIES_STYLESHEET_URL: JSON.stringify(`/${capabilitiesStyleName}`),
       STUDIO_DELIV_STYLESHEET_URL: JSON.stringify(`/${delivStyleName}`),
+      STUDIO_SHOTS_STYLESHEET_URL: JSON.stringify(`/${shotsStyleName}`),
     },
     naming: { entry: "app.js", chunk: "[name]-[hash].js" },
   });

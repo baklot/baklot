@@ -1,6 +1,9 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { createServer, request, type IncomingHttpHeaders, type Server } from "node:http";
 import { createHash } from "node:crypto";
+import queuedWork from "../../../contracts/studio/agent-work/valid-queued.json";
+import { studioAgentWorkIndexSchema, studioAgentWorkRecordSchema } from "../../../packages/core/src/studio/agent-work.ts";
+import { agentWorkIndexPath, agentWorkPath, emptyAgentWorkIndex } from "../../../packages/pipeline/src/hosted/studio/agent-records.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type Production } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
@@ -361,22 +364,34 @@ describe("what a person is told is what they may see", () => {
     const memberStream = await open(events(), approver);
     await ownerStream.waitFor((frame) => frame.event === "ready");
     await memberStream.waitFor((frame) => frame.event === "ready");
-    // What a claim on the brief writes (agent-records.ts): the work record, which names its stage, and the index of open work.
-    const production = hostedProductionPath(owner.accountId, productionId);
-    await live.transaction(async (tx) => {
-      tx.set(`${production}/agentWork/${Buffer.from("work_claim", "utf8").toString("base64url")}`, { stageId: "brief", state: "claimed" });
-      tx.set(`${production}/agentWorkIndex/current`, { open: [{ stageId: "brief" }] });
-    });
-    await live.flushLive();
-    const toOwner = await ownerStream.waitFor((frame) => frame.event === "change" && JSON.stringify(eventOf(frame).stages) === JSON.stringify(["brief"]));
-    expect(eventOf(toOwner).kinds).toEqual(["work"]);
-    expect(await poll(approver, baseline.seq)).toEqual({ seq: baseline.seq, events: [], reset: false, presence: [] });
-    expect(await poll(approver)).toEqual(baseline);
-    await bump(["storyboard"], ["artifact"]);
-    const seen = await memberStream.waitFor((frame) => frame.event === "change");
-    expect(eventOf(seen).stages).toEqual(["storyboard"]);
-    expect(memberStream.frames.map((frame) => frame.event)).toEqual(["ready", "change"]);
-    expect(JSON.stringify(memberStream.frames)).not.toContain("brief");
+    // A claim writes a valid work record and its matching open-work index.
+    const address = { accountId: owner.accountId, productionId };
+    const work = studioAgentWorkRecordSchema.parse({ ...queuedWork, productionId, stageId: "brief", executor: "assistant", state: "running",
+      startedBy: { ...queuedWork.startedBy, id: productionId, person: { kind: "person", accountId: owner.accountId } },
+      lease: { owner: "fixture", claimId: "claim-fixture", epoch: 1, expiresAtMs: Date.now() + 60_000 } });
+    const workPath = agentWorkPath(address, work.workId), indexPath = agentWorkIndexPath(address);
+    const previousWork = await db.get(workPath), previousIndex = await db.get(indexPath);
+    const index = previousIndex === null ? emptyAgentWorkIndex() : studioAgentWorkIndexSchema.parse(previousIndex);
+    const nextIndex = studioAgentWorkIndexSchema.parse({ ...index, open: [...index.open, { workId: work.workId, stageId: work.stageId, kind: work.kind, executor: work.executor, state: work.state }] });
+    try {
+      await live.transaction(async (tx) => { tx.set(workPath, work); tx.set(indexPath, nextIndex); });
+      await live.flushLive();
+      const toOwner = await ownerStream.waitFor((frame) => frame.event === "change" && JSON.stringify(eventOf(frame).stages) === JSON.stringify(["brief"]));
+      expect(eventOf(toOwner).kinds).toEqual(["work"]);
+      expect(await poll(approver, baseline.seq)).toEqual({ seq: baseline.seq, events: [], reset: false, presence: [] });
+      expect(await poll(approver)).toEqual(baseline);
+      await bump(["storyboard"], ["artifact"]);
+      const seen = await memberStream.waitFor((frame) => frame.event === "change");
+      expect(eventOf(seen).stages).toEqual(["storyboard"]);
+      expect(memberStream.frames.map((frame) => frame.event)).toEqual(["ready", "change"]);
+      expect(JSON.stringify(memberStream.frames)).not.toContain("brief");
+    } finally {
+      await live.transaction(async (tx) => {
+        if (previousWork === null) tx.delete(workPath); else tx.set(workPath, previousWork);
+        if (previousIndex === null) tx.delete(indexPath); else tx.set(indexPath, previousIndex);
+      });
+      await live.flushLive();
+    }
   });
 
   test("a call budget is the owner's alone, and a price fence is told to nobody: a delegate is told of neither, and neither moves their cursor, on the poll or the stream", async () => {

@@ -9,7 +9,7 @@
  * `{unavailable}`, and an unavailable input makes every binding and input digest that reads it unavailable.
  */
 
-import type { ControlMedium, EngineGate, StudioMedium, UnitKind } from "../../../../core/src/studio/common.ts";
+import type { ArtifactRef, ControlMedium, EngineGate, StudioMedium, UnitKind } from "../../../../core/src/studio/common.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
 import type { Json } from "../production-state.ts";
 import {
@@ -18,6 +18,7 @@ import {
  DELIVER_UNIT,
  INTENT_UNIT,
  studioDigest,
+ studioSubjectKey,
  studioUnitOf,
  UNIT_KIND_STATION,
  type StudioArtifactSnapshot,
@@ -37,6 +38,9 @@ import {
 } from "./dependency-graph.ts";
 import { studioProductionVoiceReads, studioScoreCueSpan } from "./production-audio.ts";
 import { studioLipSyncInputDigest } from "./production-lipsync-binding.ts";
+import type { StudioProductionView } from "./controller.ts";
+import { HUMAN_CURRENCY_KEYS } from "./human-currency.ts";
+import { studioPictureDesign } from "./shot-design-render.ts";
 import type { WorkflowBinding } from "../workflow-graph.ts";
 
 function GRAPH(): StudioDependencyGraph { return STUDIO_DEPENDENCY_GRAPH(); }
@@ -390,10 +394,34 @@ function voiceLines(state: StudioBindingState, _parsed: StudioSelector, _params:
  }
 }
 
+/** One named study's revision, bound independently of its bytes. */
+function studyRevision(state: StudioBindingState, parsed: StudioSelector, params: Params, text: string): Outcome {
+ const argument = projectionArgument(parsed, params);
+ if ("unavailable" in argument) return argument;
+ if (matchStudioArtifactId("board-study", argument.artifactId) === null) return unavailable(`${parsed.projectionKey} needs a board study`);
+ const study = state.artifacts.get(argument.artifactId);
+ return { selector: text, entries: study === undefined ? [] : [{ id: study.artifactId, digest: studioDigest({ revision: study.revision }) }] };
+}
+
+/** Reader-specific element data, shared with the picture request. */
+function shotDesign(state: StudioBindingState, parsed: StudioSelector, params: Params, text: string, reader: "board-study" | "shot-still" | "take"): Outcome {
+ const argument = projectionArgument(parsed, params);
+ if ("unavailable" in argument) return argument;
+ const shotId = matchStudioArtifactId("shot-contract", argument.artifactId)?.shotId;
+ if (shotId === undefined) return unavailable(`${parsed.projectionKey} needs a shot contract`);
+ const design = studioPictureDesign(state, shotId, reader);
+ if (!design.ok) return unavailable(design.reason);
+ const entries = design.elements.map((item) => ({ id: `${shotId}#${item.element}`, digest: studioDigest(item) }));
+ return { selector: text, entries: entries.length === 0 ? [{ id: `${shotId}#none`, digest: studioDigest(null) }] : sortEntries(entries) };
+}
 const PROJECTION_HANDLERS: Readonly<Record<string, (state: StudioBindingState, parsed: StudioSelector, params: Params, text: string) => Outcome>> = {
  "production-plan#shared-layers": sharedLayers,
  "cast#present": castPresent,
  "passage#takes": passageTakes,
+ "board-study#revision": studyRevision,
+ "shot-contract#design-for-board-study": (state, parsed, params, text) => shotDesign(state, parsed, params, text, "board-study"),
+ "shot-contract#design-for-shot-still": (state, parsed, params, text) => shotDesign(state, parsed, params, text, "shot-still"),
+ "shot-contract#design-for-take": (state, parsed, params, text) => shotDesign(state, parsed, params, text, "take"),
  "passage#previous": passagePrevious,
  "canon#refs": canonRefs,
  "voice-direction#cues": narrationCues,
@@ -734,27 +762,70 @@ export function studioRecordedDecisionBinding(state: StudioBindingState, stage: 
  return studioDecisionBinding(state, stage, subject);
 }
 
-/** The digest of an artifact's declared inputs, resolved with the params its id binds (02 section 4.3). */
-export function studioArtifactInputDigest(
- state: StudioBindingState,
- artifactId: string,
-): { ok: true; digest: string } | { ok: false; reasons: string[] } {
+// Inputs introduced after the pre-design graph. Only an undesigned shot can use its older input identity.
+const LEGACY_SHOT_INPUTS: Readonly<Record<string, readonly string[]>> = {
+ "board-study": ["shot-contract#design-for-board-study(shot-contract/{shotId})"],
+ "shot-still": ["board-study/{shotId}", "board-study#revision(board-study/{shotId})", "shot-contract#design-for-shot-still(shot-contract/{shotId})"],
+ take: ["shot-contract#design-for-take(shot-contract/{shotId})"],
+};
+
+type StudioInputDigests = { ok: true; digest: string; legacyDigest: string | null } | { ok: false; reasons: string[] };
+
+function artifactInputDigests(state: StudioBindingState, artifactId: string, includeLegacy: boolean): StudioInputDigests {
  const found = artifactTypeOf(artifactId);
  if (found === undefined) return { ok: false, reasons: [`no artifact type matches ${artifactId}`] };
  const reasons: string[] = [];
  const resolutions: StudioResolution[] = [];
+ const removed = includeLegacy ? LEGACY_SHOT_INPUTS[found.type] : undefined;
+ const legacyResolutions: StudioResolution[] | null = removed === undefined ? null : [];
+ let seen = 0;
+ let designIsNone = false;
+ let duplicate = false;
  for (const input of found.node.inputs) {
   if (input.requiredForMedium !== undefined && !input.requiredForMedium.includes(studioProductionMedium(state))) continue;
   const outcome = resolveStudioSelector(state, input.selector, found.params);
-  if ("unavailable" in outcome) reasons.push(`${substitute(input.selector, found.params)}: ${outcome.unavailable}`);
-  else resolutions.push(outcome);
+  if ("unavailable" in outcome) {
+   reasons.push(`${substitute(input.selector, found.params)}: ${outcome.unavailable}`);
+   continue;
+  }
+  resolutions.push(outcome);
+  if (removed === undefined || legacyResolutions === null) continue;
+  const index = removed.indexOf(input.selector);
+  if (index < 0) {
+   legacyResolutions.push(outcome);
+   continue;
+  }
+  const bit = 1 << index;
+  if ((seen & bit) !== 0) duplicate = true;
+  seen |= bit;
+  if (input.selector.startsWith("shot-contract#design-for-")) {
+   const entry = outcome.entries[0];
+   designIsNone = outcome.entries.length === 1 && entry !== undefined && entry.id === `${found.params.shotId}#none`
+    && entry.digest === studioDigest(null);
+  }
  }
  if (reasons.length > 0) return { ok: false, reasons };
  const digest = studioDigest(sortResolutions(resolutions).map(resolutionJson));
  // A music take is bound to the measured span of its cue as well as to the plan: a replacement animatic that moves the cue moves the digest.
  const span = studioScoreCueSpan(state, artifactId);
  if (span === "held") return { ok: false, reasons: ["the music cue waits for the animatic's timing"] };
- return { ok: true, digest: span === null ? digest : studioDigest({ inputs: digest, cue: span }) };
+ const legacyDigest = removed !== undefined && legacyResolutions !== null && !duplicate && designIsNone && seen === (1 << removed.length) - 1
+  ? studioDigest(sortResolutions(legacyResolutions).map(resolutionJson)) : null;
+ return { ok: true, digest: span === null ? digest : studioDigest({ inputs: digest, cue: span }), legacyDigest };
+}
+
+/** Current inputs and, for an undesigned legacy shot, the corresponding pre-design digest. */
+export function studioArtifactInputDigests(state: StudioBindingState, artifactId: string): StudioInputDigests {
+ return artifactInputDigests(state, artifactId, true);
+}
+
+/** The v2 digest to record or admit for an artifact's declared inputs. */
+export function studioArtifactInputDigest(
+ state: StudioBindingState,
+ artifactId: string,
+): { ok: true; digest: string } | { ok: false; reasons: string[] } {
+ const computed = artifactInputDigests(state, artifactId, false);
+ return computed.ok ? { ok: true, digest: computed.digest } : computed;
 }
 
 /** Whether any of the artifact's declared graph inputs applies in this production's medium. A type with none has no input digest and no currency. */
@@ -810,15 +881,65 @@ export function studioArtifactCurrency(
   // A digest stored on a revision of such a type (an agent proposal accepted before accepts stopped recording one) is not a recorded input: it has nothing to be compared with.
   return { artifactId, current: false, recorded: null, recomputed: null, reasons: ["the type has no graph inputs, so currency is not reported"] };
  }
- const computed = studioArtifactInputDigest(state, artifactId);
+ const computed = studioArtifactInputDigests(state, artifactId);
  // A take a lip sync made is recorded under its graph inputs and the two files it joined; read as the make reads them, from what is current now.
  const joined = snapshot?.joined === undefined || !computed.ok ? null : studioJoinedCurrentDigest(state, computed.digest, snapshot.joined);
  const recomputed = joined === null ? (computed.ok ? computed.digest : null) : joined.digest;
+ let legacy = computed.ok ? computed.legacyDigest : null;
+ // Main did not bind stills to sketches. Keep its stills only while the current sketch still has main's input identity.
+ if (legacy !== null && recorded === legacy && found.type === "shot-still") {
+  const studyId = `board-study/${found.params.shotId}`;
+  const study = state.artifacts.get(studyId);
+  if (study?.type !== "board-study") legacy = null;
+  else {
+   const studyInputs = artifactInputDigests(state, studyId, true);
+   if (!studyInputs.ok || studyInputs.legacyDigest === null || study.inputDigest !== studyInputs.legacyDigest) legacy = null;
+  }
+ }
+ if (legacy !== null && snapshot?.joined !== undefined) legacy = studioJoinedCurrentDigest(state, legacy, snapshot.joined).digest;
+ const current = snapshot !== undefined && computed.ok && recorded !== null && (recorded === recomputed || recorded === legacy);
  const reasons: string[] = [];
  if (snapshot === undefined) reasons.push("no current revision");
  if (!computed.ok) reasons.push(...computed.reasons);
  else if (snapshot !== undefined && recorded === null) reasons.push("no recorded input digest");
- else if (recorded !== null && recorded !== recomputed) reasons.push(joined?.reason ?? "recorded input digest differs from the current inputs");
- const current = snapshot !== undefined && computed.ok && recorded !== null && recorded === recomputed;
+ else if (recorded !== null && !current) reasons.push(joined?.reason ?? "recorded input digest differs from the current inputs");
  return { artifactId, current, recorded, recomputed, reasons };
+}
+
+export type StudioApprovedShotStudy =
+ | { readonly ok: true; readonly study: ArtifactRef }
+ | { readonly ok: false; readonly reason: "board_unapproved" | "sketch_missing" | "sketch_stale" | "sketch_retired" | "sketch_text_only" | "sketch_wrong_shot" };
+
+/** The current board's human greenlight authorizes only the exact indexed study of this shot. */
+export function studioApprovedShotStudy(view: Pick<StudioProductionView, "state" | "review" | "evaluation">, shotId: string): StudioApprovedShotStudy {
+ const { state, review, evaluation } = view;
+ const board = state.artifacts.get("board");
+ const index = board?.boardIndex;
+ if (board === undefined || index === undefined || studioDigest(index) !== board.digest) return { ok: false, reason: "sketch_missing" };
+ const entries = index.entries.filter((entry) => entry.shotId === shotId);
+ if (entries.length !== 1) return { ok: false, reason: "sketch_missing" };
+ const entry = entries[0]!;
+ if (entry.textOnly) return { ok: false, reason: "sketch_text_only" };
+ if (entry.study === null) return { ok: false, reason: "sketch_missing" };
+ const study = entry.study;
+ if (study.artifactId !== `board-study/${shotId}`) return { ok: false, reason: "sketch_wrong_shot" };
+ if (index.retiredStudies.some((item) => item.study.artifactId === study.artifactId && item.study.revision === study.revision && item.study.digest === study.digest)) return { ok: false, reason: "sketch_retired" };
+ const current = state.artifacts.get(study.artifactId);
+ if (current === undefined) return { ok: false, reason: "sketch_missing" };
+ if (current.type !== "board-study" || current.revision !== study.revision || current.digest !== study.digest || !studioArtifactCurrency(state, study.artifactId).current) return { ok: false, reason: "sketch_stale" };
+ if (!studioArtifactCurrency(state, "board").current) return { ok: false, reason: "board_unapproved" };
+ const intent = evaluation?.graph.stations.flatMap((station) => station.units).find((unit) => unit.id === INTENT_UNIT.id);
+ if (intent?.gates.find((gate) => gate.id === "greenlight")?.status !== "passed") return { ok: false, reason: "board_unapproved" };
+ const number = review.head?.current[studioSubjectKey("board", { kind: "production" })];
+ const currentReview = review.versions.find((item) => item.version.version === number && item.version.stage === "board" && item.version.subject.kind === "production");
+ const binding = studioRecordedDecisionBinding(state, "board", { kind: "production" });
+ if (currentReview === undefined || !binding.ok) return { ok: false, reason: "board_unapproved" };
+ const latest = new Map<string, typeof currentReview.decisions[number]>();
+ for (const decision of currentReview.decisions) {
+  if (decision.actor.kind !== "person" || decision.subject.kind !== "production" || decision.stage !== "board" || decision.decision === undefined) continue;
+  const prior = latest.get(decision.actor.accountId);
+  if (prior === undefined || prior.committedSequence < decision.committedSequence) latest.set(decision.actor.accountId, decision);
+ }
+ if (![...latest.values()].some((decision) => decision.decision === "approve" && HUMAN_CURRENCY_KEYS.every((key) => decision.digests[key] === binding.binding[key]))) return { ok: false, reason: "board_unapproved" };
+ return { ok: true, study: { artifactId: study.artifactId, revision: study.revision, digest: study.digest } };
 }

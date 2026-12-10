@@ -4,12 +4,14 @@
  * publishing it is this request's (the technique's own note). The new take is checked and judged like any other: nothing here accepts it.
  */
 import { randomBytes } from "node:crypto";
+import type { ArtifactRef } from "../../../../core/src/studio/common.ts";
 import { hostedProductionPath, StateConflict, type StateDatabase } from "../production-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "./artifact-store.ts";
-import { studioArtifactPointerPath, studioDigest, type StudioArtifactSnapshot, type StudioRuntime } from "./contract.ts";
+import { studioArtifactPointerPath, studioDigest, type StudioArtifactSnapshot, type StudioBindingState, type StudioRuntime } from "./contract.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
-import type { StudioAddress } from "./controller-core.ts";
+import { sameStudioCommitFence, studioCommitFence, studioCommitFenceReviewLast, type StudioAddress } from "./controller-core.ts";
 import { graphStateOf } from "./evaluation.ts";
+import { readStudioProductionView } from "./controller.ts";
 import { studioArtifactInputDigest } from "./graph.ts";
 import type { StudioProductionRead } from "./production-read.ts";
 import { takeNumberOf } from "./production-stage-support.ts";
@@ -22,6 +24,7 @@ export type StudioLoopResult =
   | { readonly kind: "lost" };
 
 class StudioLoopClaimLost extends Error {}
+class StudioLoopInputsMoved extends Error {}
 
 /** The guarantee an agent's request names when the shot has to loop. */
 export const STUDIO_LOOP_GUARANTEE = "loop-seamless";
@@ -105,6 +108,22 @@ export async function releaseStudioLoopClaim(rt: StudioRuntime, address: StudioA
   });
 }
 
+function approvedLoopStill(state: StudioBindingState, shotId: string): ArtifactRef | null {
+  const approved = state.qualified?.get("approved")?.get(`shot/${shotId}`);
+  if (approved === undefined || "unavailable" in approved || !approved.artifactId.startsWith(`shot-still/${shotId}/`)) return null;
+  const still = state.artifacts.get(approved.artifactId);
+  if (still === undefined || still.type !== "shot-still" || still.digest !== approved.digest) return null;
+  return { artifactId: still.artifactId, revision: still.revision, digest: still.digest };
+}
+
+async function currentLoopInputs(rt: StudioRuntime, address: StudioAddress, artifactId: string, shotId: string, digest: string, still: ArtifactRef) {
+  const fence = await studioCommitFence(rt.db, address);
+  const view = await readStudioProductionView(rt.db, address, rt.release ?? null);
+  const binding = studioArtifactInputDigest(graphStateOf(view.state), artifactId);
+  if (!sameStudioCommitFence(fence, await studioCommitFenceReviewLast(rt.db, address))) throw new StateConflict("The loop's inputs moved while they were read.");
+  return { fence, matches: binding.ok && binding.digest === digest && studioDigest(approvedLoopStill(view.state, shotId)) === studioDigest(still) };
+}
+
 /**
  * Makes the loop of a shot's current take and publishes it as the next take. Refuses, writing nothing, when the seam jumps. The loop's
  * media is the technique's output, owned and granted by the render port that made it, and the write holds the take it was made from.
@@ -117,13 +136,28 @@ export async function publishStudioLoop(rt: StudioRuntime, address: StudioAddres
   const n = take === undefined ? null : takeNumberOf(take.artifactId);
   if (take === undefined || n === null) return { kind: "refused", line: "The shot has no current take to loop." };
   const takeRef = { artifactId: take.artifactId, revision: take.revision, digest: take.digest };
-  const runId = `run_${randomBytes(16).toString("hex")}`;
-  const made = await makeStudioLoop(rt, address, shotId, takeRef, runId, epoch);
-  const seam = await measureStudioLoopSeam(rt, address, made, runId, epoch);
-  if (seam.measurement.status === "failed") return { kind: "refused", line: STUDIO_LOOP_SEAM_JUMPS };
+  const approvedStill = approvedLoopStill(read.view.state, shotId);
+  if (approvedStill === null) return { kind: "refused", line: "The shot has no approved still to loop." };
   const artifactId = `take/${shotId}/${n + 1}`;
   const bound = studioArtifactInputDigest(graphStateOf(read.view.state), artifactId);
   if (!bound.ok) return { kind: "refused", line: `The loop's inputs are unavailable: ${bound.reasons.join("; ")}` };
+  const runId = `run_${randomBytes(16).toString("hex")}`;
+  let made;
+  let seam;
+  try {
+    made = await makeStudioLoop(rt, address, shotId, takeRef, runId, epoch);
+    seam = await measureStudioLoopSeam(rt, address, made, runId, epoch);
+  } catch (error) {
+    if (!(error instanceof StateConflict)) throw error;
+    const currentClaim = await readStudioLoopAnswer(rt.db, address, claim.key.candidateId, claim.key.shotId, claim.key.take.digest);
+    if (currentClaim === null || currentClaim.outcome !== "claimed" || currentClaim.owner !== claim.owner) return { kind: "lost" };
+    if (!(await currentLoopInputs(rt, address, artifactId, shotId, bound.digest, approvedStill)).matches) return { kind: "refused", line: "The loop's inputs changed while it was made." };
+    throw error;
+  }
+  if (seam.measurement.status === "failed") return { kind: "refused", line: STUDIO_LOOP_SEAM_JUMPS };
+  const latest = await currentLoopInputs(rt, address, artifactId, shotId, bound.digest, approvedStill);
+  if (!latest.matches) return { kind: "refused", line: "The loop's inputs changed while it was made." };
+  const fence = latest.fence;
   const current = await readStudioArtifact(rt.db, { ...address, artifactId });
   if (current !== null) return { kind: "refused", line: `${artifactId} is already made.` };
   try {
@@ -134,12 +168,23 @@ export async function publishStudioLoop(rt: StudioRuntime, address: StudioAddres
       // The publication is fenced by the claim, in the same transaction as the take: a worker whose claim was taken over writes no take.
       const stored = await tx.get<StudioLoopAnswer>(studioLoopAnswerPath(address, claim.key.candidateId, claim.key.shotId, claim.key.take.digest));
       if (stored === null || stored.outcome !== "claimed" || stored.owner !== claim.owner) throw new StudioLoopClaimLost("the claim on this loop is no longer this worker's");
+      if (!sameStudioCommitFence(fence, await studioCommitFence(tx, address))) throw new StudioLoopInputsMoved();
       const pointer = await tx.get<{ revision: number; digest: string }>(studioArtifactPointerPath(address.accountId, address.productionId, take.artifactId));
       if (pointer?.revision !== take.revision || pointer.digest !== take.digest) throw new StateConflict("The take moved while the loop was made.");
       return null;
     });
   } catch (error) {
     if (error instanceof StudioLoopClaimLost) return { kind: "lost" };
+    if (error instanceof StudioLoopInputsMoved) {
+      const currentClaim = await readStudioLoopAnswer(rt.db, address, claim.key.candidateId, claim.key.shotId, claim.key.take.digest);
+      if (currentClaim === null || currentClaim.outcome !== "claimed" || currentClaim.owner !== claim.owner) return { kind: "lost" };
+      const retryFence = await studioCommitFence(rt.db, address);
+      const retryView = await readStudioProductionView(rt.db, address, rt.release ?? null);
+      const retryBinding = studioArtifactInputDigest(graphStateOf(retryView.state), artifactId);
+      if (!sameStudioCommitFence(retryFence, await studioCommitFenceReviewLast(rt.db, address))) throw new StateConflict("The loop's inputs moved while they were read.");
+      if (!retryBinding.ok || retryBinding.digest !== bound.digest || studioDigest(approvedLoopStill(retryView.state, shotId)) !== studioDigest(approvedStill)) return { kind: "refused", line: "The loop's inputs changed while it was made." };
+      throw new StateConflict("The loop's publication fence moved.");
+    }
     throw error;
   }
   return { kind: "published", artifactId };

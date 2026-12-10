@@ -7,6 +7,7 @@ import { appendOperationLedgerEntry, readOperationLedger } from "../../src/hoste
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, hostedOperationPath, operationTransportDigest, OperationRepository, type OperationAuthority, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { hostedActionPath, hostedProductionPath, ProductionRepository, type Action, type Lease } from "../../src/hosted/production-state.ts";
 import { agentExecutorPath, agentWorkPath } from "../../src/hosted/studio/agent-records.ts";
+import { studioAgentWorkId } from "../../src/hosted/studio/agent-work-id.ts";
 import { studioDigest } from "../../src/hosted/studio/contract.ts";
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
 import { readStudioResumeView, resumeStudioProduction } from "../../src/hosted/studio/production-resume.ts";
@@ -95,8 +96,9 @@ function snapshot(db: MemoryStateDatabase): unknown {
 async function seedOwnerRetry(db: MemoryStateDatabase, action: Action, selected: "assistant" | "studio", current: "assistant" | "studio", currentRevision: number) {
  const binding = { id: "gate-binding" };
  const inputBindingDigest = studioDigest({ actionId: action.id, binding });
- const previous = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: address.productionId, kind: "read", state: "superseded", executor: null, lease: null, authorizedEpoch: null, subject: { kind: "gate", actionId: action.id }, inputBindingDigest });
- const workId = `work_${"2".repeat(64)}`;
+ const initial = studioAgentWorkRecordSchema.parse({ ...workFixture, productionId: address.productionId, kind: "read", state: "superseded", executor: null, lease: null, authorizedEpoch: null, subject: { kind: "gate", actionId: action.id }, inputBindingDigest });
+ const previous = { ...initial, workId: studioAgentWorkId(address.productionId, initial.stageId, initial.kind, initial.role, inputBindingDigest, initial.attempt) };
+ const workId = studioAgentWorkId(address.productionId, previous.stageId, previous.kind, previous.role, inputBindingDigest, previous.attempt + 1);
  const againId = `again_${"a".repeat(32)}`;
  const work = studioAgentWorkRecordSchema.parse({ ...previous, workId, attempt: previous.attempt + 1, authorizedEpoch: holdId, state: "running", executor: "studio", lease: { owner: "worker", claimId: "claim", epoch: 2, expiresAtMs: 100_000, workEpoch: holdId }, startedBy: { kind: "make_again", stageId: previous.stageId, id: againId, at, person: actor } });
  const { releaseHoldId: _releaseHoldId, studioRendererSource: _source, ...base } = action;

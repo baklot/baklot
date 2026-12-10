@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "id": "product-photo",
+  "name": "Product photo",
+  "sentence": "Place a supplied product photo in the still.",
+  "fixed": false,
+  "form": "modifier",
+  "modifies": "still",
+  "phase": {
+    "stage": "sources",
+    "rank": 5
+  },
+  "data": {
+    "kind": "contract",
+    "pointers": [
+      "/clientPhoto"
+    ]
+  },
+  "binds": [],
+  "makes": null,
+  "ask": null,
+  "work": [],
+  "requires": {
+    "sources": [
+      "generated",
+      "composite",
+      "ui_capture",
+      "source_excerpt"
+    ],
+    "elements": [],
+    "capabilities": [],
+    "asks": []
+  },
+  "checks": [],
+  "approval": {
+    "rides": "shot-plan",
+    "line": "Accepted with the Shot list."
+  },
+  "pick": {
+    "when": [],
+    "never": []
+  },
+  "licence": {
+    "tools": [],
+    "models": "none"
+  },
+  "status": "blocked",
+  "blockedBy": [
+    {
+      "kind": "implementation",
+      "ref": "product-photo",
+      "line": "Product photo compositing is not available yet."
+    }
+  ]
+}

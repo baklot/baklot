@@ -1,6 +1,20 @@
-import type { Action, StateDatabase, StateTransaction } from "./production-state.ts";
+import { assertOutstandingActionDocumentId, OUTSTANDING_ACTION_STATUSES, outstandingActionCollectionPath, type Action, type StateDatabase, type StateTransaction } from "./production-state.ts";
 import { assertOutsideStateTransaction, runStateTransactionBody } from "./state-transaction-guard.ts";
 import { assertFirestoreDocumentPath } from "./firestore-path.ts";
+
+function outstandingActions(documents: ReadonlyMap<string, unknown>, accountKey: string, productionId?: string): Action[] {
+  const prefix = `${outstandingActionCollectionPath(accountKey, productionId)}/`;
+  const actions: Action[] = [];
+  for (const [path, value] of documents) {
+    if (!path.startsWith(prefix) || path.indexOf("/", prefix.length) !== -1 || value === null || typeof value !== "object") continue;
+    const action = value as Action;
+    if (OUTSTANDING_ACTION_STATUSES.some((status) => action.status === status) && (productionId === undefined || action.productionId === productionId)) {
+      assertOutstandingActionDocumentId(path.slice(prefix.length), action);
+      actions.push(structuredClone(action));
+    }
+  }
+  return actions;
+}
 
 /** Local test adapter only. Share one instance between clients to model durable state. */
 export class MemoryStateDatabase implements StateDatabase {
@@ -33,6 +47,11 @@ export class MemoryStateDatabase implements StateDatabase {
           assertFirestoreDocumentPath(path);
           return documents.has(path) ? structuredClone(documents.get(path)) as V : null;
         },
+        queryOutstandingActions: async (accountKey, productionId) => {
+          if (wrote) throw new Error("Firestore transactions require all reads before writes");
+          if (productionId === undefined) throw new Error("invalid production id");
+          return outstandingActions(documents, accountKey, productionId);
+        },
         create: <V>(path: string, value: V): void => {
           assertFirestoreDocumentPath(path);
           wrote = true;
@@ -55,10 +74,6 @@ export class MemoryStateDatabase implements StateDatabase {
   async listActions(accountKey: string, productionId?: string): Promise<Action[]> {
     assertOutsideStateTransaction();
     await this.queue;
-    const prefix = `hostedAccounts/${accountKey}/actions/`;
-    return [...this.documents.entries()]
-      .filter(([path]) => path.startsWith(prefix))
-      .map(([, value]) => structuredClone(value) as Action)
-      .filter((action) => (action.status === "pending" || action.status === "running") && (productionId === undefined || action.productionId === productionId));
+    return outstandingActions(this.documents, accountKey, productionId);
   }
 }

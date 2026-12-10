@@ -3,13 +3,36 @@ FROM oven/bun:1.4.4-slim@sha256:1846adf22496bd711036aae8be147e57bdebbaea2e5264e3
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates=20250419+deb13u1 curl=8.14.1-2+deb13u7 \
     python3=3.13.5-1 python3.13=3.13.5-2+deb13u5 && rm -rf /var/lib/apt/lists/*
-# --retry-all-errors: plain --retry does not retry a connection that is cut mid-download (curl 56, an SSL EOF from mirror.blender.org failed a studio-image build); the SHA-256 below still decides what is accepted.
-RUN curl -fL --retry 5 --retry-delay 5 --retry-all-errors -o /tmp/blender.tar.xz https://mirror.blender.org/release/Blender5.2/blender-5.2.4-linux-x64.tar.xz \
-    && echo '2fd14c50987426897ba60237ee996edf2b4151f4b1a72a460ca20be58c1d2d86  /tmp/blender.tar.xz' | sha256sum -c - \
-    && mkdir -p /opt/blender \
-    && python3 -c 'import tarfile; t=tarfile.open("/tmp/blender.tar.xz", "r:xz"); members=t.getmembers(); root=members[0].name.split("/")[0]; t.extractall("/tmp/blender-extract", filter="data")' \
-    && mv /tmp/blender-extract/blender-5.2.4-linux-x64/* /opt/blender/ \
-    && rm -rf /tmp/blender.tar.xz /tmp/blender-extract
+# Resume interrupted transfers, falling back to the official mirror only on a primary HTTP 403.
+RUN set -eu; \
+    archive="${TMPDIR:-/tmp}/blender.tar.xz"; \
+    : > "$archive"; \
+    primary='https://download.blender.org/release/Blender5.2/blender-5.2.4-linux-x64.tar.xz'; \
+    mirror='https://mirror.blender.org/release/Blender5.2/blender-5.2.4-linux-x64.tar.xz'; \
+    for url in "$primary" "$mirror"; do \
+      for attempt in 1 2 3 4 5 6; do \
+        if response="$(curl -fL --continue-at - -o "$archive" --write-out '%{http_code}' "$url")"; then \
+          break 2; \
+        else \
+          status=$?; \
+        fi; \
+        if [ "$url" = "$primary" ] && [ "$status" -eq 22 ] && [ "$response" = 403 ]; then \
+          echo 'Primary Blender download returned HTTP 403; switching to the official mirror.'; \
+          : > "$archive"; \
+          break; \
+        fi; \
+        if [ "$attempt" -eq 6 ]; then \
+          exit "$status"; \
+        fi; \
+        echo "Blender download failed (curl $status); resuming from $(wc -c < "$archive") bytes."; \
+        sleep 5; \
+      done; \
+    done; \
+    printf '%s  %s\n' '2fd14c50987426897ba60237ee996edf2b4151f4b1a72a460ca20be58c1d2d86' "$archive" | sha256sum -c -; \
+    mkdir -p /opt/blender; \
+    python3 -c 'import sys,tarfile; t=tarfile.open(sys.argv[1], "r:xz"); members=t.getmembers(); root=members[0].name.split("/")[0]; t.extractall("/tmp/blender-extract", filter="data")' "$archive"; \
+    mv /tmp/blender-extract/blender-5.2.4-linux-x64/* /opt/blender/; \
+    rm -rf "$archive" /tmp/blender-extract
 
 FROM oven/bun:1.4.4-slim@sha256:1846adf22496bd711036aae8be147e57bdebbaea2e5264e3e0b5af1db187d9a4 AS dependencies
 ARG PACK_DIR=packs/starter

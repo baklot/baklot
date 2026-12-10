@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/shot-element-params/floor-plan.schema.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["subjects", "camera", "axis", "crossesLine"],
+  "properties": {
+    "subjects": { "type": "array", "maxItems": 6, "items": { "type": "object", "additionalProperties": false, "required": ["id", "label", "at"], "properties": { "id": { "$ref": "#/$defs/id" }, "label": { "type": "string", "minLength": 1 }, "at": { "$ref": "#/$defs/point" }, "path": { "type": "array", "items": { "type": "object", "additionalProperties": false, "required": ["atFrame", "to"], "properties": { "atFrame": { "type": "integer", "minimum": 0 }, "to": { "$ref": "#/$defs/point" } } } } } } },
+    "camera": { "type": "object", "additionalProperties": false, "required": ["at"], "properties": { "at": { "$ref": "#/$defs/point" }, "to": { "$ref": "#/$defs/point" } } },
+    "axis": { "anyOf": [{ "type": "null" }, { "type": "object", "additionalProperties": false, "required": ["a", "b", "side"], "properties": { "a": { "$ref": "#/$defs/id" }, "b": { "$ref": "#/$defs/id" }, "side": { "enum": ["left", "right"] } } }] },
+    "crossesLine": { "type": "boolean" }
+  },
+  "$defs": { "id": { "type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$" }, "point": { "type": "array", "prefixItems": [{ "type": "number" }, { "type": "number" }], "items": false, "minItems": 2, "maxItems": 2 } }
+}

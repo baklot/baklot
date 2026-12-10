@@ -1,5 +1,6 @@
 import type { CreativeStation } from "../../../../core/src/studio/common.ts";
 import { studioAnchorShot } from "./anchors.ts";
+import { studioDigest } from "./contract.ts";
 import type { StudioRuntime } from "./contract.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { assertStageNotesCanSendBack, noteStates, readStageBinding, readStageNotes, readStageNoteSends, StudioStageCallRefused, type StudioNoteSend } from "./stage-calls.ts";
@@ -13,6 +14,8 @@ import { loadStudioStageRegistry } from "./stage-registry.ts";
 export interface StudioSentFeedback {
   readonly id: string;
   readonly at: string;
+  /** Stable across the preview and the signed decision; binds precisely the notes sent for this shot. */
+  readonly contentDigest: string;
   readonly bodies: readonly string[];
 }
 
@@ -29,7 +32,12 @@ export async function sentFeedback(rt: StudioRuntime, address: StudioAddress, st
       if (send.kind === "stage_call") return send.noteIds.includes(note.id);
       return Date.parse(note.createdAt) < Date.parse(send.at) && (previous === undefined || Date.parse(note.createdAt) >= Date.parse(previous.at)) && (send.shotId == null || send.shotId === shotId);
     });
-    if (matches.length > 0) return { id: send.kind === "stage_call" ? send.callId : send.decisionId, at: send.at, bodies: matches.map(({ note }) => note.body) };
+    if (matches.length > 0) return {
+      id: send.kind === "stage_call" ? send.callId : send.decisionId,
+      at: send.at,
+      contentDigest: studioDigest(matches.map(({ note }) => ({ id: note.id, anchor: note.anchor, body: note.body }))),
+      bodies: matches.map(({ note }) => note.body),
+    };
   }
   return null;
 }

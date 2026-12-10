@@ -13,7 +13,7 @@
  * Pure engine code: it reads no file and imports no provider, gate or assembly package. The registry, the release and the
  * instrument predicates come in through the runtime or the generated release value.
  */
-import type { ControlMedium, CreativeStation, EngineGate, UnitKind } from "../../../../core/src/studio/common.ts";
+import { creativeStationSchema, type ControlMedium, type CreativeStation, type EngineGate, type UnitKind } from "../../../../core/src/studio/common.ts";
 import type { IsProvenPredicate } from "../../../../core/src/measurability.ts";
 import type { CatalogEntry } from "../../../../core/src/provider-catalog-entry.ts";
 import type { StudioGateRelease } from "../../../../core/src/studio/gate-release.ts";
@@ -62,7 +62,7 @@ import { parseStudioSelector, resolveStudioSelector, studioArtifactCurrency, stu
 import { studioCandidate, type StudioEvaluation } from "./evaluation.ts";
 import { studioStageRequiresRenderedGateInputs } from "./rendered-gate-inputs.ts";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentDeps, type StudioInstrumentRegistry } from "./instruments/index.ts";
-import type { StudioMediaSubjects, StudioMeasurePort, StudioMeasureScope } from "./instruments/media/port.ts";
+import { executeStudioMediaOperation, expandStudioMediaOperation, type StudioMediaSubjects, type StudioMeasurePort, type StudioMeasureScope } from "./instruments/media/port.ts";
 import type { EditJudge } from "./edit-judge.ts";
 import type { StudioGenerationClaim } from "./generation-claim.ts";
 import { loadStudioCheckCalls, studioAuthorityDecides, studioAuthorityUnarmed, studioCheckArming, studioCheckStanding, studioEmptyMeansNotApplicable, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks } from "./control-standing.ts";
@@ -70,6 +70,10 @@ import { readStudioProduction } from "./production.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { studioDrainAllowsFinish } from "./hold-writer-cutover.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, studioReleaseScope, StudioWorkStopped, type StudioResumeGate } from "./resume-hold.ts";
+import { assertStudioShotAcceptanceOrigin } from "./call-budget.ts";
+import type { StudioResumeShotAcceptance } from "./resume-hold.ts";
+import { studioShotAcceptedWorkIdentity, type StudioShotAcceptedWorkSlot } from "./shot-acceptance.ts";
+import { studioActionSetRecorder, studioActionSetsHold, type StudioActionSetFact } from "./action-fence.ts";
 import type { StudioReplayScope } from "./after-act.ts";
 import { StudioSendCutoff, withStudioSendCutoff } from "./send-cutoff.ts";
 
@@ -98,6 +102,8 @@ export interface StudioAdvanceRuntime {
  readonly release?: StudioGateRelease | undefined;
  /** Free media measurements use the process's port; the engine never imports a worker. */
  readonly measure?: StudioMeasurePort | undefined;
+ /** Original accepted Shot list journal authority, supplied by the production continuation. */
+ readonly shotAcceptance?: StudioResumeShotAcceptance | undefined;
  /** Assembly's build as the judge of a cut's edit validity (the engine never imports assembly). Absent: the cut's edit validity holds. */
  readonly editJudge?: EditJudge | undefined;
  /** Verified finished-render evidence supplied by the editorial job for this gate invocation. */
@@ -160,6 +166,7 @@ interface Resolved {
  readonly release: StudioGateRelease;
  readonly deps: StudioInstrumentDeps;
  readonly measure?: StudioMeasurePort | undefined;
+ readonly shotAcceptance?: StudioResumeShotAcceptance | undefined;
  readonly editorialEvidence?: StudioBindingState["editorialEvidence"];
  readonly editorialEvidenceFor?: ((state: StudioBindingState) => Promise<StudioBindingState["editorialEvidence"]>) | undefined;
  readonly clock: () => number;
@@ -202,6 +209,7 @@ function resolve(runtime: StudioAdvanceRuntime): Resolved {
   release: runtime.release ?? STUDIO_GATE_RELEASE(),
   deps: { isProven: runtime.isProven, catalog, editJudge: runtime.editJudge },
   measure: runtime.measure,
+  shotAcceptance: runtime.shotAcceptance,
   editorialEvidence: runtime.editorialEvidence,
   editorialEvidenceFor: runtime.editorialEvidenceFor,
   clock: runtime.clock ?? Date.now,
@@ -432,6 +440,12 @@ async function outstandingGateActions(loop: Loop): Promise<Action[]> {
 async function reviewedGate(loop: Loop, action: Action): Promise<boolean> {
  const release = loop.scope?.release ?? (loop.holdNewGates ? await readStudioReviewedRelease(loop.db, loop.address, loop.epoch) : null);
  if (release === null) return false;
+ const shot = loop.rt.shotAcceptance;
+ const gate = payloadOf(action, loop.address.productionId);
+ if (shot !== undefined && gate?.authority === "instrument" && gate.cost === "judged" && studioDigest(gate.shotAcceptance ?? null) === studioDigest(shot)) {
+  await assertStudioShotAcceptanceOrigin(loop.db, loop.address, shot, loop.epoch);
+  return true;
+ }
  if (release.instrumentGates.some((item) => item.actionId === action.id && item.fingerprint === action.fingerprint)) return true;
  if (release.approvalReads?.some((item) => item.actionId === action.id && item.fingerprint === action.fingerprint)) return true;
  const payload = payloadOf(action, loop.address.productionId);
@@ -468,12 +482,20 @@ async function gateNeedsReview(loop: Loop, action: Action): Promise<boolean> {
  * Claim-time lease epochs cannot authorize an older action. This is the one rule for whether a gate may be claimed: the loop claims by it,
  * and the production driver waits only for a gate it allows, so a gate a Resume left held (the release does not name it) is never waited for.
  */
-export async function gateAuthorized(reader: Pick<StateTransaction, "get">, address: StudioAddress, action: Action, epoch: string | null, scope?: StudioReplayScope, reviewed?: StudioResumeGate): Promise<boolean> {
+export async function gateAuthorized(reader: Pick<StateTransaction, "get">, address: StudioAddress, action: Action, epoch: string | null, scope?: StudioReplayScope, reviewed?: StudioResumeGate, shotAcceptance?: StudioResumeShotAcceptance): Promise<boolean> {
  await assertStudioWorkActive(reader, address, epoch);
  if (scope !== undefined) {
   const { assertStudioReplayScope } = await import("./after-act.ts");
   await assertStudioReplayScope(reader, address, epoch, scope);
  }
+ const shotPayload = payloadOf(action, address.productionId);
+ if (shotAcceptance !== undefined && shotPayload?.authority === "instrument" && shotPayload.cost === "judged"
+  && studioDigest(shotPayload.shotAcceptance ?? null) === studioDigest(shotAcceptance)) {
+  const accepted = await assertStudioShotAcceptanceOrigin(reader, address, shotAcceptance, epoch);
+  return accepted.slots?.some((slot) => slot.kind === "gate_instrument" && slot.unitId === shotPayload.unitId
+   && slot.unitKind === shotPayload.unitKind && slot.gate === shotPayload.gate && slot.bindingDigest === studioDigest(shotPayload.binding)) === true;
+ }
+ if (shotPayload?.shotAcceptance !== undefined) return false;
  const origin = studioReleaseScope(action, epoch);
  if (epoch === null) return scope === undefined && reviewed === undefined && origin === null;
  const release = await readStudioReviewedRelease(reader, address, epoch);
@@ -580,7 +602,7 @@ async function claimAndRun(loop: Loop, action: Action, gate: string, authority: 
   if (loop.refresh === true && blockers.some((other) => other.status === "running" && other.expiresAtMs !== null && other.expiresAtMs > loop.rt.clock() - loop.rt.maxClockSkewMs)) loop.deferred = true;
   return false;
  }
- if (!await gateAuthorized(loop.db, loop.address, action, loop.epoch, loop.scope, wake?.reviewed)) return false;
+ if (!await gateAuthorized(loop.db, loop.address, action, loop.epoch, loop.scope, wake?.reviewed, loop.rt.shotAcceptance)) return false;
  const claimDb: StateDatabase = {
   get: loop.db.get.bind(loop.db),
   listActions: loop.db.listActions.bind(loop.db),
@@ -589,7 +611,7 @@ async function claimAndRun(loop: Loop, action: Action, gate: string, authority: 
    const currentPayload = current === null ? null : payloadOf(current, loop.address.productionId);
    const now = loop.rt.clock();
    if (current?.id !== action.id || current.fingerprint !== action.fingerprint || currentPayload?.gate !== gate
-    || currentPayload.authority !== authority || !await gateAuthorized(tx, loop.address, current, loop.epoch, loop.scope, wake?.reviewed)
+    || currentPayload.authority !== authority || !await gateAuthorized(tx, loop.address, current, loop.epoch, loop.scope, wake?.reviewed, loop.rt.shotAcceptance)
     || (loop.untilMs !== undefined && now >= loop.untilMs)
     || (wake !== undefined && (now >= wake.untilMs || (current.status !== "pending" && !(current.status === "running"
      && current.expiresAtMs !== null && current.expiresAtMs <= now - loop.rt.maxClockSkewMs))))) throw new StudioWakeDeferred();
@@ -678,17 +700,20 @@ async function replanIfBehind(loop: Loop): Promise<boolean> {
 
 /** Enqueues one intent gate action. A refusal is recorded as a wait, and the step returns null. */
 async function enqueueGate(loop: Loop, gate: string, authority: "instrument" | "agent", unit: StudioUnitRef = INTENT_UNIT, cost?: "free" | "judged"): Promise<Action | null> {
- if (loop.scope !== undefined && authority === "instrument" && cost === "judged") {
+ if (loop.scope !== undefined && authority === "instrument" && cost === "judged" && loop.rt.shotAcceptance === undefined) {
   loop.waiting.push({ step: `${gate} instrument`, reasons: ["model-judged checks require metered admission"] });
   return null;
  }
- const holdId = loop.scope?.release.holdId ?? (loop.holdNewGates ? loop.epoch : null);
  try {
+  const origin = authority === "instrument" && cost === "judged" ? loop.rt.shotAcceptance : undefined;
+  const accepted = origin === undefined ? null : await assertStudioShotAcceptanceOrigin(loop.db, loop.address, origin, loop.epoch);
+  const holdId = accepted === null ? loop.scope?.release.holdId ?? (loop.holdNewGates ? loop.epoch : null)
+   : accepted.authorizedEpoch === loop.epoch ? null : loop.scope?.release.holdId ?? loop.epoch;
   const enqueued = await enqueueStudioGateAction(
    loop.db,
    loop.address,
    { unit, gate: gate as EngineGate, authority, ...(cost === undefined ? {} : { cost }) },
-   { release: loop.rt.release, clock: loop.refresh === true ? () => refreshClock(loop) : loop.rt.clock, maxClockSkewMs: loop.rt.maxClockSkewMs, expectedEpoch: loop.epoch, ...(holdId === null ? {} : { releaseHoldId: holdId }) },
+   { release: loop.rt.release, clock: loop.refresh === true ? () => refreshClock(loop) : loop.rt.clock, maxClockSkewMs: loop.rt.maxClockSkewMs, expectedEpoch: loop.epoch, ...(holdId === null ? {} : { releaseHoldId: holdId }), ...(authority === "instrument" && cost === "judged" && loop.rt.shotAcceptance !== undefined ? { shotAcceptance: loop.rt.shotAcceptance } : {}) },
   );
   loop.actions.push({ actionId: enqueued.action.id, gate, authority, step: holdId === null ? "enqueued" : "held", result: null });
   return enqueued.action;
@@ -743,7 +768,7 @@ async function enqueueUnitInstrumentGate(loop: Loop, unit: StudioUnitRef, statio
   return false;
  }
  if (instrumentEvidenceOn(view, unit, gate, cost, bound.binding).length > 0) return false;
- if (loop.scope !== undefined && cost === "judged") {
+ if (loop.scope !== undefined && cost === "judged" && loop.rt.shotAcceptance === undefined) {
   loop.waiting.push({ step: `${waitLabel(unit, gate)} instrument`, reasons: ["model-judged checks require metered admission"] });
   return false;
  }
@@ -1240,6 +1265,118 @@ function formOf(state: StudioBindingState): string | null {
  return typeof form === "string" ? form : null;
 }
 
+export type StudioGateInstrumentQuote =
+ | { readonly hold: string }
+ | { readonly slots: readonly Extract<StudioShotAcceptedWorkSlot, { kind: "gate_instrument" }>[];
+     readonly evidence: readonly { readonly path: string; readonly digest: string }[];
+     readonly actionFacts: readonly StudioActionSetFact[];
+     revalidate(reader: StateTransaction): Promise<"holds" | "moved" | "unsupported"> };
+
+/** Quote complete judged groups without dispatching an instrument or contacting a provider. */
+export async function quoteStudioGateInstruments(
+ rt: StudioRuntime, address: StudioAddress, state: StudioBindingState, unit: StudioUnitRef,
+ required: readonly StudioEvidenceNode[], confirmed: StudioConfirmedChecks, catalog: readonly CatalogEntry[],
+): Promise<StudioGateInstrumentQuote> {
+ const quote = rt.measure?.quoteJudged;
+ if (quote === undefined) return { hold: "The judged request quote is unavailable." };
+ if (state.release === null) return { hold: "The judged gate release is unavailable." };
+ const release = state.release;
+ const actionRecorder = studioActionSetRecorder(address);
+ const observed = new Map<string, string>();
+ const remember = <T>(path: string, value: T | null): T | null => {
+  const digest = studioDigest(value), previous = observed.get(path);
+  if (previous !== undefined && previous !== digest) throw new StateConflict("judged quote moved");
+  observed.set(path, digest);
+  return value;
+ };
+ const db: StateDatabase = {
+  async get<T>(path: string) { return remember(path, await rt.db.get<T>(path)); },
+  async listActions(accountKey, productionId) {
+   if (accountKey !== hostedAccountKey(address.accountId) || productionId !== address.productionId) throw new StateConflict("judged quote scope changed");
+   await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+   const actions = await rt.db.listActions(accountKey, productionId);
+   actionRecorder.record(accountKey, productionId, actions);
+   for (const action of actions) {
+    if (action.productionId !== productionId || studioDigest(await db.get<Action>(hostedActionPath(address.accountId, action.id))) !== studioDigest(action)) throw new StateConflict("judged quote moved");
+   }
+   await db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
+   return actions;
+  },
+  transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => rt.db.transaction((tx) => body({
+   get: async <V>(path: string) => remember(path, await tx.get<V>(path)),
+   create() { throw new StateConflict("judged quote cannot write"); },
+   set() { throw new StateConflict("judged quote cannot write"); },
+   delete() { throw new StateConflict("judged quote cannot write"); },
+  })),
+ };
+ const slots: Extract<StudioShotAcceptedWorkSlot, { kind: "gate_instrument" }>[] = [];
+ const identities = new Set<string>();
+ try {
+  const actions = await db.listActions(hostedAccountKey(address.accountId), address.productionId);
+  for (const gate of new Set(required.map((node) => node.gate))) {
+   const nodes = nodesOfCost(state, unit, gate, "judged");
+   if (nodes.length === 0 || required.some((node) => node.gate === gate && !nodes.some((candidate) => studioDigest(candidate) === studioDigest(node)))) return { hold: "The judged gate group changed." };
+   if (actions.some((action) => { const payload = payloadOf(action, address.productionId); return payload?.unitId === unit.id && payload.gate === gate && payload.authority === "instrument" && payload.cost === "judged"; })) return { hold: "An existing judged gate needs subject-level evidence before acceptance." };
+   if (!requiredArtifactsCurrent(state, nodes)) return { hold: "A judged gate requires missing or stale inputs." };
+   const bound = studioGateBinding(state, unit, gate as EngineGate, "instrument", { cost: "judged", instruments: nodes.map((node) => node.instrument) });
+   if (!bound.ok) return { hold: "The judged gate binding is unavailable." };
+   const bindingDigest = studioDigest(bound.binding);
+   const ran = new Set<string>();
+   for (const node of nodes) {
+    const form = formOf(state);
+    if (form !== null && node.requiredFor !== undefined && !node.requiredFor.includes(form as StudioProductionForm)) continue;
+    if (ran.has(node.instrument)) continue;
+    ran.add(node.instrument);
+    const entry = STUDIO_INSTRUMENTS()[node.instrument];
+    if (entry?.kind !== "media") return { hold: "A judged gate instrument has no media expansion." };
+    const station = creativeStationSchema.safeParse(node.station);
+    if (!station.success) return { hold: "A judged gate has no requesting station." };
+    const subjects = entry.subject(state, unit);
+    if ("unavailable" in subjects) return { hold: subjects.unavailable };
+    if (subjects.subjects.length === 0) {
+     if (entry.emptyMeansNotApplicable === true) continue;
+     return { hold: "A judged gate has no required subject." };
+    }
+    for (const subject of subjects.subjects) {
+     const standing = studioCheckStanding({ node, medium: subject.medium, release, confirmed, judgeModel: null, catalog, judged: false });
+     const arming = studioCheckArming({ node, medium: subject.medium, release, confirmed, catalog });
+     if ("holds" in standing || arming?.judge == null) return { hold: "A judged gate is not armed." };
+     const checks = Object.keys(entry.labels).filter((check) => !entry.judged.includes(check) || (node.decides !== "never" && arming.checks.includes(check)));
+     const expanded = expandStudioMediaOperation(entry, subject, { checks, judge: arming.judge });
+     if (expanded === null) return { hold: "A judged instrument cannot expand its requests." };
+     for (const request of expanded) {
+      if (request.subject.medium !== subject.medium) return { hold: "A judged expansion changed its armed medium." };
+      if (request.judge === null) continue;
+      const price = await quote({ db, address, node, request });
+      if ("unavailable" in price) return { hold: price.unavailable };
+      if (price.armingDigest !== studioDigest(arming)) return { hold: "The judged gate confirmation changed." };
+      const maximumMicros = price.maxAdmissionMicros * 2;
+      if (!Number.isSafeInteger(maximumMicros) || maximumMicros <= 0) return { hold: "The judged request maximum is unbounded." };
+      const slot = { kind: "gate_instrument" as const, stageId: station.data, operationClass: "gate-instrument" as const, unitId: unit.id,
+       unitKind: unit.kind, gate: gate as EngineGate, instrument: node.instrument, medium: subject.medium, operation: request.operation,
+       checks: [request.checks[0]!, ...request.checks.slice(1)] as [string, ...string[]], bindingDigest, armingDigest: price.armingDigest, identityDigest: price.identityDigest, requestDigest: price.requestDigest,
+       preCall: true as const, attemptLimit: 2 as const, maxAdmissionMicros: price.maxAdmissionMicros, maximumMicros };
+      const identity = studioShotAcceptedWorkIdentity(slot);
+      if (identities.has(identity)) return { hold: "The judged gate repeats a request identity." };
+      identities.add(identity);
+      slots.push(slot);
+     }
+    }
+   }
+   if (!slots.some((slot) => slot.gate === gate)) return { hold: "The judged gate has no priced request." };
+  }
+  const evidence = [...observed].map(([path, digest]) => ({ path, digest })).sort((a, b) => a.path.localeCompare(b.path));
+  return { slots, evidence, actionFacts: actionRecorder.facts(), async revalidate(reader) {
+   const actionState = await studioActionSetsHold(reader, actionRecorder.facts());
+   if (actionState !== "holds") return actionState;
+   for (const item of evidence) if (studioDigest(await reader.get(item.path)) !== item.digest) return "moved";
+   // The quote already recorded every state read outside the transaction. Checking
+   // those reads here keeps artifact hydration and provider preparation outside it.
+   return "holds";
+  } };
+ } catch { return { hold: "The judged gate cannot be priced from the current inputs." }; }
+}
+
 /** Optional dependencies used while running a gate's instrument nodes. */
 export interface StudioInstrumentOutcomeOptions {
  readonly confirmed?: StudioConfirmedChecks;
@@ -1336,14 +1473,6 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
     parts.push([{ instrument: node.instrument, check: "release", medium, result: "held", reasons: [`${standing.holds}: ${node.instrument}`] }]);
     continue;
    }
-   const measure = options.measure;
-   if (measure === undefined) {
-    parts.push([{
-     instrument: node.instrument, check: "measure", medium, result: "held", reasons: ["measure_unavailable: the measurement port is not configured"],
-     ...(standing.decides === false ? { decides: false as const } : {})
-    }]);
-    continue;
-   }
    const arming = studioCheckArming({ node, medium, release, confirmed, catalog });
    if (node.decides === "required" && arming !== null && arming.judge === null
     && arming.checks.some((check) => entry.judged.includes(check))) {
@@ -1352,10 +1481,20 @@ export function instrumentOutcome(state: StudioBindingState, unitInput: UnitKind
    }
    const checks = Object.keys(entry.labels).filter((check) => !entry.judged.includes(check)
     || (node.decides !== "never" && arming?.judge != null && arming.checks.includes(check)));
+   // An unarmed optional judged check has no request. It is not an instrument failure.
+   if (checks.length === 0) continue;
+   const measure = options.measure;
+   if (measure === undefined) {
+    parts.push([{
+     instrument: node.instrument, check: "measure", medium, result: "held", reasons: ["measure_unavailable: the measurement port is not configured"],
+     ...(standing.decides === false ? { decides: false as const } : {})
+    }]);
+    continue;
+   }
    const judge = checks.some((check) => entry.judged.includes(check)) ? arming?.judge ?? null : null;
    const scope: StudioMeasureScope | undefined = options.scope === undefined ? undefined
     : { ...options.scope, node, step: studioDigest({ actionId, instrument: node.instrument, medium, files: subject.files.map((file) => file.digest), checks }) };
-   parts.push(Promise.resolve().then(() => entry.operation(subject, { measure, checks, judge, ...(scope === undefined ? {} : { scope }) })).then((measured): StudioInstrumentCheck[] => {
+   parts.push(Promise.resolve().then(() => executeStudioMediaOperation(entry, subject, { measure, checks, judge, ...(scope === undefined ? {} : { scope }) })).then((measured): StudioInstrumentCheck[] => {
     if ("unavailable" in measured) {
      return [{
       instrument: node.instrument, check: "measure", medium, result: "held", reasons: [measured.unavailable],
@@ -1437,7 +1576,7 @@ async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, 
  const action = await db.get<Action>(hostedActionPath(address.accountId, lease.actionId));
  const payload = action === null ? null : payloadOf(action, address.productionId);
  if (payload === null) throw new StudioControllerRefused("not a studio gate action", [`action ${lease.actionId} is not a studio gate action`]);
- if (action === null || !await gateAuthorized(db, address, action, expectedEpoch, scope, wake?.reviewed)) throw new StudioWakeDeferred();
+ if (action === null || !await gateAuthorized(db, address, action, expectedEpoch, scope, wake?.reviewed, rt.shotAcceptance)) throw new StudioWakeDeferred();
  if (wake !== undefined && (action?.id !== wake.reviewed.actionId || action.fingerprint !== wake.reviewed.fingerprint || payload.authority !== "instrument")) throw new StudioWakeDeferred();
  const unit = studioUnitOf(payload.unitId);
  if (unit === null) throw new StudioControllerRefused("unknown unit", [`action ${lease.actionId} names no studio unit`]);
@@ -1468,7 +1607,7 @@ async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, 
  } else if (payload.authority === "agent") {
   throw new StudioControllerRefused("the loop never runs an agent action", [`action ${lease.actionId} is a live agent action`]);
  } else {
-  if (!await gateAuthorized(db, address, action!, expectedEpoch, scope, wake?.reviewed)) throw new StudioWakeDeferred();
+  if (!await gateAuthorized(db, address, action!, expectedEpoch, scope, wake?.reviewed, rt.shotAcceptance)) throw new StudioWakeDeferred();
   const confirmed = knownCalls ?? await loadStudioCheckCalls(db, rt.release, rt.deps.catalog ?? []);
   // Finished-render evidence is read for the binding this claim runs, after it was claimed and found live, never earlier: an assembly that became runnable only in this call (the cut lock passed a moment ago) has no evidence from a scan that excluded it.
   const evidence = payload.gate === "assembly" ? rt.editorialEvidence ?? await rt.editorialEvidenceFor?.(state) : undefined;
@@ -1507,7 +1646,7 @@ async function runGate(db: StateDatabase, address: StudioAddress, lease: Lease, 
   ...((wake !== undefined || scope !== undefined || refresh !== undefined || (expectedEpoch !== null && action!.authorizedEpoch !== expectedEpoch)) ? { preservePlanOnFinish: true } : {}),
   within: async (tx) => {
    const current = await tx.get<Action>(hostedActionPath(address.accountId, lease.actionId));
-   if (current === null || current.fingerprint !== action!.fingerprint || !await gateAuthorized(tx, address, current, expectedEpoch, scope, wake?.reviewed)) throw new StudioWakeDeferred();
+   if (current === null || current.fingerprint !== action!.fingerprint || !await gateAuthorized(tx, address, current, expectedEpoch, scope, wake?.reviewed, rt.shotAcceptance)) throw new StudioWakeDeferred();
    // A service process refuses an ordinary moved-binding result, and releases its claim, when the drain record names another release's incarnation than its own: it is a stalled handler of an earlier release, and the new release measures that check itself.
    if (moved && refresh === undefined && rt.drainGuard === true && !await studioDrainAllowsFinish(tx, studioDigest(rt.release))) throw new StudioDrainRefused();
   },

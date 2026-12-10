@@ -196,7 +196,7 @@ describe("fixture F3: seedF3 writes exactly the listed records and replays", () 
       expect(await db.get(`providerCredentials/${hostedCredentialDocumentId(ACCOUNT, provider)}`)).toEqual({ schema: 1, state: "active", revision: 1 });
     }
     for (const mediaId of seeded.mediaIds) {
-      const digest = f3MediaDigest(mediaId);
+      const digest = (await readStudioArtifact(db, { ...ADDRESS, artifactId: mediaId }))!.pointer.digest;
       expect(await db.get(hostedArtifactPath(ACCOUNT, digest)), `${mediaId} is owned`).not.toBeNull();
       expect(await db.get(hostedArtifactProductionGrantPath(ACCOUNT, digest, PRODUCTION)), `${mediaId} is granted`).not.toBeNull();
     }

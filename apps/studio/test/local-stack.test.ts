@@ -30,6 +30,48 @@ describe("studio local stack", () => {
     }
   });
 
+  test("the fake Atlas scope stays on the explicitly enabled memory stack", async () => {
+    const db = new MemoryStateDatabase();
+    const fake = async () => { throw new Error("no provider request expected"); };
+    const wireFakes = [
+      { host: "api.atlascloud.ai", fetch: fake },
+      { host: "atlas-output.fake.invalid", fetch: fake },
+    ];
+    const proof: StudioRouteModule = [{
+      method: "GET", path: "/test/atlas-scope",
+      handle: (ctx) => {
+        const rt = studioRuntimeOf(ctx.deps);
+        return ctx.json(200, {
+          quote: rt.testOnlyShotJudgedQuote === true,
+          atlasVideoHeld: rt.shotRouteHold?.("atlasCloud", "shot-video", "kwaivgi/kling-v3.0-pro/image-to-video"),
+          kieVideoHeld: rt.shotRouteHold?.("kie", "shot-video", "kling-3.0/video"),
+        });
+      },
+    }];
+    const enabled = await startStudioLocalStack({
+      db, accounts: ["proof@example.test"], bundleDir: await BUNDLE, testOnlyAtlasProof: true,
+      wireFakes, providerIo: () => ({} as never), routes: [proof],
+    });
+    const normal = await startStudioLocalStack({ db, bundleDir: await BUNDLE, routes: [proof] });
+    try {
+      const read = async (port: number) => JSON.parse((await loopbackRequest(port, { method: "GET", path: "/test/atlas-scope" })).body);
+      expect(await read(enabled.port)).toEqual({ quote: true, atlasVideoHeld: false, kieVideoHeld: true });
+      expect(await read(normal.port)).toEqual({ quote: false, atlasVideoHeld: true, kieVideoHeld: true });
+      const nonMemory: StateDatabase = {
+        get: <T>(path: string) => db.get<T>(path),
+        listActions: (account, productionId) => db.listActions(account, productionId),
+        transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => db.transaction(body),
+      };
+      await expect(startStudioLocalStack({ db: nonMemory, accounts: ["proof@example.test"], testOnlyAtlasProof: true, wireFakes, providerIo: () => ({} as never) }))
+        .rejects.toThrow("in-memory store");
+      await expect(startStudioLocalStack({ db, accounts: ["proof@example.test"], testOnlyAtlasProof: true, wireFakes: wireFakes.slice(0, 1), providerIo: () => ({} as never) }))
+        .rejects.toThrow("both fake Atlas hosts");
+    } finally {
+      await enabled.close();
+      await normal.close();
+    }
+  });
+
   test("a scoped test release is local to one in-memory stack and restores the shipped default", async () => {
     const db = new MemoryStateDatabase();
     const release = f3Release();

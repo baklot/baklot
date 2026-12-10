@@ -4,19 +4,20 @@
  * Sources round is open. The Sources decision is then taken through the front door (`sourcesDecision`), so the price it records is the one
  * the page printed, never one a test wrote.
  */
-import type { Json } from "../../../src/hosted/production-state.ts";
-import { readStudioArtifact, writeStudioArtifact } from "../../../src/hosted/studio/artifact-store.ts";
+import { MemoryStateDatabase } from "../../../src/hosted/memory-state.ts";
 import type { StudioRuntime } from "../../../src/hosted/studio/contract.ts";
-import { readStudioProductionView, replanStudioProduction } from "../../../src/hosted/studio/controller.ts";
+import { readStudioProductionView } from "../../../src/hosted/studio/controller.ts";
+import { studioApprovedShotStudy } from "../../../src/hosted/studio/graph.ts";
 import { studioPrepareStageDecision, studioRecordStageDecision } from "../../../src/hosted/studio/front-door.ts";
 import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../../src/hosted/studio/kind.ts";
 import { readStudioStageCallView } from "../../../src/hosted/studio/stage-view.ts";
 import { studioStageNotePath, studioStageNotesHeadPath } from "../../../src/hosted/studio/stage-calls.ts";
 import { studioDigest } from "../../../src/hosted/studio/contract.ts";
-import { ACCOUNT, ADDRESS, RoutedTransport, clock, person, runtimeOf, seedWorld } from "./produce-flow.ts";
+import { ACCOUNT, ADDRESS, FLOW_TAKE_FRAMES, RoutedTransport, clock, person, runtimeOf } from "./produce-flow.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../src/hosted/studio/title.ts";
 import { passkeyResponse, testPasskeyVerifier } from "./greenlight-passkey.ts";
 import { passIntentGates, spend, stillRoundOpen, studioRuntime, variedStills, type World } from "./l-prod-world.ts";
+import { F3_CUE_IDS, F3_SHOT_IDS, f3Documents, seedF3 } from "./produce-production.ts";
 import { setCaps } from "./l-prod-audio-spend.ts";
 import { bytesOf, writeMedia } from "./l-prod-audio-world.ts";
 
@@ -37,32 +38,40 @@ export interface SpeakingWorld extends World {
 const withMedia = (rt: StudioRuntime): StudioRuntime => ({ ...rt, media: { store: { async stat() { return null; } } } as never });
 
 export async function speakingWorld(): Promise<SpeakingWorld> {
-  // The documents are authored before the intent gates pass, as an author's are: a document changed after the screening would stale it.
-  const { db, release } = await seedWorld({ ownerAccountId: ACCOUNT });
-  const cast = await readStudioArtifact(db, { ...ADDRESS, artifactId: "cast" });
-  const members = (cast!.content as { members: Json[] }).members;
-  await writeStudioArtifact(db, { lineage: { from: "human_input" },
-    ...ADDRESS, artifactId: "cast", type: "cast", baseRevision: cast!.pointer.revision, author, origin: "human_edit", summary: "A speaking character.",
-    content: { schemaVersion: 1, members: [...members, { role: "character", id: HERO, name: "Hero", visualIdentity: "A woman in a green coat.", voice: { provider: "elevenLabs", voiceId: "hero-voice-1", settings: { use_speaker_boost: true } } }] },
-  }, { clock });
-  const contract = await readStudioArtifact(db, { ...ADDRESS, artifactId: "shot-contract/SH02" });
-  await writeStudioArtifact(db, { lineage: { from: "human_input" },
-    ...ADDRESS, artifactId: "shot-contract/SH02", type: "shot-contract", baseRevision: contract!.pointer.revision, author, origin: "human_edit", summary: "SH02 speaks.",
-    content: {
-      ...(contract!.content as Record<string, Json>),
-      performance: {
-        source: { kind: "generated" }, characters: { kind: "present", ids: [HERO] },
-        audio: {
-          mode: "audio_conditioned_performance", sceneIntent: "The hero speaks.", dialogue: [{ id: SPOKEN_LINE, speakerId: HERO, text: "The room is bright.", language: "en" }],
-          subject: { kind: "fictional", characterId: HERO }, inputAudioDigest: (await writeDigest()), qualificationDigest: `sha256:${"3".repeat(64)}`,
+  // Author the speaking shot before seeding, so its board study and the board are derived from its current inputs.
+  const inputAudioDigest = await writeDigest();
+  const documents = f3Documents({ generatedTakeFrames: FLOW_TAKE_FRAMES }).map(({ artifactId, type, content }) => {
+    if (content === null || typeof content !== "object" || Array.isArray(content)) throw new Error(`invalid fixture document ${artifactId}`);
+    if (artifactId === "cast") {
+      const members = content.members;
+      if (!Array.isArray(members)) throw new Error("invalid fixture cast");
+      return { artifactId, type, content: { schemaVersion: 1, members: [...members, { role: "character", id: HERO, name: "Hero", visualIdentity: "A woman in a green coat.", voice: { provider: "elevenLabs", voiceId: "hero-voice-1", settings: { use_speaker_boost: true } } }] } };
+    }
+    if (artifactId === "shot-contract/SH02") {
+      return { artifactId, type, content: {
+        ...content,
+        performance: {
+          source: { kind: "generated" }, characters: { kind: "present", ids: [HERO] },
+          audio: {
+            mode: "audio_conditioned_performance", sceneIntent: "The hero speaks.", dialogue: [{ id: SPOKEN_LINE, speakerId: HERO, text: "The room is bright.", language: "en" }],
+            subject: { kind: "fictional", characterId: HERO }, inputAudioDigest, qualificationDigest: `sha256:${"3".repeat(64)}`,
+          },
         },
-      },
-    },
-  }, { clock });
-  await replanStudioProduction(db, ADDRESS, { clock });
-  const planned = await readStudioProductionView(db, ADDRESS, release);
-  if (!planned.state.plan.ok) throw new Error(`the speaking plan does not compile: ${JSON.stringify(planned.state.plan)}`);
+      } };
+    }
+    return { artifactId, type, content };
+  });
+  const db = new MemoryStateDatabase();
+  const { release } = await seedF3(db, {
+    clock, ownerAccountId: ACCOUNT,
+    custom: { address: ADDRESS, documents, shotIds: F3_SHOT_IDS, cueIds: F3_CUE_IDS, mediaDigest: async () => null },
+  });
   await passIntentGates(db, release, person(ACCOUNT));
+  const approved = await readStudioProductionView(db, ADDRESS, release);
+  for (const shotId of F3_SHOT_IDS) {
+    const study = studioApprovedShotStudy(approved, shotId);
+    if (!study.ok) throw new Error(`the board study for ${shotId} is not approved: ${study.reason}`);
+  }
   await db.transaction(async (tx) => {
     tx.create(`studioAccounts/${ACCOUNT}`, { format: "studio-account-v1", email: "owner@example.test" });
     tx.set(studioTitlePath(ACCOUNT, ADDRESS.productionId), { format: STUDIO_TITLE_FORMAT, title: "The speaking production" });

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 import { hostedContentDigest } from "../../../../packages/pipeline/src/hosted/intent.ts";
 import { writePackLink } from "../../../../scripts/pack/link.ts";
-import { audioCatalogFiles, fixtureEvidence, fixtureManifest, fixtureRelease, geminiCatalogFile, mediaCatalogFiles, textCatalogFile } from "./data.ts";
+import { audioCatalogFiles, fixtureEvidence, fixtureManifest, fixtureRelease, geminiCatalogFile, mediaCatalogFiles, proofInstruments, textCatalogFile } from "./data.ts";
 import starterEvidence from "../../../../packs/starter/content/evidence.json";
 
 function copyTree(source: string, destination: string): void {
@@ -17,17 +17,22 @@ function copyTree(source: string, destination: string): void {
 }
 
 /** Build the synthetic pack without changing the repository's selected pack. */
-export function createFixturePack(options: { starterPlanChecks?: boolean } = {}): { root: string; cleanup: () => void } {
+export function createFixturePack(options: { starterPlanChecks?: boolean; judgedGroup?: boolean; proofInstruments?: boolean } = {}): { root: string; cleanup: () => void } {
  const repo = resolve(import.meta.dir, "../../../..");
  const temporary = mkdtempSync(join(tmpdir(), "studio-fixture-pack-"));
  try {
   const pack = join(temporary, "pack");
   copyTree(resolve(repo, "packs/starter"), pack);
-  writeFileSync(join(pack, "pack.json"), `${JSON.stringify(fixtureManifest, null, 2)}\n`);
+  const manifest = options.proofInstruments ? { ...fixtureManifest, instruments: { ...fixtureManifest.instruments, ...Object.fromEntries(Object.keys(proofInstruments).map((id) => [id, { module: "index.ts" }])) } } : fixtureManifest;
+  writeFileSync(join(pack, "pack.json"), `${JSON.stringify(manifest, null, 2)}\n`);
   const starterPlanInstruments = new Set(starterEvidence.nodes.filter(({ node }) => node.gate === "plan").map(({ node }) => node.instrument));
-  const evidence = options.starterPlanChecks
+  const selectedEvidence = options.starterPlanChecks
    ? { ...fixtureEvidence, nodes: fixtureEvidence.nodes.filter(({ node }) => node.gate !== "plan" || starterPlanInstruments.has(node.instrument)) }
    : fixtureEvidence;
+  const evidence = options.judgedGroup ? { ...selectedEvidence, nodes: [...selectedEvidence.nodes, {
+   afterBase: 0, node: { station: "shot-plan", unitKind: "intent", unit: "intent", gate: "plan", instrument: "still-forbidden-text",
+    authority: "instrument" as const, decides: "required" as const, media: ["image"], inputs: [{ selector: "production-plan", edge: "binds" }] },
+  }] } : selectedEvidence;
   writeFileSync(join(pack, "content/evidence.json"), `${JSON.stringify(evidence, null, 2)}\n`);
   // t2-s1: give the synthetic sound-only production its editorial makers.
   for (const stage of ["mix", "titles-captions"]) {
@@ -86,7 +91,11 @@ export function createFixturePack(options: { starterPlanChecks?: boolean } = {})
   lock.catalogRevision = hostedContentDigest({ schemaVersion: 1, entries });
   lock.files = pins;
   writeFileSync(lockPath, `${JSON.stringify(lock, null, 2)}\n`);
-  writeFileSync(join(pack, "index.ts"), `import { pack as starter } from ${JSON.stringify(resolve(repo, "packs/starter/index.ts"))};\nimport { providerData, renderData, fixtureInstruments, inspectionSkips } from ${JSON.stringify(resolve(import.meta.dir, "data.ts"))};\nexport const pack = { ...starter, providerData, instruments: { ...starter.instruments, ...fixtureInstruments }, inspectionSkips: { ...starter.inspectionSkips, ...inspectionSkips }, render: { ...starter.render, ...renderData } };\n`);
+  const judgedImport = options.judgedGroup ? `import { judgedGroupInstrument } from ${JSON.stringify(resolve(repo, "packages/pipeline/test/studio/fixtures/judged-group-instrument.ts"))};\n` : "";
+  const judgedOverride = options.judgedGroup ? ', "still-forbidden-text": judgedGroupInstrument' : "";
+  const proofImport = options.proofInstruments ? ", proofInstruments" : "";
+  const proofOverride = options.proofInstruments ? ", ...proofInstruments" : "";
+  writeFileSync(join(pack, "index.ts"), `import { pack as starter } from ${JSON.stringify(resolve(repo, "packs/starter/index.ts"))};\nimport { providerData, renderData, fixtureInstruments, inspectionSkips${proofImport} } from ${JSON.stringify(resolve(import.meta.dir, "data.ts"))};\n${judgedImport}export const pack = { ...starter, providerData, instruments: { ...starter.instruments, ...fixtureInstruments${judgedOverride}${proofOverride} }, inspectionSkips: { ...starter.inspectionSkips, ...inspectionSkips }, render: { ...starter.render, ...renderData } };\n`);
   return { root: pack, cleanup: () => rmSync(temporary, { recursive: true, force: true }) };
  } catch (error) {
   rmSync(temporary, { recursive: true, force: true });
@@ -98,7 +107,7 @@ export function createFixturePack(options: { starterPlanChecks?: boolean } = {})
 export function installFixturePack(): () => void {
  const link = resolve(import.meta.dir, "../../../../packages/pipeline/src/hosted/studio/pack-link.ts");
  const original = readFileSync(link);
- const fixture = createFixturePack({ starterPlanChecks: true });
+ const fixture = createFixturePack({ starterPlanChecks: true, proofInstruments: true });
  try {
   writePackLink(fixture.root, link);
   return () => { writeFileSync(link, original); fixture.cleanup(); };

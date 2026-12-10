@@ -12,7 +12,8 @@ import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio
 import { studioLiveInner, withStudioLiveFeed } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
 import { strictAdmissionDatabase } from "../../../packages/pipeline/src/hosted/studio/admission-reader.ts";
 import { studioRecordingsThrough } from "../../../packages/pipeline/src/hosted/studio/audio/recording-gate.ts";
-import type { StudioServerDeps } from "./deps.ts";
+import { attachLocalAtlasProof, localAtlasProofPolicy, type StudioServerDeps } from "./deps.ts";
+import { studioRouteHoldOf } from "./route-holds.ts";
 import { STUDIO_MAX_CLOCK_SKEW_MS } from "./clock.ts";
 import { attachLocalReleaseScope, localReleaseScopeOf } from "./local-release.ts";
 import { listEffectiveAgentGrants } from "./oauth.ts";
@@ -28,6 +29,7 @@ import { setupRoutes } from "./routes/setup.ts";
 import { operatorTariffRoutes } from "./operator-tariffs.ts";
 import { studioRoutes } from "./routes/studio.ts";
 import { stageRoutes } from "./routes/stages.ts";
+import { studioShotsRoutes } from "./routes/shots.ts";
 import { archiveRoutes } from "./routes/archive.ts";
 import { studioReviewRoutes } from "./routes/review.ts";
 import { studioMediaRoutes } from "./routes/media.ts";
@@ -95,6 +97,8 @@ export function studioWorkerRuntimeOf(deps: Pick<StudioServerDeps, "db" | "clock
     ...(deps.media === undefined ? {} : { media: deps.media }),
     agentReviewSource: studioAgentReviewSource,
     agentReadiness: providersAgentReadiness,
+    shotRouteHold: (provider, operationClass) => studioRouteHoldOf(provider, operationClass, localAtlasProofPolicy(deps)) !== null,
+    ...(localAtlasProofPolicy(deps) === undefined ? {} : { testOnlyShotJudgedQuote: true as const }),
     ...(deps.workDispatcher === undefined ? {} : { workDispatcher: deps.workDispatcher }),
     production: createStudioProductionPort(),
     ...(deps.editorial === undefined ? {} : { editorial: deps.editorial }),
@@ -170,6 +174,7 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
   const served: StudioServerDeps = { ...deps, db: live };
   const releaseScope = localReleaseScopeOf(deps);
   if (releaseScope !== undefined) attachLocalReleaseScope(served, releaseScope);
+  if (localAtlasProofPolicy(deps) !== undefined) attachLocalAtlasProof(served);
   const runtime = studioRuntimeOf(served);
   // The sweep runtime is built once here, mounted below and exposed by composition(); an unconfigured scheduler identity has none.
   const work = studioWorkRuntimeOrNull(served, runtime, studioDeployedWorkOptions(served, runtime));
@@ -185,6 +190,7 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
     keysRoutes(browserSessionOf),
     limitsRoutes(browserSessionOf),
     studioRoutes(runtime),
+    studioShotsRoutes(runtime),
     stageRoutes(runtime),
     archiveRoutes(runtime),
     studioReviewRoutes(runtime),

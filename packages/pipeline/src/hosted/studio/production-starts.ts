@@ -1,5 +1,10 @@
 import type { ProductionPlanShotV3 } from "../../../../core/src/production-plan-v3.ts";
 import type { StudioCeilingItem } from "./ceiling-types.ts";
+import type { StudioShotStartItem } from "./shot-elements.ts";
+
+function plannedAt(items: readonly StudioShotStartItem[], stageId: "sources" | "takes"): StudioCeilingItem[] {
+ return items.filter((item) => item.stageId === stageId).map(({ element: _element, ...item }) => item);
+}
 
 /** The driver and forecasts use the same mode and paid class for every picture step. */
 export function studioShotWork(shot: Pick<ProductionPlanShotV3, "stillSource">, kind: "still" | "take"):
@@ -18,6 +23,8 @@ export interface StudioSourceStartShot {
  readonly stillAttemptsRemaining: number;
  /** An open note, whether on the whole still or a region, sends the shot back. */
  readonly note: "region" | "still" | null;
+ /** The shared element enumeration for this exact shot and remaining attempts, when a contract exists. */
+ readonly planned?: readonly StudioShotStartItem[] | undefined;
 }
 
 /**
@@ -37,8 +44,13 @@ export function studioSourcesStartItems(input: {
 }): readonly StudioCeilingItem[] {
  if (input.call === "accept" && input.shots.some((item) => item.note !== null)) throw new Error("a still with an open note cannot be accepted");
  const items: StudioCeilingItem[] = [];
- for (const { shot, hasPassedTake, stillAttemptsRemaining, note } of input.shots) {
+ for (const { shot, hasPassedTake, stillAttemptsRemaining, note, planned } of input.shots) {
   if (!Number.isSafeInteger(stillAttemptsRemaining) || stillAttemptsRemaining < 0) throw new Error(`invalid still budget for ${shot.id}`);
+  if (planned !== undefined) {
+   if (note !== null && stillAttemptsRemaining > 0) items.push(...plannedAt(planned, "sources"));
+   else if (note === null && !hasPassedTake) items.push(...plannedAt(planned, "takes"));
+   continue;
+  }
   if (note !== null) {
    const work = studioShotWork(shot, "still");
    if (work.operationClass !== null && stillAttemptsRemaining > 0) {
@@ -66,9 +78,10 @@ export function studioTakesAcceptStartItems(input: {
 
 /** Takes or Shot review, Send back: one generated take for each noted shot. Local transforms have no provider cost. */
 export function studioTakesSendBackStartItems(input: {
- readonly shots: readonly { readonly shot: ProductionPlanShotV3; readonly noted: boolean }[];
+ readonly shots: readonly { readonly shot: ProductionPlanShotV3; readonly noted: boolean; readonly planned?: readonly StudioShotStartItem[] | undefined }[];
 }): readonly StudioCeilingItem[] {
- return input.shots.flatMap(({ shot, noted }) => {
+ return input.shots.flatMap(({ shot, noted, planned }) => {
+  if (planned !== undefined) return noted ? plannedAt(planned, "takes") : [];
   const work = studioShotWork(shot, "take");
   return noted && work.operationClass !== null
    ? [{ stageId: "takes", operationClass: work.operationClass, subject: shot.id, quantity: studioShotVideoSeconds(shot), attempts: 1 }]
@@ -81,8 +94,10 @@ export function studioEscalationStartItems(input: {
  readonly shot: ProductionPlanShotV3;
  readonly context: "still" | "take";
  readonly model: boolean;
+ readonly planned?: readonly StudioShotStartItem[] | undefined;
 }): readonly StudioCeilingItem[] {
  if (!input.model) return [];
+ if (input.planned !== undefined && input.shot.stillSource === "generated") return plannedAt(input.planned, input.context === "still" ? "sources" : "takes");
  return input.context === "still"
   ? [{ stageId: "sources", operationClass: "shot-still", subject: input.shot.id, quantity: 1, attempts: 2 }]
   : [{ stageId: "takes", operationClass: "shot-video", subject: input.shot.id, quantity: studioShotVideoSeconds(input.shot), attempts: 2 }];
@@ -94,11 +109,15 @@ export function studioEscalationStartItems(input: {
  * A shot that is not generated (a composite, an excerpt or a capture) makes its still locally, which is no spend.
  */
 export function studioFirstStillStartItems(input: {
- readonly shots: readonly { readonly shot: ProductionPlanShotV3; readonly approvedStill: boolean; readonly stillAttemptsRemaining: number }[];
+ readonly shots: readonly { readonly shot: ProductionPlanShotV3; readonly approvedStill: boolean; readonly stillAttemptsRemaining: number; readonly planned?: readonly StudioShotStartItem[] | undefined }[];
 }): readonly StudioCeilingItem[] {
  const items: StudioCeilingItem[] = [];
- for (const { shot, approvedStill, stillAttemptsRemaining } of input.shots) {
+ for (const { shot, approvedStill, stillAttemptsRemaining, planned } of input.shots) {
   if (!Number.isSafeInteger(stillAttemptsRemaining) || stillAttemptsRemaining < 0) throw new Error(`invalid still budget for ${shot.id}`);
+  if (planned !== undefined) {
+   if (!approvedStill && stillAttemptsRemaining > 0) items.push(...plannedAt(planned, "sources"));
+   continue;
+  }
   const work = studioShotWork(shot, "still");
   if (approvedStill || work.operationClass === null || stillAttemptsRemaining === 0) continue;
   items.push({ stageId: "sources", operationClass: work.operationClass, subject: shot.id, quantity: 1, attempts: stillAttemptsRemaining });

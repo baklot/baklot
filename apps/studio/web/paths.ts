@@ -34,6 +34,8 @@ export const STUDIO_CLIENT_PATHS = [
   "/studio/:productionId/team",
   "/studio/:productionId/settings",
   "/studio/:productionId/checkpoints/:checkpoint",
+  "/studio/:productionId/shots",
+  "/studio/:productionId/shots/:shotId",
   "/studio/:productionId/:stageId",
   "/studio/:productionId/:stageId/requests/:requestId",
   "/studio/:productionId/:stageId/proposals/:proposalId",
@@ -72,4 +74,9 @@ export function providerPath(provider: string): string {
 /** The client address of a check's set of examples. */
 export function checkSetPath(instrument: string, medium: string): string {
   return CHECK_SET_ROUTE.replace(":instrument", encodeURIComponent(instrument)).replace(":medium", encodeURIComponent(medium));
+}
+
+/** The owner's production filmstrip and individual shot. */
+export function shotsPath(productionId: string, shotId?: string): string {
+  return `/studio/${encodeURIComponent(productionId)}/shots${shotId === undefined ? "" : `/${encodeURIComponent(shotId)}`}`;
 }

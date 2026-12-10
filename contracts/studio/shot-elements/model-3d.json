@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "id": "model-3d",
+  "name": "3D model",
+  "sentence": "Use a product model in the shot.",
+  "fixed": false,
+  "form": "plan",
+  "modifies": null,
+  "phase": {
+    "stage": "storyboard",
+    "rank": 3
+  },
+  "data": {
+    "kind": "none"
+  },
+  "binds": [],
+  "makes": null,
+  "ask": null,
+  "work": [],
+  "requires": {
+    "sources": [
+      "generated",
+      "composite",
+      "ui_capture",
+      "source_excerpt"
+    ],
+    "elements": [],
+    "capabilities": [],
+    "asks": []
+  },
+  "checks": [],
+  "approval": {
+    "rides": "shot-plan",
+    "line": "Accepted with the Shot list."
+  },
+  "pick": {
+    "when": [],
+    "never": []
+  },
+  "licence": {
+    "tools": [],
+    "models": "catalog"
+  },
+  "status": "blocked",
+  "blockedBy": [
+    {
+      "kind": "implementation",
+      "ref": "model-3d",
+      "line": "Mesh delivery is held until its fetch path is verified."
+    }
+  ]
+}

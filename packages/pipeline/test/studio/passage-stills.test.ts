@@ -64,7 +64,7 @@ describe("cutting the still of a stitched segment from the previous accepted tak
     expect(spy.jobs.every((job) => job.inputs.length === 1 && job.deadlineMs === 600000)).toBe(true);
     const stored = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: made.artifactId });
     expect(stored?.revision).toMatchObject({ type: "shot-still", origin: "transform", author: { kind: "system", component: "studio.passage-still" }, digest: made.digest });
-    expect(stored?.revision.inputs).toEqual([made.take]);
+    expect(stored?.revision.inputs).toEqual([made.take, { artifactId: "board-study/SH04", revision: 1, digest: (await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "board-study/SH04" }))!.pointer.digest }]);
     const again = await extractStudioPassageStill(spy.rt, ADDRESS, "SH04");
     expect(again).toEqual({ kind: "current", artifactId: made.artifactId, take: made.take });
     expect(spy.jobs).toHaveLength(3);
@@ -158,7 +158,7 @@ describe("cutting the still of a stitched segment from the previous accepted tak
       landed = await extractStudioPassageStill(world.rt, ADDRESS, "SH04");
       return outcome;
     });
-    await expect(extractStudioPassageStill(moved.rt, ADDRESS, "SH04")).rejects.toThrow("The take moved while the still was cut.");
+    await expect(extractStudioPassageStill(moved.rt, ADDRESS, "SH04")).rejects.toThrow("moved while the still was cut");
     expect(landed).toMatchObject({ kind: "made", artifactId: "shot-still/SH04/1" });
     expect(await artifactIds(world, "SH04")).toEqual(["shot-still/SH04/1"]);
   });

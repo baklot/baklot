@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "id": "layout-3d",
+  "name": "3D layout",
+  "sentence": "Plan positions and camera movement in depth.",
+  "fixed": false,
+  "form": "plan",
+  "modifies": null,
+  "phase": {
+    "stage": "storyboard",
+    "rank": 2
+  },
+  "data": {
+    "kind": "contract",
+    "pointers": [
+      "/previz"
+    ]
+  },
+  "binds": [],
+  "makes": null,
+  "ask": null,
+  "work": [],
+  "requires": {
+    "sources": [
+      "generated",
+      "composite",
+      "ui_capture",
+      "source_excerpt"
+    ],
+    "elements": [],
+    "capabilities": [],
+    "asks": []
+  },
+  "checks": [],
+  "approval": {
+    "rides": "shot-plan",
+    "line": "Accepted with the Shot list."
+  },
+  "pick": {
+    "when": [],
+    "never": []
+  },
+  "licence": {
+    "tools": [],
+    "models": "none"
+  },
+  "status": "blocked",
+  "blockedBy": [
+    {
+      "kind": "implementation",
+      "ref": "layout-3d",
+      "line": "Hosted layout rendering is not available yet."
+    }
+  ]
+}

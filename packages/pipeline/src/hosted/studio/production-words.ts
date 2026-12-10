@@ -190,3 +190,36 @@ export function studioShotReviewWords(state: StudioShotReviewState): { readonly 
   default: return { stamp: "pending", word: "In progress", line: state.takeMade ? "Being checked." : "Being made." };
  }
 }
+
+export type ShotPhaseState = "proposed" | "planned" | "waiting_turn" | "making" | "waiting_human" | "approved" | "failed" | "held" | "stale" | "words_only";
+
+const PHASE_STAMPS: Readonly<Record<ShotPhaseState, StageStamp>> = {
+ proposed: "pending", planned: "passed", waiting_turn: "pending", making: "pending", waiting_human: "waiting_human",
+ approved: "passed", failed: "failed", held: "held", stale: "stale", words_only: "passed",
+};
+
+/** The short word on the strip and the full line on the opened phase. */
+
+export interface StudioShotPhaseWords {
+ readonly state: ShotPhaseState;
+ readonly stamp: StageStamp;
+ readonly word: string;
+ readonly line: string;
+}
+export function studioShotPhaseWords(state: ShotPhaseState, line: string, word?: string): StudioShotPhaseWords {
+ return {
+  state, stamp: PHASE_STAMPS[state], line,
+  word: word ?? { proposed: "Proposed", planned: "Planned", waiting_turn: "Not started", making: "Being made", waiting_human: "Waiting for you",
+   approved: "Approved", failed: "Failed", held: "Held", stale: "Out of date", words_only: "Words only" }[state],
+ };
+}
+export function studioShotStudyHoldWords(reason: "board_unapproved" | "sketch_missing" | "sketch_stale" | "sketch_retired" | "sketch_text_only" | "sketch_wrong_shot"): string {
+ switch (reason) {
+  case "board_unapproved": return "The still waits for the current Board greenlight.";
+  case "sketch_missing": return "The still needs a sketch of this shot in the approved Storyboard.";
+  case "sketch_stale": return "The shot's sketch is out of date. The still waits for a current sketch to be approved on Storyboard.";
+  case "sketch_retired": return "The shot's sketch was retired. The still waits for a current sketch to be approved on Storyboard.";
+  case "sketch_text_only": return "This shot has words only. Its still waits for an approved sketch.";
+  case "sketch_wrong_shot": return "The approved Storyboard does not carry a sketch of this shot. The still waits.";
+ }
+}

@@ -2,7 +2,7 @@ import { ApiError, type StudioProductionFrameView, type StudioStageView } from "
 import { h } from "./dom.ts";
 import { browserLiveEnv, coalescedRefresh, LIVE_POLL_MS, presenceWords, startLive, type LiveEvent, type LiveState, type LiveViewer } from "./live.ts";
 import { keptKey, keptWordsWaiting, whenKeptWordsSettle } from "./player/kept-words.ts";
-import { inUse, unsentChoice, whenReleased } from "./live-guard.ts";
+import { holds, inUse, unsentChoice, whenReleased } from "./live-guard.ts";
 
 /** What a stage page holds its live connection with. */
 export interface LivePage {
@@ -45,11 +45,12 @@ export function pageCheckUi(rest: Omit<PageCheckUi, "typedWords" | "busy">): Pag
 }
 
 /**
- * Whether a failed read is one the page waits out: the network, a 5xx, a request that timed out or was turned away for rate. Anything else is
- * the studio's answer (signed out, no access, not found, refused) and is terminal.
+ * A failed read waits out a network error, a temporary HTTP failure, or a view that changed during the read.
+ * An access refusal, an archived production, or a missing page is terminal.
  */
 export function transient(error: unknown): boolean {
-  return !(error instanceof ApiError) || error.status >= 500 || error.status === 408 || error.status === 429;
+  return !(error instanceof ApiError) || error.status >= 500 || error.status === 408 || error.status === 429
+    || (error.status === 409 && error.code === "view_changed");
 }
 
 /**
@@ -70,7 +71,7 @@ export async function liveRedraw(draw: (mayDraw: () => boolean) => Promise<void>
   let held = false;
   const mayReplace = (): boolean => {
     if (left()) return false;
-    held = unsentChoice() !== null || inUse();
+    held = holds();
     return !held;
   };
   try {

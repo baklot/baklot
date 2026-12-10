@@ -66,6 +66,7 @@ import {
  type StudioUnitRef,
 } from "./contract.ts";
 import { STUDIO_DEPENDENCY_GRAPH } from "./dependency-graph.ts";
+import type { StudioStageBindingSource } from "./stage-calls.ts";
 import { evaluateStudio, graphStateOf, studioCandidate, studioUnitPolicies, type StudioEvaluation, type StudioUnitEvaluation } from "./evaluation.ts";
 import { loadStudioCheckCalls, studioInstrumentCost, studioSubjectMedia, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
@@ -81,6 +82,9 @@ import { readStudioPolicy } from "./production.ts";
 import { loadStudioReviewState, openStudioReviewVersion, readStudioReviewChallenge, reviewTargetsOf, studioHumanAuthority, studioLiveFenceOf, studioReviewSequence, studioRoundArtifactDigest, type StudioHumanAuthority, type StudioLiveReview, type StudioReviewBinding, type StudioReviewState, type StudioRoundItem } from "./review.ts";
 import { readStudioReviewVersion } from "./review-records.ts";
 import { studioStageRequiresRenderedGateInputs } from "./rendered-gate-inputs.ts";
+import { assertStudioShotAcceptanceOrigin, studioCallBudgetId } from "./call-budget.ts";
+import { readStudioShotAcceptanceReadFence } from "./shot-acceptance.ts";
+import type { StudioResumeShotAcceptance } from "./resume-hold.ts";
 import { studioPackageCheckWithStanding } from "./delivery/package-standing.ts";
 import {
  PLAN_ARTIFACT,
@@ -109,7 +113,7 @@ export { StudioControllerRefused, type StudioAddress, type StudioClockOptions, t
 export type { StudioBindingState } from "./contract.ts";
 
 /** The options of a gate action: the lease bounds, and the gate release whose slots the binding reads (L19, L20). */
-export type StudioGateLeaseOptions = StudioLeaseOptions & { readonly release: StudioGateRelease; readonly releaseHoldId?: string };
+export type StudioGateLeaseOptions = StudioLeaseOptions & { readonly release: StudioGateRelease; readonly releaseHoldId?: string; readonly shotAcceptance?: StudioResumeShotAcceptance };
 
 export interface StudioPlanPointer {
  readonly revision: number;
@@ -669,6 +673,20 @@ async function viewOf(db: StateDatabase, address: StudioAddress, initialState: S
  throw new StateConflict("check confirmations changed while the production was read");
 }
 
+/** Evaluate only a factory-minted candidate projection, never arbitrary caller-provided state. */
+export async function evaluateProspectiveShotSource(db: StateDatabase, address: StudioAddress, source: StudioStageBindingSource): Promise<StudioProductionView> {
+ // The source module already imports this controller; defer the capability check to avoid an initialization cycle.
+ const { prospectiveShotSourceInput } = await import("./stage-calls.ts");
+ const captured = prospectiveShotSourceInput(db, address, source);
+ const view = await viewOf(db, address, captured.state, captured.production);
+ const again = prospectiveShotSourceInput(db, address, source);
+ if (studioDigest([...view.state.artifacts]) !== studioDigest([...again.state.artifacts])
+  || studioDigest(view.state.policy) !== studioDigest(again.state.policy)
+  || studioDigest(view.state.release) !== studioDigest(again.state.release)
+  || studioDigest(view.production) !== studioDigest(again.production)) throw new StateConflict("prospective shot source moved while it was evaluated");
+ return view;
+}
+
 /** The studio view of a production, read outside any transaction (see viewOf). */
 export async function readStudioProductionView(db: StateDatabase, address: StudioAddress, release: StudioGateRelease | null): Promise<StudioProductionView> {
  const production = await studioProduction(db, address);
@@ -758,6 +776,23 @@ export async function enqueueStudioGateAction(db: StateDatabase, address: Studio
  if (inRun && view.evaluation !== null) reasons.push(...gateRunReasons(view, view.evaluation, unit, gate));
  if (!bound.ok || reasons.length > 0) throw new StudioControllerRefused(`gate ${gate} on ${unit.kind} ${unit.id} is not admitted`, reasons);
 
+ const origin = authority === "instrument" && cost === "judged" ? options.shotAcceptance : undefined;
+ const verifyOrigin = async (reader: Pick<StateTransaction, "get">): Promise<void> => {
+  if (authority !== "instrument" || cost !== "judged") return;
+  const current = await readStudioShotAcceptanceReadFence(reader, address);
+  const relevant = current?.state === "pending" && current.slots?.some((slot) => slot.kind === "gate_instrument"
+   && slot.unitId === unit.id && slot.unitKind === unit.kind && slot.gate === gate);
+  if (origin === undefined) {
+   if (relevant) throw new StateConflict("the gate has no accepted Shot list origin");
+   return;
+  }
+  const accepted = await assertStudioShotAcceptanceOrigin(reader, address, origin, work.epoch);
+  if (current?.candidateId !== accepted.candidateId) throw new StateConflict("the accepted Shot list moved");
+  if (!accepted.slots?.some((slot) => slot.kind === "gate_instrument" && slot.unitId === unit.id
+   && slot.unitKind === unit.kind && slot.gate === gate && slot.bindingDigest === studioDigest(bound.binding)
+   && group?.instruments.includes(slot.instrument))) throw new StateConflict("the gate is not in the accepted Shot list");
+ };
+ await verifyOrigin(db);
  const payload: StudioGateActionPayload = {
   format: STUDIO_GATE_ACTION_FORMAT,
   unitId: unit.id,
@@ -767,6 +802,7 @@ export async function enqueueStudioGateAction(db: StateDatabase, address: Studio
   ...(cost === undefined ? {} : { cost }),
   binding: bound.binding,
   planRevision: plan.revision,
+  ...(origin === undefined ? {} : { shotAcceptance: origin }),
   planDigest: plan.digest,
  };
  const actionId = hostedActionId(address.productionId, `gate/${unit.id}/${gate}/${authority}`, studioDigest(bound.binding));
@@ -780,9 +816,10 @@ export async function enqueueStudioGateAction(db: StateDatabase, address: Studio
   expectedWorkEpoch: work.epoch,
   nextStatus: production.status === "awaiting_review" ? "awaiting_review" : "active",
   nextState: production.state,
-  action: { id: actionId, kind: STUDIO_GATE_ACTION_KIND, paid: false, payload: asJson(payload), ...(options.releaseHoldId === undefined ? {} : { releaseHoldId: options.releaseHoldId }) },
+  action: { id: actionId, kind: STUDIO_GATE_ACTION_KIND, paid: false, payload: asJson(payload), ...(options.releaseHoldId === undefined ? {} : { releaseHoldId: options.releaseHoldId }), ...(origin === undefined ? {} : { spendBudgetId: studioCallBudgetId("stage_call", origin.callId) }) },
   guard: async (tx) => {
    if (!sameStudioCommitFence(await studioCommitFence(tx, address), fence)) throw new StateConflict("the artifacts or the reviews moved since the gate was admitted");
+   await verifyOrigin(tx);
    for (const prior of outstanding) {
     const current = await tx.get<Action>(hostedActionPath(address.accountId, prior.id));
     if (current === null || !canCoexist(current)) throw new StateConflict("an outstanding action began while the gate was admitted");

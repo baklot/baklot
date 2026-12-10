@@ -208,7 +208,7 @@ describe("approver rejection of the storyboard under a hold", () => {
     const w = await world();
     const decisionId = await rejectStoryboard(w, APPROVER);
     const request = await readStudioStudyRequest(w.db, address, "storyboard");
-    expect(request).toEqual({ format: STUDIO_STUDY_REQUEST_FORMAT, stageId: "storyboard", trigger: `decision:${decisionId}`, state: "active", authorizedEpoch: null });
+    expect(request).toEqual({ format: STUDIO_STUDY_REQUEST_FORMAT, stageId: "storyboard", trigger: `decision:${decisionId}`, state: "active", authorizedEpoch: null, callStageId: "shot-plan" });
   });
 
   test("C2 control: an approver's rejection in an ever-held, released production is written held and starts no study under a sweep", async () => {
@@ -217,7 +217,7 @@ describe("approver rejection of the storyboard under a hold", () => {
     const decisionId = await rejectStoryboard(w, APPROVER);
     const request = await readStudioStudyRequest(w.db, address, "storyboard");
     expect(request?.releaseHoldId).toBe(epoch);
-    expect(request).toEqual({ format: STUDIO_STUDY_REQUEST_FORMAT, stageId: "storyboard", trigger: `decision:${decisionId}`, state: "active", authorizedEpoch: epoch, releaseHoldId: epoch });
+    expect(request).toEqual({ format: STUDIO_STUDY_REQUEST_FORMAT, stageId: "storyboard", trigger: `decision:${decisionId}`, state: "active", authorizedEpoch: epoch, releaseHoldId: epoch, callStageId: "shot-plan" });
     await deliverDecisionAct(w, epoch);
     await sweepStudioWork(sweepOf(w), { budgetMs: 60_000 });
     expect(w.sent).toHaveLength(0);
@@ -231,7 +231,7 @@ describe("approver rejection of the storyboard under a hold", () => {
     const epoch = await heldAndResumed(w);
     const decisionId = await rejectStoryboard(w, OWNER);
     const request = await readStudioStudyRequest(w.db, address, "storyboard");
-    expect(request).toEqual({ format: STUDIO_STUDY_REQUEST_FORMAT, stageId: "storyboard", trigger: `decision:${decisionId}`, state: "active", authorizedEpoch: epoch });
+    expect(request).toEqual({ format: STUDIO_STUDY_REQUEST_FORMAT, stageId: "storyboard", trigger: `decision:${decisionId}`, state: "active", authorizedEpoch: epoch, callStageId: "shot-plan" });
     expect(request?.releaseHoldId).toBeUndefined();
     await deliverDecisionAct(w, epoch);
     await sweepStudioWork(sweepOf(w), { budgetMs: 60_000 });

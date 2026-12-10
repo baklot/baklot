@@ -9,7 +9,8 @@ import { emptyActionOperationIndex, hostedActionOperationIndexPath, OperationRep
 import { readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
 import { loadStudioAgentTasks } from "../../src/hosted/studio/agent-instructions.ts";
 import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, emptyAgentWorkIndex, emptyAgentWorkOpen, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "../../src/hosted/studio/agent-records.ts";
-import { AGENT_ASSISTANT_LEASE_MS, advanceAgentGateWork, advanceAgentWork, agentWorkFinishedOrigin, assertAgentWorkFenceInTransaction, claimAgentRunner, claimAgentWork, holdAgentWork, prepareAgentWorkFence, prepareStudioAgentContinuation, prepareStudioAgentGateProvenance, prepareStudioApprovalReads, queueMakeAgain, releaseAgentRunner, workTaskEnabled } from "../../src/hosted/studio/agent-work.ts";
+import { AGENT_ASSISTANT_LEASE_MS, advanceAgentGateWork, advanceAgentWork, agentWorkFinishedOrigin, assertAgentWorkFenceInTransaction, claimAgentRunner, claimAgentWork, holdAgentWork, prepareAgentWorkFence, prepareStudioAgentContinuation, prepareStudioAgentGateProvenance, prepareStudioApprovalReads, previewStudioCallAgentWork, queueMakeAgain, releaseAgentRunner, workTaskEnabled, type StudioAgentPreviewDeadline } from "../../src/hosted/studio/agent-work.ts";
+import { enumerateStudioCallStarts, studioCallStartsDetailed } from "../../src/hosted/studio/starts.ts";
 import { listAgentWorkForExecutor, setAgentExecutor } from "../../src/hosted/studio/agent-executor.ts";
 import { studioCommissionPath, type StudioCommissionRecord } from "../../src/hosted/studio/commission-store.ts";
 import { INTENT_UNIT, studioDigest } from "../../src/hosted/studio/contract.ts";
@@ -931,4 +932,40 @@ test("a hosted editorial resume approval records and inherits the confirmed resu
   const budgetId = studioCallBudgetId("decision", `resume_${holdId}`);
   expect(await readStudioCallBudget(db, ADDRESS, budgetId)).toMatchObject({ ceilingMicros: 90_000, committedMicros: 0 });
   expect(await studioActionBudgetId(db, ADDRESS, { studioWorkId: workId })).toBe(budgetId);
+});
+
+test("the quoted agent preview reports gate and work lease deadlines through the starts sink", async () => {
+  const { db, gate, work } = await queuedGate();
+  let now = CLOCK_MS;
+  const rt = runtimeOver(db, null, () => now);
+  await setAgentExecutor(rt, ADDRESS, { person: OWNER, executor: "studio", expectedRevision: 0 });
+  const actionLease = await new ProductionRepository(db, ADDRESS.accountId, { clock: () => now, maxClockSkewMs: 1000 })
+    .claim(ADDRESS.productionId, gate.action.id, gate.production.revision, "worker", "gate", 60_000);
+  if (actionLease === null) throw new Error("gate claim failed");
+  const workLease = { owner: "worker", claimId: "work", epoch: 1, expiresAtMs: CLOCK_MS + 30_000 };
+  const running = studioAgentWorkRecordSchema.parse({ ...work, executor: "studio", state: "running", lease: workLease });
+  await db.transaction(async (tx) => {
+    tx.set(agentWorkPath(ADDRESS, work.workId), running);
+    tx.set(agentWorkIndexPath(ADDRESS), { ...emptyAgentWorkIndex(), open: [{ workId: work.workId, stageId: work.stageId,
+      kind: work.kind, executor: "studio", state: "running" }] });
+  });
+  const hypothetical = { stageId: "brief" as const, call: "accept" as const, person: OWNER, at: new Date(now).toISOString() };
+  const preview = await previewStudioCallAgentWork(rt, ADDRESS, hypothetical, taskFor);
+  const expected = [workLease.expiresAtMs - 1000, workLease.expiresAtMs + 1000,
+    actionLease.expiresAtMs - 1000, actionLease.expiresAtMs + 1000];
+  for (const at of expected) expect(preview.deadlines).toContainEqual({ at, passed: false });
+
+  const enumerated: StudioAgentPreviewDeadline[] = [];
+  await enumerateStudioCallStarts(rt, ADDRESS, "brief", "accept", taskFor, undefined, (deadline) => enumerated.push(deadline));
+  expect(preview.deadlines).toEqual(enumerated);
+  const captured: StudioAgentPreviewDeadline[] = [];
+  const plain = await studioCallStartsDetailed(rt, ADDRESS, "brief", taskFor);
+  const detailed = await studioCallStartsDetailed(rt, ADDRESS, "brief", taskFor, undefined, (deadline) => captured.push(deadline));
+  expect(detailed).toEqual(plain);
+  for (const at of expected) expect(captured).toContainEqual({ at, passed: false });
+
+  now = workLease.expiresAtMs;
+  const later = await previewStudioCallAgentWork(rt, ADDRESS, { ...hypothetical, at: new Date(now).toISOString() }, taskFor);
+  expect(later.deadlines).toContainEqual({ at: workLease.expiresAtMs - 1000, passed: true });
+  expect(later.deadlines).toContainEqual({ at: workLease.expiresAtMs + 1000, passed: false });
 });

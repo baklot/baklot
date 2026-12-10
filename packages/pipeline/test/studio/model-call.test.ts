@@ -13,7 +13,7 @@ import { bindLoopbackFetch } from "../../../core/test/loopback-fetch.ts";
 import { createGeminiWireFake, GEMINI_FAKE_API_KEY } from "../../../providers/test/wire-fakes/gemini.ts";
 import { createOpenAIWireFake, OPENAI_FAKE_API_KEY } from "../../../providers/test/wire-fakes/openai.ts";
 import { hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-grants.ts";
-import { BudgetRepository, productionBudgetPath, type Budget } from "../../src/hosted/budget-state.ts";
+import { BudgetRepository, productionBudgetPath, reservationPath, type Budget, type Reservation } from "../../src/hosted/budget-state.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
@@ -36,6 +36,11 @@ import { STUDIO_RESUME_HOLD_FORMAT, studioResumeHoldPath } from "../../src/hoste
 import { studioSendPermitsBlockArchive } from "../../src/hosted/studio/send-permit.ts";
 import { prepareStudioConsentFence, StudioConsentHeld } from "../../src/hosted/studio/audio/consent-fence.ts";
 import { ADDRESS, NOW_MS, storedText } from "./fixtures/interpretation-harness.ts";
+import { studioActJournalPath } from "../../src/hosted/studio/act-journal-store.ts";
+import { newStudioCallBudget, studioCallBudgetId, studioShotInstrumentStep } from "../../src/hosted/studio/call-budget.ts";
+import { studioArtifactPointerPath, studioArtifactRevisionPath } from "../../src/hosted/studio/contract.ts";
+import { STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
+import { STUDIO_SHOT_ACCEPTANCE_FORMAT, studioShotAcceptanceDigest, studioShotAcceptancePath, studioShotAcceptanceReadFencePath, studioShotAcceptanceSchema } from "../../src/hosted/studio/shot-acceptance.ts";
 import { f3Policy } from "./fixtures/produce-production.ts";
 
 const OPENAI = { provider: "openai", model: "gpt-5.4-mini-2026-03-17" } as const;
@@ -2020,4 +2025,152 @@ describe("hosted model count and Files permit wire", () => {
    expect(tracked.writes()).toBe(writes);
   } finally { resume.resolve(); warning.mockRestore(); wire.close(); }
  });
+});
+
+test("a changed accepted gate after permit consumption cannot reach the model wire", async () => {
+ const h = await harness({ address: "checks", keys: ["gemini"], models: [GEMINI] });
+ const request = { ...h.request, stationId: "shot-plan" as const };
+ const candidateId = `cand_${"a".repeat(32)}`, callId = `call_${"b".repeat(32)}`;
+ const owner = { kind: "person" as const, accountId: h.address.accountId };
+ const ref = { artifactId: "shot-contract/SH01", revision: 1, digest: studioDigest("shot") };
+ const binding = { subject: "one" };
+ const evidence = { stationId: "shot-plan", instrument: "judge", medium: "image" as const, operation: "inspect",
+  checks: ["composition"] as [string, ...string[]], armingDigest: studioDigest("arming"), identityDigest: studioDigest("subject"), requestDigest: studioDigest(request) };
+ const slot = { kind: "gate_instrument" as const, stageId: "shot-plan" as const, operationClass: "gate-instrument" as const,
+  unitId: "intent", unitKind: "intent" as const, gate: "plan" as const, instrument: evidence.instrument, medium: evidence.medium,
+  operation: evidence.operation, checks: evidence.checks, bindingDigest: studioDigest(binding), armingDigest: evidence.armingDigest,
+  identityDigest: evidence.identityDigest, requestDigest: evidence.requestDigest, preCall: true as const, attemptLimit: 2 as const,
+  maxAdmissionMicros: 500_000, maximumMicros: 1_000_000 };
+ const item = { stageId: "shot-plan" as const, operationClass: "gate-instrument" as const, subject: "subject", quantity: 1, attempts: 2, state: "priced" as const, maximumMicros: 1_000_000 };
+ const accepted = studioShotAcceptanceSchema.parse({ format: STUDIO_SHOT_ACCEPTANCE_FORMAT, state: "pending", productionId: h.address.productionId,
+  candidateId, callId, owner, authorizedEpoch: null, acceptedAt: new Date(NOW_MS).toISOString(), shotRefs: [ref], studies: [], studiesReady: true,
+  offerDigest: studioDigest("offer"), forecastDigest: studioDigest("forecast"), quoteDigest: studioDigest("quote"), startsDigest: studioDigest("starts"),
+  ceilingMicros: 1_000_000, items: [item], slots: [slot], executor: { choice: "studio", revision: 1 }, readSlotsComplete: true });
+ const act = { kind: "version" as const, stageId: "shot-plan", artifactId: ref.artifactId, revision: ref.revision };
+ const key = studioDigest(act), tokenId = "8c955201-97fa-4d95-94e7-b41fa10c7479";
+ const origin = { candidateId, callId, acceptanceDigest: studioShotAcceptanceDigest(accepted), journal: { key, tokenId } };
+ const pointer = studioArtifactPointerPath(h.address.accountId, h.address.productionId, "production-plan");
+ const budget = newStudioCallBudget(h.address, studioCallBudgetId("stage_call", callId), 1_000_000, [item]);
+ const path = hostedActionPath(h.address.accountId, h.claim.lease.actionId);
+ const action = (await h.db.get<Action>(path))!;
+ await h.db.transaction(async (tx) => {
+  tx.set(studioShotAcceptancePath(h.address, candidateId), accepted);
+  tx.set(studioShotAcceptanceReadFencePath(h.address), { format: "studio-shot-acceptance-read-fence-v1", candidateId });
+  tx.set(studioActJournalPath(h.address), { format: "studio-act-journal-v1", entries: { [key]: { key, tokenId, act, dueAtMs: NOW_MS, failures: 0, authorizedEpoch: null } } });
+  tx.set(studioArtifactRevisionPath(h.address.accountId, h.address.productionId, ref.artifactId, ref.revision), {
+   ...ref, type: "shot-contract", parentRevision: null, baseDigest: null, schemaVersion: 1, createdAt: accepted.acceptedAt,
+   author: owner, origin: "agent_proposal", proposalId: candidateId, summary: "Accepted shot",
+  });
+  tx.set(pointer, { revision: 1, digest: studioDigest("plan") });
+  tx.set(budget.path, budget.value);
+  tx.set(path, { ...action, kind: STUDIO_GATE_ACTION_KIND, authorizedEpoch: null, spendBudgetId: budget.value.budgetId,
+   payload: { format: STUDIO_GATE_ACTION_FORMAT, authority: "instrument", cost: "judged", unitId: "intent", unitKind: "intent", gate: "plan",
+    binding, planRevision: 1, planDigest: studioDigest("plan"), shotAcceptance: origin } });
+ });
+ const step = studioShotInstrumentStep(action.id, slot);
+ // A settled slot replays its validated verdict and cannot be sent again if its record disappears.
+ const replayDb = MemoryStateDatabase.fromDocuments(h.db.exportDocuments());
+ const replayWire = createGeminiWireFake({ answer: () => ANSWER });
+ const replayPort = studioModelPortOf(replayWire.fetch);
+ const replayOptions = { ...h.options, logicalStepId: step, gateInstrument: evidence, callerGuard: async () => {},
+  judgedRead: (_answer: Json, source: { readonly operationId: string; readonly provider: string; readonly model: string }) => ({
+   usable: true, checks: [{ check: "composition", result: "pass" as const, reasons: [],
+    measured: { command: [], input: [], sha256: studioDigest("subject"), values: { operation: source.operationId },
+     ran: new Date(NOW_MS).toISOString(), tool: "model read", toolVersion: source.model,
+     read: { model: { provider: source.provider, model: source.model }, instructionsDigest: studioDigest("instructions") } } }],
+  }),
+ };
+ const conflictDb = MemoryStateDatabase.fromDocuments(h.db.exportDocuments());
+ const conflictWire = createGeminiWireFake({ answer: () => ANSWER });
+ const conflictPort = studioModelPortOf(conflictWire.fetch);
+ const conflictId = hostedOperationId(h.address.productionId, step, 0);
+ const conflictPath = `${hostedOperationPath(h.address.accountId, conflictId)}/studioJudgedRead/current`;
+ await conflictDb.transaction(async (tx) => tx.create(conflictPath, { format: "not-a-judged-read" }));
+ await expect(callStudioModel(conflictDb, h.address, h.claim, request, conflictPort, replayOptions)).rejects.toThrow("judged read record changed");
+ expect(await conflictDb.get<ProviderOperation>(hostedOperationPath(h.address.accountId, conflictId))).toMatchObject({ state: "result_ready", actualMicros: null, accounting: { basis: "pending" } });
+ expect(await conflictDb.get(conflictPath)).toEqual({ format: "not-a-judged-read" });
+ for (const judgedRead of [
+  () => { throw new Error("mapper failure"); },
+  () => ({ usable: true, checks: [] }),
+ ]) {
+  const failedDb = MemoryStateDatabase.fromDocuments(h.db.exportDocuments());
+  const failedWire = createGeminiWireFake({ answer: () => ANSWER });
+  const failedPort = studioModelPortOf(failedWire.fetch);
+  const failedOptions = { ...replayOptions, judgedRead };
+  await expect(callStudioModel(failedDb, h.address, h.claim, request, failedPort, failedOptions)).rejects.toMatchObject({ code: "invalid_answer" });
+  const failedOp = await firstOperation({ db: failedDb, address: h.address });
+  expect(failedOp).toMatchObject({ state: "settled", accounting: { basis: "metered_list_price" } });
+  expect(await failedDb.get(`${hostedOperationPath(h.address.accountId, failedOp.id)}/studioJudgedRead/current`)).toBeNull();
+  await expect(callStudioModel(failedDb, h.address, h.claim, request, failedPort, failedOptions)).rejects.toMatchObject({ code: "invalid_answer" });
+  expect(failedWire.generations).toHaveLength(1);
+ }
+ const first = await callStudioModel(replayDb, h.address, h.claim, request, replayPort, replayOptions);
+ const savedPath = `${hostedOperationPath(h.address.accountId, first.operationId)}/studioJudgedRead/current`;
+ expect(await replayDb.get(savedPath)).toMatchObject({ operationId: first.operationId, actionId: action.id, usable: true });
+ expect(await replayDb.get<ProviderOperation>(hostedOperationPath(h.address.accountId, first.operationId))).toMatchObject({ state: "settled", accounting: { basis: "metered_list_price" } });
+ const replay = await callStudioModel(replayDb, h.address, h.claim, request, replayPort, replayOptions);
+ expect(replay).toMatchObject({ answer: null, operationId: first.operationId, judged: first.judged, settledMicros: first.settledMicros });
+ expect(replayWire.generations).toHaveLength(1);
+ const originalRecord = await replayDb.get<Record<string, unknown>>(savedPath);
+ if (originalRecord === null) throw new Error("judged record missing");
+ for (const change of [
+  { accountId: "foreign-account" }, { productionId: "foreign-production" }, { actionId: "foreign-action" },
+  { operationId: "foreign-operation" }, { slotId: studioDigest("foreign slot") }, { logicalStepId: "foreign-step" },
+  { dispatchNonce: "foreign-nonce" }, { resultDigest: studioDigest("foreign result") },
+  { checks: [] }, { checks: [{ ...(originalRecord.checks as Record<string, unknown>[])[0], result: "unknown" }] },
+ ]) {
+  const tampered = MemoryStateDatabase.fromDocuments(replayDb.exportDocuments());
+  await tampered.transaction(async (tx) => tx.set(savedPath, { ...originalRecord, ...change }));
+  await expect(callStudioModel(tampered, h.address, h.claim, request, replayPort, replayOptions)).rejects.toMatchObject({ code: "invalid_answer", operationId: first.operationId });
+  expect(replayWire.generations).toHaveLength(1);
+ }
+ const heldDb = MemoryStateDatabase.fromDocuments(replayDb.exportDocuments());
+ const heldChecks = (originalRecord.checks as Record<string, unknown>[]).map((check) => ({ ...check, result: "held", reasons: ["inconclusive"] }));
+ await heldDb.transaction(async (tx) => tx.set(savedPath, { ...originalRecord, usable: false, checks: heldChecks }));
+ expect(await callStudioModel(heldDb, h.address, h.claim, request, replayPort, replayOptions)).toMatchObject({ judged: { usable: false, checks: heldChecks } });
+ expect(replayWire.generations).toHaveLength(1);
+ const inconsistentDb = MemoryStateDatabase.fromDocuments(replayDb.exportDocuments());
+ await inconsistentDb.transaction(async (tx) => tx.delete(reservationPath(h.address.accountId, first.operationId)));
+ await expect(callStudioModel(inconsistentDb, h.address, h.claim, request, replayPort, replayOptions)).rejects.toMatchObject({ code: "invalid_answer" });
+ expect(replayWire.generations).toHaveLength(1);
+ const writtenOffDb = MemoryStateDatabase.fromDocuments(replayDb.exportDocuments());
+ const operationPath = hostedOperationPath(h.address.accountId, first.operationId);
+ const reservePath = reservationPath(h.address.accountId, first.operationId);
+ const writtenOp = await writtenOffDb.get<ProviderOperation>(operationPath);
+ const writtenReservation = await writtenOffDb.get<Reservation>(reservePath);
+ if (writtenOp === null || writtenReservation === null) throw new Error("settled operation missing");
+ const writeoffEvidence = studioDigest("owner write-off");
+ const writeoffAccounting = { schema: 1 as const, basis: "owner_write_off" as const };
+ await writtenOffDb.transaction(async (tx) => {
+  tx.set(operationPath, { ...writtenOp, costEvidenceDigest: writeoffEvidence, actualMicros: writtenOp.maximumMicros, accounting: writeoffAccounting });
+  tx.set(reservePath, { ...writtenReservation, settlementEvidence: writeoffEvidence, actualMicros: writtenOp.maximumMicros, accounting: writeoffAccounting });
+ });
+ await expect(callStudioModel(writtenOffDb, h.address, h.claim, request, replayPort, replayOptions)).rejects.toMatchObject({ code: "invalid_answer" });
+ expect(replayWire.generations).toHaveLength(1);
+ await replayDb.transaction(async (tx) => tx.delete(savedPath));
+ await expect(callStudioModel(replayDb, h.address, h.claim, request, replayPort, replayOptions)).rejects.toMatchObject({ code: "invalid_answer", operationId: first.operationId });
+ expect(replayWire.generations).toHaveLength(1);
+ for (const wrong of [
+  { ...evidence, identityDigest: studioDigest("another subject") },
+  { ...evidence, requestDigest: studioDigest("another request") },
+  { ...evidence, armingDigest: studioDigest("another judge") },
+  { ...evidence, stationId: "storyboard" },
+  { ...evidence, checks: ["another check"] },
+ ]) {
+  await expect(callStudioModel(h.db, h.address, h.claim, request, h.port, { ...h.options, logicalStepId: step, gateInstrument: wrong, callerGuard: async () => {} })).rejects.toThrow();
+  expect(await h.db.get(hostedOperationPath(h.address.accountId, hostedOperationId(h.address.productionId, step, 0)))).toBeNull();
+  expect(h.gemini.requests).toEqual([]);
+ }
+ let sendEntered = false;
+ const port: StudioModelPort = { ...h.port, async send(call, options) {
+  sendEntered = true;
+  await h.db.transaction(async (tx) => tx.set(pointer, { revision: 2, digest: studioDigest("changed") }));
+  return h.port.send(call, options);
+ } };
+ await expect(callStudioModel(h.db, h.address, h.claim, request, port, {
+  ...h.options, logicalStepId: step, gateInstrument: evidence, callerGuard: async () => {},
+ })).rejects.toThrow("the accepted gate binding moved");
+ expect(sendEntered).toBe(true);
+ expect((await firstOperation(h)).state).toBe("not_submitted");
+ expect(h.gemini.generations).toHaveLength(0);
 });

@@ -68,10 +68,16 @@ describe("Mix's loudness choice and a failed render in the browser", () => {
     });
     const directory = await testBundleDirectory();
     sheet = (await readdir(directory)).find((name) => /^l-edit-[a-f0-9]{64}\.css$/.test(name)) ?? "";
-    server = createStudioServer(testDeps({ db }), [studioStaticRoutes(await loadStudioBundle(directory))]);
+    const bundle = await loadStudioBundle(directory);
+    const shotsStylesheet = [...bundle.files.keys()].find((file) => /^l-shots-[0-9a-f]{64}\.css$/.test(file));
+    if (shotsStylesheet === undefined) throw new Error("the production bundle has no Shots stylesheet");
+    server = createStudioServer(testDeps({ db }), [studioStaticRoutes(bundle)]);
     origin = `http://127.0.0.1:${await listenLoopback(server)}`;
     for (const [name, file] of Object.entries(MODULES) as [ModuleName, string][]) {
-      const built = await Bun.build({ entrypoints: [path.join(WEB, file)], target: "browser", format: "esm" });
+      const built = await Bun.build({
+        entrypoints: [path.join(WEB, file)], target: "browser", format: "esm",
+        define: { STUDIO_SHOTS_STYLESHEET_URL: JSON.stringify(`/${shotsStylesheet}`) },
+      });
       const output = built.outputs[0];
       if (!built.success || output === undefined) throw new Error(`could not build ${file}`);
       modules.set(name, await output.text());

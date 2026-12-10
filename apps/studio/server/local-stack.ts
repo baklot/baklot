@@ -19,7 +19,7 @@ import { createStudioRequestListener, studioRuntimeOf } from "./app.ts";
 import { attachLocalReleaseScope, createLocalReleaseScope } from "./local-release.ts";
 import { readStudioConfig, type StudioProofEnvironment } from "./config.ts";
 import { validAuthDatabaseUid } from "./auth-database-uid.ts";
-import { createVendorFetchGuard, type StudioClock, type StudioProviderIo, type StudioServerDeps, type VendorFetchMount } from "./deps.ts";
+import { attachLocalAtlasProof, createVendorFetchGuard, type StudioClock, type StudioProviderIo, type StudioServerDeps, type VendorFetchMount } from "./deps.ts";
 import type { StudioRouteModule } from "./http.ts";
 import { createCapturedResend, type CapturedResend } from "./mail.ts";
 import { STUDIO_DIST_DIR } from "../build.ts";
@@ -132,6 +132,8 @@ export interface StudioLocalStackOptions {
   readonly testOnlyDelivery?: LocalDeliveryTestHooks;
   /** Explicit in-memory simulation for Archive and Restore tests; never deployment evidence. */
   readonly testOnlySimulatedHoldWriterCutover?: NonNullable<StudioServerDeps["testOnlySimulatedHoldWriterCutover"]>;
+  /** In-memory single-account proof only; admits the fixed fake Atlas result routes, never a deployed route. */
+  readonly testOnlyAtlasProof?: true;
   /**
    * Guest recording. Absent means closed, as on the deployed studio: a new take is refused and every take already stored is held.
    * "open" needs an in-memory store. A second stack over the same store without it closes recording again, as a deploy does.
@@ -225,6 +227,13 @@ export async function startStudioLocalStack(options: StudioLocalStackOptions = {
   if (options.testOnlyDatabaseUid !== undefined && (!(db instanceof MemoryStateDatabase) || !validAuthDatabaseUid(options.testOnlyDatabaseUid))) {
     throw new Error("test database UID requires an in-memory store and a valid UID");
   }
+  if (options.testOnlyAtlasProof) {
+    const hosts = new Set((options.wireFakes ?? []).map((mount) => mount.host.toLowerCase()));
+    if (!(db instanceof MemoryStateDatabase) || process.env.NODE_ENV === "production" || options.accounts?.length !== 1
+      || !hosts.has("api.atlascloud.ai") || !hosts.has("atlas-output.fake.invalid") || options.providerIo === undefined) {
+      throw new Error("the Atlas proof requires one account, an in-memory store, and both fake Atlas hosts");
+    }
+  }
   if (options.recordings === "open") openStudioRecordingsForTest(db);
   else closeStudioRecordingsForTest(db);
   const releaseScope = createLocalReleaseScope(db, options.release);
@@ -289,6 +298,7 @@ export async function startStudioLocalStack(options: StudioLocalStackOptions = {
       ...(options.workDispatcher === undefined ? {} : { workDispatcher: options.workDispatcher }),
     };
     if (db instanceof MemoryStateDatabase) attachLocalReleaseScope(deps, releaseScope);
+    if (options.testOnlyAtlasProof) attachLocalAtlasProof(deps);
     const makeListener = () => createStudioRequestListener(deps, [probeRoutes, studioAssetRoutes(bundle), ...(options.routes ?? [])], [studioShellRoutes(bundle)]);
     let listener = makeListener();
     server.on("request", listener);

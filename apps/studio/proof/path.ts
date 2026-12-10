@@ -17,10 +17,11 @@ const modules = await Promise.all([
   import("../../../packages/pipeline/src/hosted/budget-state.ts"), import("../server/local-stack.ts"),
   import("./local-starter.ts"),
   import("./stages.ts"), import("../../../packages/pipeline/src/hosted/studio/starter.ts"), import("./field-alignment.ts"),
+  import("./lanes/l-prov.ts"), import("./fixtures/shot-path.ts"),
 ]).catch((error: unknown) => { cleanupFixture(); throw error; });
 const [{ openBrowserSession }, { measureStudioPage, STUDIO_VIEWPORTS }, { OPENAI_FAKE_API_KEY }, { GEMINI_FAKE_API_KEY },
   { legacyAccountBudgetPath }, { startStudioLocalStack }, { seedLocalStarterProduction },
-  { acceptedRevision, readPlanProof, stageJson }, { STUDIO_STARTER }, { assertFieldAlignment }] = modules;
+  { acceptedRevision, readPlanProof, stageJson }, { STUDIO_STARTER }, { assertFieldAlignment }, { createProviderLaneFakes }, { positiveAtlasFakes, runShotPath }] = modules;
 
 /**
  * `bun run studio:path` (PATH.md, "The studio path"). It builds the client bundle (studio:path runs build.ts first), starts
@@ -51,6 +52,7 @@ type MissMode = typeof ENROLLMENT_MISS | null;
 
 interface PathOptions {
   readonly miss: MissMode;
+  readonly onlyShot: boolean;
 }
 
 
@@ -61,11 +63,14 @@ interface PathOptions {
 
 function parseOptions(argv: readonly string[]): PathOptions {
   let miss: MissMode = null;
+  let onlyShot = false;
   for (const arg of argv) {
     if (arg === `--miss=${ENROLLMENT_MISS}`) miss = ENROLLMENT_MISS;
-    else throw new Error(`unsupported option ${arg}: the path takes --miss=${ENROLLMENT_MISS} only`);
+    else if (arg === "--only-shot") onlyShot = true;
+    else throw new Error(`unsupported option ${arg}`);
   }
-  return { miss };
+  if (onlyShot && miss !== null) throw new Error("--only-shot cannot be combined with --miss");
+  return { miss, onlyShot };
 }
 
 /** Every visited screen, measured at each of the five viewports (13 section 7). A miss fails the path. */
@@ -376,10 +381,18 @@ async function main(): Promise<void> {
   const options = parseOptions(process.argv.slice(2));
   const measures = new ScreenMeasures();
   const external: string[] = [];
-  const first = await startStudioLocalStack({ accounts: [PERSON] });
+  const baseProviders = await createProviderLaneFakes();
+  const providers = options.onlyShot ? positiveAtlasFakes(baseProviders) : baseProviders;
+  const first = await startStudioLocalStack({
+    accounts: [PERSON], ...(options.onlyShot ? { testOnlyAtlasProof: true as const } : {}),
+    wireFakes: providers.wireFakes.filter((mount) => mount.host !== "generativelanguage.googleapis.com"),
+    providerIo: providers.io, pricing: providers.pricing, providerAffiliates: providers.affiliates,
+  });
   let restarted: StudioLocalStack | undefined;
   let session: BrowserSession | undefined;
   let fresh: BrowserSession | undefined;
+  let positive: StudioLocalStack | undefined;
+  let positiveSession: BrowserSession | undefined;
   try {
     const enrollmentMiss = options.miss === ENROLLMENT_MISS;
     // The enrollment miss (L74): the authenticator reports no user verification, and the page asks for "discouraged" so the
@@ -398,6 +411,15 @@ async function main(): Promise<void> {
       });
     }
     const page = opened.page;
+    if (options.onlyShot) {
+      const account = await signIn(page, first);
+      await enrollPasskey(page);
+      const productionId = await openStarter(page, first, account);
+      await runShotPath(opened, first, providers, account, productionId, true);
+      if (opened.nonLoopbackRequests().length !== 0 || first.vendor.refused() !== 0) throw new Error("the shot proof attempted an unmounted network request");
+      console.log("STUDIO SHOT PATH OK");
+      return;
+    }
 
     await measures.measure(page, `${first.origin}/signin`, "signin", SCREEN);
     const account = await signIn(page, first);
@@ -427,6 +449,23 @@ async function main(): Promise<void> {
     console.log(`STUDIO PATH pages: script revision ${await pagesShown(page)}, line ${STARTER_LINE}`);
 
     const completed = await runChangeSteps(opened, first, productionId, account, measures);
+    await runShotPath(opened, first, providers, account, productionId);
+    const positiveProviders = positiveAtlasFakes(providers);
+    positive = await startStudioLocalStack({
+      accounts: [PERSON], testOnlyAtlasProof: true,
+      wireFakes: positiveProviders.wireFakes.filter((mount) => mount.host !== "generativelanguage.googleapis.com"),
+      providerIo: positiveProviders.io, pricing: positiveProviders.pricing, providerAffiliates: positiveProviders.affiliates,
+    });
+    positiveSession = await openBrowserSession();
+    const positiveAccount = await signIn(positiveSession.page, positive);
+    await enrollPasskey(positiveSession.page);
+    const positiveProduction = await openStarter(positiveSession.page, positive, positiveAccount);
+    await runShotPath(positiveSession, positive, positiveProviders, positiveAccount, positiveProduction, true);
+    external.push(...positiveSession.nonLoopbackRequests());
+    await positiveSession.close();
+    positiveSession = undefined;
+    await positive.close();
+    positive = undefined;
     measures.report();
 
     // A restart: the first instance stops, and a second one serves the same store to a new browser context.
@@ -447,8 +486,10 @@ async function main(): Promise<void> {
     external.push(...fresh.nonLoopbackRequests());
     if (external.length !== 0) throw new Error(`${external.length} non-loopback request(s) left the local stack: ${external.join(", ")}`);
     console.log("STUDIO PATH network: 0 non-loopback requests");
-    console.log("STUDIO PATH OK");
+    console.log("STUDIO PATH OK (fake Atlas shot path; screening prerequisite supplied by fixture)");
   } finally {
+    await positiveSession?.close().catch(() => undefined);
+    await positive?.close().catch(() => undefined);
     await fresh?.close().catch(() => undefined);
     await restarted?.close().catch(() => undefined);
     await session?.close().catch(() => undefined);

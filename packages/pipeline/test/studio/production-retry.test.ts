@@ -39,14 +39,23 @@
  *     reads was taken for held work, and the person was told to Resume though nothing was held.
  */
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { tmpdir } from "node:os";
+import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
+import { paidFetch } from "../../../core/src/spend-authority.ts";
+import { BudgetRepository } from "../../src/hosted/budget-state.ts";
 import { hostedActionPath, type Action, type Json, type StateDatabase } from "../../src/hosted/production-state.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { deriveStudioBoard } from "../../src/hosted/studio/board.ts";
+import { studioCallBudgetId, studioCallBudgetPath } from "../../src/hosted/studio/call-budget.ts";
 import { prepareStudioActJournal, readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
 import { deliverStudioJournalAct } from "../../src/hosted/studio/act-journal.ts";
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
-import { studioDigest, type StudioGenerationAuthority, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import { studioDigest, type StudioGenerationAuthority, type StudioMediaTransport, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { loadStudioRun, outstandingStudioActions, readStudioHead, studioProduction, StudioControllerRefused } from "../../src/hosted/studio/controller-core.ts";
-import { finishStudioGateAction, loadStudioBindingState, recompileStudioPlan, replanStudioProduction } from "../../src/hosted/studio/controller.ts";
+import { finishStudioGateAction, loadStudioBindingState, openStudioIntentReview, readStudioProductionView, recompileStudioPlan, replanStudioProduction } from "../../src/hosted/studio/controller.ts";
+import { studioApprovedShotStudy, studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
+import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
 import { enqueueFundedGeneration as enqueueStudioGeneration } from "./funding.ts";
 import { StudioProductionWaiting, STUDIO_WAITING_RETRY_MS } from "../../src/hosted/studio/held-gates.ts";
 import { STUDIO_GATE_ACTION_KIND, STUDIO_GENERATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_FORMAT, STUDIO_INTERPRET_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
@@ -57,8 +66,9 @@ import { studioRetryHeldStep } from "../../src/hosted/studio/production-retry.ts
 import { advanceStudioProduction, studioProductionBlocker, type StudioProductionDeps } from "../../src/hosted/studio/production-work.ts";
 import { loadStudioReviewState } from "../../src/hosted/studio/review.ts";
 import { StudioStageCallRefused } from "../../src/hosted/studio/stage-calls.ts";
+import { readStudioOwnerShots } from "../../src/hosted/studio/stage-view.ts";
 import { armStudioActionAfterWork, readStudioAfterWork, sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio/work-index.ts";
-import { ACCOUNT, ADDRESS, LEASE_MS, OPTIONS, OWNER, SKEW_MS, claimAction, clock, person } from "./fixtures/produce-flow.ts";
+import { ACCOUNT, ADDRESS, LEASE_MS, OPTIONS, OWNER, SKEW_MS, claimAction, clock, opening, person, reviewStills } from "./fixtures/produce-flow.ts";
 import {
   DEPS, acceptStage, driveStudioProduction, failTechnical, leaveHeldCheck, ownedWorld, passIntentGates, payloadOf, releaseHold, runAction, runCalls, sendBackStage, served, setOperationCaps, sourcesCards, stillsHeldWorld, takesHeldWorld, type World,
 } from "./fixtures/l-prod-world.ts";
@@ -323,9 +333,137 @@ describe("a Try again names the inputs it would run under, and is never answered
     }, { clock });
     expect(await recompileStudioPlan(world.db, ADDRESS, { clock })).toMatchObject({ changed: true, failures: [] });
     expect((await replanStudioProduction(world.db, ADDRESS, { clock })).replanned).toBe(true);
+    const artifactId = "board-study/SH03";
+    const study = await readStudioArtifact(world.db, { ...ADDRESS, artifactId });
+    const input = studioArtifactInputDigest(await loadStudioBindingState(world.db, ADDRESS, world.release), artifactId);
+    if (study === null || !input.ok) throw new Error("the replanned study has no current input");
+    await writeStudioArtifact(world.db, { ...ADDRESS, artifactId, type: "board-study", baseRevision: study.pointer.revision, content: null,
+      digest: study.pointer.digest, inputDigest: input.digest, inputs: [], author: { kind: "system", component: "retry-test" },
+      origin: "transform", summary: "Study for the replanned shot", lineage: { from: "no_recording_content" },
+    }, { clock });
+    const store = createStudioMediaStore({ db: world.db, bucket: "retry-test", driver: new MemoryGcsStorageDriver(), cacheDir: tmpdir(), probe: async () => ({ durationSeconds: 1 }) });
+    const rt = { ...world.rt, media: { store, tool: null, jobs: { async start() { return true; } }, async notify() {} } };
+    if (await deriveStudioBoard(rt, ADDRESS, null) === null) throw new Error("the replanned board was not derived");
     await passIntentGates(world.db, world.release, world.owner);
     await lockStudioIntent(world.db, ADDRESS, { ...OPTIONS, release: world.release });
+    expect(studioApprovedShotStudy(await readStudioProductionView(world.db, ADDRESS, world.release), "SH03").ok).toBe(true);
   }
+
+  test("a board review that moved with the same retry id removes the offer and refuses the press without writing", async () => {
+    const { world } = await stillsHeldWorld();
+    await acceptStage(world.db, "shot-plan", world.release);
+    const retry = (await sourcesCards(world)).get("SH03")!.retry!;
+    const before = await readStudioOwnerShots(world.rt, ADDRESS, world.owner, { reads: { release: world.release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" }, { shotId: "SH03" });
+    if (!("phases" in before)) throw new Error("the shot view is missing");
+    expect(before.phases.find((phase) => phase.element === "still")?.waiting?.what).toBe("try_again");
+    await openStudioIntentReview(world.db, ADDRESS, "board", opening(world.release, world.owner), OPTIONS);
+    expect(studioApprovedShotStudy(await readStudioProductionView(world.db, ADDRESS, world.release), "SH03").ok).toBe(false);
+    expect((await sourcesCards(world)).get("SH03")!.retry).toBeNull();
+    const after = await readStudioOwnerShots(world.rt, ADDRESS, world.owner, { reads: { release: world.release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" }, { shotId: "SH03" });
+    if (!("phases" in after)) throw new Error("the shot view is missing");
+    expect(after.phases.find((phase) => phase.element === "still")?.waiting).toBeNull();
+    const journal = await readStudioActJournal(world.db, ADDRESS);
+    const error = await studioRetryHeldStep(served(world), ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId, priceDigest: retryPrice(retry) }).then(() => null, (caught: unknown) => caught);
+    expect(error).toMatchObject({ code: "not_ready", line: "Approve the current sketch on Storyboard before retrying." });
+    expect(await world.db.get(studioActPaths.retry(ADDRESS, retry.retryId))).toBeNull();
+    expect(await world.db.get(studioActPaths.use(ADDRESS, { kind: "retry", stageId: "sources", retryId: retry.retryId }, "SH03", "still"))).toBeNull();
+    expect(await world.db.get(studioCallBudgetPath(ADDRESS, studioCallBudgetId("retry", retry.retryId)))).toBeNull();
+    expect(await readStudioActJournal(world.db, ADDRESS)).toEqual(journal);
+    expect(await outstandingStudioActions(world.db, ADDRESS)).toEqual([]);
+  });
+
+  test("a board review or study revision that moves after preflight refuses the retry transaction", async () => {
+    for (const change of ["review", "study"] as const) {
+      const { world } = await stillsHeldWorld();
+      const retry = (await sourcesCards(world)).get("SH03")!.retry!;
+      const driver = served(world);
+      const rt: StudioRuntime = { ...driver, production: { ...driver.production!, blocker: async () => {
+        if (change === "review") await openStudioIntentReview(world.db, ADDRESS, "board", opening(world.release, world.owner), OPTIONS);
+        else {
+          const study = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "board-study/SH03" });
+          if (study === null || study.revision.inputDigest === undefined) throw new Error("missing study");
+          await writeStudioArtifact(world.db, { ...ADDRESS, artifactId: "board-study/SH03", type: "board-study", baseRevision: study.pointer.revision,
+            content: null, digest: study.pointer.digest, inputDigest: study.revision.inputDigest, author: OWNER, origin: "human_edit",
+            summary: "Revised study", lineage: { from: "human_input" } }, { clock });
+        }
+        return null;
+      } } };
+      const journal = await readStudioActJournal(world.db, ADDRESS);
+      const error = await studioRetryHeldStep(rt, ADDRESS, { person: world.owner, stageId: "sources", shotId: "SH03", retryId: retry.retryId, priceDigest: retryPrice(retry) }).then(() => null, (caught: unknown) => caught);
+      expect(error).toMatchObject({ code: "view_changed" });
+      expect(await world.db.get(studioActPaths.retry(ADDRESS, retry.retryId))).toBeNull();
+      expect(await world.db.get(studioActPaths.use(ADDRESS, { kind: "retry", stageId: "sources", retryId: retry.retryId }, "SH03", "still"))).toBeNull();
+      expect(await world.db.get(studioCallBudgetPath(ADDRESS, studioCallBudgetId("retry", retry.retryId)))).toBeNull();
+      expect(await readStudioActJournal(world.db, ADDRESS)).toEqual(journal);
+      expect(await outstandingStudioActions(world.db, ADDRESS)).toEqual([]);
+    }
+  });
+
+  test("a take retry binds the approved still and does not send after board approval is lost", async () => {
+    const { world } = await takesHeldWorld();
+    const retry = (await sourcesCards(world)).get("SH02")!.retry!;
+    const still = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "shot-still/SH02/1" });
+    if (still === null) throw new Error("missing approved still");
+    await studioRetryHeldStep(served(world), ADDRESS, { person: world.owner, stageId: "takes", shotId: "SH02", retryId: retry.retryId, priceDigest: retryPrice(retry) });
+    const [action] = await outstandingStudioActions(world.db, ADDRESS);
+    if (action === undefined) throw new Error("the take retry was not queued");
+    expect((await payloadOf(world.db, action.id)).startFrame).toEqual({ artifactId: still.pointer.artifactId, revision: still.pointer.revision, digest: still.pointer.digest });
+    await openStudioIntentReview(world.db, ADDRESS, "board", opening(world.release, world.owner), OPTIONS);
+    expect((await sourcesCards(world)).get("SH02")!.retry).toBeNull();
+    const sent = world.runtime.routed.takes.sent.length;
+    expect((await runAction(world.db, world.runtime, action.id)).outcome).toMatchObject({ outcome: "not_submitted", operationId: null, reason: "request_changed" });
+    expect(world.runtime.routed.takes.sent).toHaveLength(sent);
+  });
+
+  test("withdrawing the still approval removes a take retry and its old press records nothing", async () => {
+    const { world } = await takesHeldWorld();
+    const retry = (await sourcesCards(world)).get("SH02")!.retry!;
+    await reviewStills(world.db, world.release, ["SH02"], { SH02: "reject" });
+    expect((await sourcesCards(world)).get("SH02")!.retry).toBeNull();
+    const journal = await readStudioActJournal(world.db, ADDRESS);
+    const error = await studioRetryHeldStep(served(world), ADDRESS, { person: world.owner, stageId: "takes", shotId: "SH02", retryId: retry.retryId, priceDigest: retryPrice(retry) }).then(() => null, (caught: unknown) => caught);
+    expect(error).toMatchObject({ code: "not_open" });
+    expect(await world.db.get(studioActPaths.retry(ADDRESS, retry.retryId))).toBeNull();
+    expect(await world.db.get(studioActPaths.use(ADDRESS, { kind: "retry", stageId: "takes", retryId: retry.retryId }, "SH02", "take"))).toBeNull();
+    expect(await world.db.get(studioCallBudgetPath(ADDRESS, studioCallBudgetId("retry", retry.retryId)))).toBeNull();
+    expect(await readStudioActJournal(world.db, ADDRESS)).toEqual(journal);
+    expect(await outstandingStudioActions(world.db, ADDRESS)).toEqual([]);
+  });
+
+  test("a take retry whose board approval moves at the wire releases its reservation without a provider request", async () => {
+    const { world } = await takesHeldWorld();
+    const retry = (await sourcesCards(world)).get("SH02")!.retry!;
+    await studioRetryHeldStep(served(world), ADDRESS, { person: world.owner, stageId: "takes", shotId: "SH02", retryId: retry.retryId, priceDigest: retryPrice(retry) });
+    const [action] = await outstandingStudioActions(world.db, ADDRESS);
+    if (action === undefined) throw new Error("the take retry was not queued");
+    const budgets = new BudgetRepository(world.db, ADDRESS.accountId);
+    const before = await budgets.getProductionBudget(ADDRESS.productionId);
+    let requests = 0;
+    const routes: Record<string, { endpoint: string; url: string }> = {
+      kie: { endpoint: "kie.video", url: "https://api.kie.ai/api/v1/jobs/createTask" },
+      atlasCloud: { endpoint: "atlas.video", url: "https://api.atlascloud.ai/api/v1/model/generateVideo" },
+      oxen: { endpoint: "oxen.video", url: "https://hub.oxen.ai/api/ai/queue" },
+    };
+    const transport: StudioMediaTransport = {
+      async prepare(request) {
+        const route = routes[request.provider];
+        if (route === undefined) throw new Error(`no fake route for ${request.provider}`);
+        if (!("shotId" in request)) throw new Error("expected a shot generation request");
+        const body = JSON.stringify({ shotId: request.shotId, startFrame: request.startFrame });
+        return { operationClass: request.operationClass, transport: { endpointId: route.endpoint, url: route.url, method: "POST", bodyDigest: createHash("sha256").update(body).digest("hex") }, handle: { ...route, body } };
+      },
+      async send(prepared) {
+        const route = prepared.handle as { endpoint: string; url: string; body: string };
+        await openStudioIntentReview(world.db, ADDRESS, "board", opening(world.release, world.owner), OPTIONS);
+        await paidFetch(route.endpoint, route.url, { method: "POST", body: route.body }, async () => { requests++; return Response.json({ id: "fake" }); });
+        return { providerJobId: "fake", pending: true };
+      },
+    };
+    const result = await runAction(world.db, { ...world.runtime, transport }, action.id);
+    expect(result.outcome).toMatchObject({ outcome: "not_submitted", reason: "dispatch_refused" });
+    expect(requests).toBe(0);
+    expect((await budgets.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(before?.reservedMicros);
+  });
 
   test("a replan that moves the shot's inputs after the press makes the press stale: refused at the queue, by the driver and at the route", async () => {
     const { world } = await stillsHeldWorld();

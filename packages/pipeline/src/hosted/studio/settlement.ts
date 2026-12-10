@@ -15,6 +15,7 @@ import type { ArtifactStore } from "../../../../core/src/ports.ts";
 import type { FetchImpl } from "../../../../core/src/spend-authority.ts";
 import { reservationPath, type Reservation } from "../budget-state.ts";
 import { CostAttestationRepository, type SignedCostAttestation } from "../cost-attestation.ts";
+import { markStudioShotReadSlotsSettled } from "./call-budget.ts";
 import { reconcileHostedFalBilling, validatePostActionFalOperation, verifyFalBillingCostInTransaction, verifyFalBillingPendingEvidence } from "../fal-billing.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { OperationRepository, hostedOperationPath, type ProviderOperation, type VerifiedAccountingObservation } from "../operation-state.ts";
@@ -722,6 +723,7 @@ async function recordSettlement(db: StateDatabase, accountId: string, options: S
  const operations = new OperationRepository(db, accountId, {
   maxClockSkewMs: options.maxClockSkewMs ?? 0,
   clock: options.clock ?? Date.now,
+  onSettled: (tx, settled) => markStudioShotReadSlotsSettled(tx, { accountId, productionId: settled.productionId }, settled),
   authority: {
    quote: refuse,
    dispatch: refuse,

@@ -12,6 +12,9 @@ import { planStudioStudies, type StudioStudyPlan, type StudioStudyStage } from "
 import { enqueueStudioMediaJob } from "./media-jobs.ts";
 import { readStudioAfterWork, STUDIO_AFTER_WORK_LIMIT, type StudioStudyResume } from "./work-index.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, StudioWorkStopped, type StudioReviewedResumeAct } from "./resume-hold.ts";
+import { readStudioShotAcceptanceForCall } from "./stage-calls.ts";
+import { readStudioCallBudget, studioCallBudgetId, studioDecisionBudgetId } from "./call-budget.ts";
+import { validStudioPricedBoardStudies } from "./price-fence.ts";
 import { assertStudioStudyRequestCurrent, readStudioStudyRequest, readStudioStudyRequests, setStudioStudyRequestState, studioStudyRequestPath, type StudioStudyRequest } from "./study-request.ts";
 
 /**
@@ -39,7 +42,7 @@ async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request
     if (last === null || last.status === "pending" || last.status === "running") return { outcome: "waiting", boardChanged: false, reason: last === null ? "the last study job is missing" : "the last study job is still running" };
     const result = last.result;
     if (result !== null && typeof result === "object" && !Array.isArray(result) && result.outcome !== "result") {
-      const repriced = result.outcome === "held" && result.reason === "spend_refused"
+      const repriced = result.outcome === "held" && (result.reason === "spend_refused" || result.reason === "credential_unavailable")
         && current.priceWake?.epoch === epoch && current.priceWake.budgetId !== last.spendBudgetId;
       if (!repriced) {
         const lastActionId = current.lastActionId;
@@ -61,7 +64,7 @@ async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request
   // job 1 with no obvious cause.
   if (current.stageId === "storyboard") {
     const before = (await readStudioArtifact(rt.db, { ...address, artifactId: "board" }))?.pointer.revision ?? null;
-    deferred = before === null && (current.lastActionId === undefined || retryingUnsent) && current.trigger.startsWith("decision:");
+    deferred = (current.lastActionId === undefined || retryingUnsent) && current.trigger.startsWith("decision:");
     if (!deferred) {
       const board = await deriveStudioBoard(rt, address, epoch);
       boardChanged = board !== null && board.revision !== before;
@@ -90,8 +93,42 @@ async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request
   if (budget.spendBudgetId === undefined) {
     return { outcome: "waiting", boardChanged, reason: "The study waits for a confirmed price: the owner prices it with Make again once the spending limit and the study's cap are set." };
   }
+  if (current.stageId === "storyboard" && current.trigger.startsWith("call:")
+    && budget.spendBudgetId === studioCallBudgetId("stage_call", current.trigger.slice("call:".length))) {
+    const accepted = await readStudioShotAcceptanceForCall(rt.db, address, current.trigger.slice("call:".length));
+    if (accepted !== null) {
+      const confirmed = accepted.studies.find((item) => item.artifactId === job.input.result.artifactId);
+      const item = accepted.items.find((entry) => entry.stageId === "storyboard" && entry.operationClass === "board-study"
+        && entry.subject === job.input.result.artifactId && entry.state === "priced");
+      if (!accepted.studiesReady || confirmed === undefined || confirmed.workDigest !== job.workDigest || item === undefined) {
+        await rt.db.transaction(async (tx) => {
+          const checked = await assertStudioStudyRequestCurrent(tx, address, current);
+          tx.set(studioStudyRequestPath(address, current.stageId), { ...checked, priceNeeded: true });
+        });
+        return { outcome: "waiting", boardChanged, reason: "the confirmed study price no longer names this work" };
+      }
+    }
+  }
+  if (current.stageId === "storyboard" && current.trigger.startsWith("decision:") && current.priceWake === undefined
+    && job.input.studyAuthorization?.stageId === "shot-plan"
+    && await readStudioShotAcceptanceForCall(rt.db, address, job.input.studyAuthorization.callId) !== null) {
+    const decisionBudget = await studioDecisionBudgetId(rt.db, address, current.trigger.slice("decision:".length));
+    const priced = await readStudioCallBudget(rt.db, address, budget.spendBudgetId);
+    if (decisionBudget !== budget.spendBudgetId || priced?.stageId !== "storyboard" || priced.decisionKind !== "send_back"
+      || !validStudioPricedBoardStudies(priced.boardStudies)
+      || !priced.boardStudies.some((item) => item.artifactId === job.input.result.artifactId && item.workDigest === job.workDigest)
+      || !priced.items?.some((item) => item.stageId === "storyboard" && item.operationClass === "board-study"
+        && item.subject === job.input.result.artifactId && item.state === "priced")) {
+      await rt.db.transaction(async (tx) => {
+        const checked = await assertStudioStudyRequestCurrent(tx, address, current);
+        tx.set(studioStudyRequestPath(address, current.stageId), { ...checked, priceNeeded: true });
+      });
+      return { outcome: "waiting", boardChanged, reason: "the confirmed rejection price no longer names this study" };
+    }
+  }
   if (current.priceWake !== undefined && (current.priceWake.epoch !== epoch
-    || !current.priceWake.jobs.some((item) => item.logicalStepId === job.logicalStepId && item.inputDigest === job.inputDigest))) {
+    || !current.priceWake.jobs.some((item) => item.logicalStepId === job.logicalStepId && item.inputDigest === job.inputDigest
+      && (current.stageId !== "storyboard" || item.workDigest === job.workDigest)))) {
     await rt.db.transaction(async (tx) => {
       const checked = await assertStudioStudyRequestCurrent(tx, address, current);
       tx.set(studioStudyRequestPath(address, current.stageId), { ...checked, priceNeeded: true });
@@ -99,7 +136,15 @@ async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request
     return { outcome: "waiting", boardChanged, reason: "the confirmed study price no longer names this work" };
   }
   if (pass !== null && !pass.named.has(`${job.logicalStepId}\n${job.inputDigest}`)) return { outcome: "waiting", boardChanged, reason: "the Resume release does not name the next study job" };
-  const enqueued = await enqueueStudioMediaJob(rt.db, address, job.input, {
+  const authorized = job.input.studyAuthorization === undefined ? job.input : {
+    ...job.input,
+    studyAuthorization: { ...job.input.studyAuthorization, request: {
+      stageId: current.stageId, trigger: current.trigger, epoch: current.authorizedEpoch, budgetId: budget.spendBudgetId,
+      ...(current.releaseHoldId === undefined ? {} : { releaseHoldId: current.releaseHoldId }),
+      ...(job.workDigest === undefined ? {} : { workDigest: job.workDigest }),
+    } },
+  };
+  const enqueued = await enqueueStudioMediaJob(rt.db, address, authorized, {
     ...(rt.clock === undefined ? {} : { clock: rt.clock }),
     expectedWorkEpoch: epoch,
     // The study counts against the price confirmed for what started it: the call, or the rejection.
@@ -247,7 +292,8 @@ export async function prepareStudioStudyContinuation(rt: StudioRuntime, address:
   }
   const priced = request.priceWake;
   const eligible = priced === undefined ? plan.jobs : plan.jobs.slice(0, (() => {
-    const firstUnpriced = plan.jobs.findIndex((job) => !priced.jobs.some((item) => item.logicalStepId === job.logicalStepId && item.inputDigest === job.inputDigest));
+    const firstUnpriced = plan.jobs.findIndex((job) => !priced.jobs.some((item) => item.logicalStepId === job.logicalStepId && item.inputDigest === job.inputDigest
+      && (request.stageId !== "storyboard" || item.workDigest === job.workDigest)));
     return firstUnpriced === -1 ? plan.jobs.length : firstUnpriced;
   })());
   if (eligible.length === 0) return { availability: "waiting", reason: "price", jobs: [], revalidate };

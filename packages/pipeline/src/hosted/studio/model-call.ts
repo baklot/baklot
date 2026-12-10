@@ -5,7 +5,7 @@ import { creativeStationSchema, type CreativeStation } from "../../../../core/sr
 import { studioReviewRenditionFile, studioReviewRenditionSchema, type StudioReviewItems, type StudioReviewRenditionRef } from "../../../../core/src/studio/review-media.ts";
 export type { StudioReviewRendition, StudioReviewRenditionRef } from "../../../../core/src/studio/review-media.ts";
 import { OPERATION_CLASSES, type OperationClass } from "../../../../core/src/operation-classes.ts";
-import { selectProvider, type SelectionQuote, type UnitRequirements } from "../../../../core/src/provider-selection.ts";
+import type { SelectionQuote } from "../../../../core/src/provider-selection.ts";
 import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
 import { studioRouteFor } from "../../../../core/src/provider-endpoints.ts";
 import { withHostedExecution, withHostedSpendAuthority, type ArmFreeSend } from "../../../../core/src/spend-authority.ts";
@@ -17,14 +17,17 @@ import { prepareOperationIndexTransition, verifyPreparedActionOperationMembershi
 import type { OperationLedgerLayer } from "../operation-ledger.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
 import { canonicalStateJson } from "../state-values.ts";
-import { StudioCallBudgetExceeded, StudioEditorialBudgetUnconfirmed } from "./call-budget.ts";
-import { admitStudioRequest, capIn, loadStudioAdmissionFacts, selectionDraftOver, sharedAddressDraftOver, storedRoutingOf, studioReadmissionRemaining, StudioAdmissionHeld, StudioCatalogChanged, type StudioReadmissionBound, type StudioSelectionPlan, type StudioStateFence } from "./admission.ts";
+import { assertStudioGateInstrumentAuthority, assertStudioGateInstrumentDebit, markStudioShotReadSlotsSettled, studioShotInstrumentStep, StudioCallBudgetExceeded, StudioEditorialBudgetUnconfirmed, type StudioGateInstrumentAuthority } from "./call-budget.ts";
+import { readStudioJudgedRead, studioJudgedReadMatches, studioJudgedReadPath, type StudioJudgedReadRecord, type StudioJudgedReadVerdicts } from "./judged-read-record.ts";
+import { studioShotAcceptedWorkIdentity } from "./shot-acceptance.ts";
+import { admitStudioRequest, capIn, loadStudioAdmissionFacts, studioReadmissionRemaining, StudioAdmissionHeld, StudioCatalogChanged, type StudioReadmissionBound, type StudioStateFence } from "./admission.ts";
+import { selectStudioModelCandidates } from "./model-routing.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
-import { issueStudioConsentWireClearance, revokeStudioConsentWireClearance, StudioConsentFenceMoved, StudioConsentHeld, type StudioConsentFence, type StudioConsentWireClearance, type StudioConsentWireGrant } from "./audio/consent-fence.ts";
+import { issueStudioConsentWireClearance, revokeStudioConsentWireClearance, type StudioConsentFence, type StudioConsentWireClearance, type StudioConsentWireGrant } from "./audio/consent-fence.ts";
 import { assertStudioLease, type StudioAddress } from "./controller-core.ts";
 import { studioDigest, studioReviewHeadPath, type StudioInputRef, type StudioPreparedTransport } from "./contract.ts";
 import type { StudioGenerationClaim } from "./generation-claim.ts";
-import { interpretationQuote, quoteRefusal, rateGeminiInterpretationReceipt, rateOpenAIInterpretationReceipt, type InterpretationFacts, type InterpretationMediaKind, type InterpretationUsageEvidence } from "./interpretation-pricing.ts";
+import { interpretationQuote, quoteRefusal, rateGeminiInterpretationReceipt, rateOpenAIInterpretationReceipt, type InterpretationFacts, type InterpretationUsageEvidence } from "./interpretation-pricing.ts";
 import { STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import { StudioChecksBudgetHeld, checksSpendHeldAs } from "./checks-budget.ts";
 import { isStudioState } from "./kind.ts";
@@ -57,6 +60,7 @@ export interface StudioModelCallRequest {
 export interface StudioModelCallResult {
  readonly answer: Json;
  readonly operationId: string;
+ readonly judged?: StudioJudgedReadVerdicts;
  readonly provider: string;
  readonly model: string;
  readonly settledMicros: number;
@@ -88,8 +92,11 @@ export interface StudioModelCallOptions {
  readonly readInput: (address: StudioAddress, claim: StudioGenerationClaim, input: StudioModelInput) => Promise<Uint8Array>;
  /** Reads only through tx and throws if the caller's state moved before free work, admission or dispatch. */
  readonly callerGuard?: (tx: StateTransaction) => Promise<void>;
+ readonly gateInstrument?: StudioGateInstrumentAuthority;
  /** The consent fence the send is made under: prepared outside any transaction over the lineage the call reads, and checked by the dispatch transaction. */
  readonly consent: StudioConsentFence;
+ /** Derive the gate's verdict before settlement so the paid read can be resumed without another send. */
+ readonly judgedRead?: (answer: Json, source: { readonly operationId: string; readonly provider: string; readonly model: string }) => StudioJudgedReadVerdicts;
  /**
   * The most this action may spend across all its attempts, as approved before the first send. Each attempt is admitted against what the
   * earlier attempts left of it, and the cap read at dispatch is held to the same remainder, so a cap raised after the approval cannot lift it.
@@ -169,10 +176,6 @@ async function fenceOf(reader: Pick<StateTransaction, "get">, address: StudioAdd
  return { artifacts, reviewSequence: head?.sequence ?? null };
 }
 
-function readerDetail(parts: readonly StudioModelPart[]): string {
- const kind = parts.some((part) => part.kind === "video") ? "video" : parts.some((part) => part.kind === "audio") ? "sound" : "pictures";
- return `no model on your keys can read ${kind}`;
-}
 
 type StudioModelMediaPart = Exclude<StudioModelPart, { readonly kind: "text" }>;
 
@@ -290,6 +293,19 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
    await assertStudioWorkActive(db, address, claim.lease.workEpoch ?? null);
   }
  };
+ const assertInstrument = async (reader: Pick<StateTransaction, "get">, operation?: ProviderOperation) => {
+  if (request.operationClass !== "gate-instrument") return null;
+  if (options.gateInstrument !== undefined && (options.gateInstrument.requestDigest !== studioDigest(request) || options.gateInstrument.stationId !== request.stationId)) {
+   throw new StateConflict("the judged model request changed");
+  }
+  const match = await assertStudioGateInstrumentAuthority(reader, address, actionId, claim.lease, options.gateInstrument);
+  if (match === null) return null;
+  if (options.callerGuard === undefined) throw new StateConflict("the judged instrument guard is unavailable");
+  if (options.logicalStepId !== studioShotInstrumentStep(actionId, match.slot)) throw new StateConflict("the judged model step changed");
+  if (operation !== undefined) await assertStudioGateInstrumentDebit(reader, address, match, operation);
+  return match;
+ };
+ const instrumentMatch = await db.transaction((tx) => assertInstrument(tx));
  await authorize();
  const operationPath = hostedOperationPath(address.accountId, await currentHostedOperationId(db, address.accountId, address.productionId, options.logicalStepId));
  const recovery = new OperationRepository(db, address.accountId, { maxClockSkewMs: skew, clock, authority: recoveryAuthority });
@@ -327,6 +343,19 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   if (previous.productionId !== address.productionId || previous.parentActionId !== actionId || previous.logicalStepId !== options.logicalStepId ||
    previous.inputBindingDigest !== operationInputDigest({ provider: previous.provider, model: previous.model, request } as unknown as Json)) {
    throw new StateConflict("the model step request changed after its first admission");
+  }
+  if (instrumentMatch !== null && options.judgedRead !== undefined && previous.state === "settled") {
+   const saved = await db.transaction(async (tx) => {
+    const current = await tx.get<ProviderOperation>(operationPath);
+    if (current === null || current.id !== previous!.id || current.state !== "settled") throw new StateConflict("the model step moved");
+    await guard(tx, current);
+    if (options.callerGuard) await options.callerGuard(tx);
+    const match = await assertInstrument(tx, current);
+    return match === null ? null : readStudioJudgedRead(tx, address, current, match.slot);
+   });
+   if (saved === null) throw new StudioModelCallRefused("invalid_answer", previous.id, "the settled read has no usable recorded answer");
+   return { answer: null, judged: { usable: saved.usable, checks: saved.checks }, operationId: previous.id,
+    provider: previous.provider, model: previous.model, settledMicros: previous.accounting?.basis === "metered_list_price" ? previous.accounting.provisionalMicros : previous.actualMicros ?? 0, provisional: true };
   }
   if (previous.state === "reserved" || (previous.state === "dispatching" && previous.dispatchConsumed === false)) {
    try {
@@ -386,8 +415,6 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   if (!items || items.ref.digest !== input.rendition.index) throw new StateConflict("the review rendition is no longer current");
   renditionItems.set(items.ref.digest, items);
  }
- const modalities: InterpretationMediaKind[] = [...new Set(media.flatMap((part) => part.kind === "video" ? ["video", "image", "audio"] as InterpretationMediaKind[] : [part.kind]))];
- const required = [...new Set(media.map((part) => part.kind === "image" ? "readsImages" as const : part.kind === "video" ? "readsVideo" as const : "readsAudio" as const))];
  const fence = await fenceOf(db, address);
  const loaded = await loadStudioAdmissionFacts(db, address, request.operationClass, clock, catalog(), request.stationId);
  const approved = options.ceilingMicros;
@@ -397,36 +424,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
  const remainingNow = await approvedRemaining(db);
  if (remainingNow === 0) throw new StudioAdmissionHeld("spend_refused", "the approved ceiling has no room remaining");
  const facts = remainingNow === null || loaded.cap.kind !== "set" ? loaded : { ...loaded, cap: { kind: "set" as const, maxOperationMicroUsd: Math.min(loaded.cap.maxOperationMicroUsd, remainingNow) } };
- const requirements: UnitRequirements = { generatorProhibited: false, capabilities: required, limits: {}, commercialUse: options.commercial !== false };
- let plan: StudioSelectionPlan;
- if (address.productionId === STUDIO_LIBRARY_PRODUCTION_ID || address.productionId === STUDIO_CHECKS_PRODUCTION_ID) {
-  if (address.productionId === STUDIO_CHECKS_PRODUCTION_ID) {
-   // The Checks budget is the ceiling: unset and spent are refused before the cap, the route or any quote is read.
-   if (!facts.productionBudgetSet) throw new StudioChecksBudgetHeld("checks_budget_unset");
-   if (facts.budgets.production.breached || facts.budgets.production.availableMicroUsd <= 0) throw new StudioChecksBudgetHeld("checks_budget_spent");
-  }
-  if (facts.cap.kind === "unset") throw new StudioAdmissionHeld("spend_refused", `no operation cap is set for ${request.operationClass}`);
-  plan = sharedAddressDraftOver({ accountId: address.accountId, operationClass: request.operationClass, facts, requirements, pin: request.pin, maxOperationMicroUsd: facts.cap.maxOperationMicroUsd });
- } else {
-  const routing = await storedRoutingOf(db, address, `routing/class/${request.operationClass}`);
-  plan = selectionDraftOver({ accountId: address.accountId, operationClass: request.operationClass, facts, requirements, routing: () => ({ classRecord: routing, shotRecord: null }) });
-  if (plan.status === "ready" && request.pin !== null) plan = { ...plan, draft: { ...plan.draft, input: { ...plan.draft.input, rule: { ...plan.draft.input.rule, mode: "pinned", pin: request.pin, fallback: false } } } };
- }
- if (plan.status === "held") throw new StudioAdmissionHeld(plan.reason, plan.detail);
- const selectionPin = plan.draft.input.rule.mode === "pinned" ? plan.draft.input.rule.pin : undefined;
- if (selectionPin !== undefined && !("identity" in selectionPin) && !plan.draft.input.rule.permitted.some((candidate) => candidate.provider === selectionPin.provider && candidate.model === selectionPin.model)) {
-  throw new StudioAdmissionHeld("route_unavailable", `the pinned model ${selectionPin.provider}/${selectionPin.model} is not permitted`);
- }
- if (selectionPin !== undefined && !("identity" in selectionPin)) {
-  plan = { ...plan, draft: { ...plan.draft, input: { ...plan.draft.input, candidates: plan.draft.input.candidates.filter((candidate) => candidate.provider === selectionPin.provider && candidate.model === selectionPin.model) } } };
- }
- const preliminary = selectProvider({ ...plan.draft.input, quotes: [] });
- if (preliminary.status === "refused") throw new StateConflict(preliminary.detail);
- const eligible = preliminary.considered.filter((row) => row.excluded?.step === 7 && row.excluded.code === "no_quote").filter((model) => {
-  const modelFacts = port.factsOf(model.provider, model.model);
-  return modelFacts !== null && quoteRefusal(modelFacts, facts.nowDate, { outputCap: request.maxOutputTokens, modalities }) === null;
- });
- if (eligible.length === 0 && media.length > 0) throw new StudioAdmissionHeld("route_unavailable", readerDetail(request.parts));
+ const { plan, eligible, modalities } = await selectStudioModelCandidates({ db, address, request, facts, port, commercial: options.commercial !== false });
  const currentFence = await fenceOf(db, address);
  if (currentFence.artifacts !== fence.artifacts || currentFence.reviewSequence !== fence.reviewSequence) throw new StateConflict("studio artifacts or reviews moved during admission");
  const uploaded: { readonly name: string; readonly options: { readonly apiKey: string; readonly authorize: () => Promise<void>; readonly arm: ArmFreeSend } }[] = [];
@@ -444,6 +442,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   if (current.artifacts !== fence.artifacts || current.reviewSequence !== fence.reviewSequence) throw new StateConflict("studio artifacts or reviews moved during admission");
   if (renditions.length > 0) await assertRenditionsCurrent(tx, address, renditions, renditionItems);
   if (options.callerGuard) await options.callerGuard(tx);
+  await assertInstrument(tx);
  };
  const armFree = (kind: "count" | "files", provider: string, credentialRevision: number, source: unknown): ArmFreeSend =>
   (wire) => armStudioSendPermit({ db, clock, maxClockSkewMs: skew }, address, {
@@ -551,6 +550,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
    if (current.artifacts !== fence.artifacts || current.reviewSequence !== fence.reviewSequence) throw new StateConflict("studio artifacts or reviews moved after admission");
    if (renditions.length > 0) await assertRenditionsCurrent(tx, address, renditions, renditionItems);
    if (options.callerGuard) await options.callerGuard(tx);
+   await assertInstrument(tx);
   };
   // The wire clearance minted by the dispatch transaction, held until the send consumes it or the attempt ends.
   const wireMint: { clearance: StudioConsentWireClearance | null } = { clearance: null };
@@ -559,11 +559,12 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
     if (preparedMembership) await verifyPreparedActionOperationMembershipInTransaction(tx, address.accountId, preparedMembership);
     await verify(tx);
     if (context.logicalStepId !== options.logicalStepId || context.inputBindingDigest !== prepared.requestDigest) throw new StateConflict("model admission binding changed");
-    return prepared.quote;
+    return { ...prepared.quote, ...(options.gateInstrument === undefined ? {} : { shotInstrument: options.gateInstrument }) };
    },
    dispatch: async (tx, context) => {
     await verify(tx);
     const op = context.operation;
+    await assertInstrument(tx, op);
     if (op.operationClass !== request.operationClass || op.requestDigest !== prepared.requestDigest || op.transportDigest !== prepared.transportDigest || op.quoteDigest !== prepared.quote.quoteDigest) throw new StateConflict("model dispatch binding changed");
     // Consuming the dispatch permit releases the wire. Its clearance is minted here, after the consent fence is asserted in this transaction.
     if (op.state === "dispatching" && op.dispatchConsumed === false && op.dispatchNonce !== null) {
@@ -578,7 +579,27 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
     return { basis: "metered_list_price", micros: evidence.ledgerMicros, evidenceDigest: digest };
    },
   };
-  const operations = new OperationRepository(db, address.accountId, { maxClockSkewMs: skew, clock, authority });
+  let pendingJudged: { readonly record: StudioJudgedReadRecord; readonly micros: number; readonly evidenceDigest: string } | null = null;
+  const operations = new OperationRepository(db, address.accountId, { maxClockSkewMs: skew, clock, authority, onSettled: async (tx, settled) => {
+   const pending = pendingJudged;
+   const view: ProviderOperation = pending === null ? settled : { ...settled, resultDigest: pending.record.resultDigest,
+    costEvidenceDigest: pending.evidenceDigest, actualMicros: null, accounting: { schema: 1, basis: "metered_list_price", provisionalMicros: pending.micros } };
+   let create = false;
+   if (pending !== null) {
+    const existing = await tx.get<unknown>(studioJudgedReadPath(address, settled.id));
+    if (existing !== null) {
+     let identical = false;
+     try { identical = canonicalStateJson(existing) === canonicalStateJson(pending.record); } catch { /* Malformed records are conflicts too. */ }
+     if (!identical) throw new StateConflict("judged read record changed");
+    }
+    create = existing === null;
+   }
+   const mark = await markStudioShotReadSlotsSettled(tx, address, view, pending?.record);
+   return () => {
+    if (create && pending !== null) tx.create(studioJudgedReadPath(address, settled.id), pending.record);
+    mark();
+   };
+  } });
   const begun = await operations.beginOperation({ productionId: address.productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, logicalStepId: options.logicalStepId, inputBindingDigest: prepared.requestDigest }).catch((error: unknown) => {
    if (error instanceof StudioCallBudgetExceeded || error instanceof StudioEditorialBudgetUnconfirmed) throw new StudioAdmissionHeld("spend_refused", error.message);
    if (error instanceof StateConflict && error.message === "resume release cap exceeded") throw new StudioAdmissionHeld("spend_refused", "the reviewed Resume spending ceiling has no room for this request");
@@ -646,11 +667,12 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   let unsafeResponse = false;
   const consentRefused: { error: StateConflict | null } = { error: null };
   const checkConsentBeforeWire = async (): Promise<void> => {
-   if (!options.callerGuard) return;
-   try { await db.transaction((tx) => options.callerGuard!(tx)); }
+   try { await db.transaction(async (tx) => {
+    if (options.callerGuard) await options.callerGuard(tx);
+    await assertInstrument(tx, operation);
+   }); }
    catch (error) {
-    if (error instanceof StudioConsentHeld || error instanceof StudioConsentFenceMoved
-     || (options.consent.medium === "audio" && error instanceof StateConflict && error.message === "binding_moved")) consentRefused.error = error;
+    if (error instanceof StateConflict) consentRefused.error = error;
     throw error;
    }
   };
@@ -733,17 +755,38 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
    if (existing !== null && operationInputDigest(existing as unknown as Json) !== operationInputDigest(evidence as unknown as Json)) throw new StateConflict("usage evidence conflict");
    if (existing === null) tx.create(path, evidence as unknown as Json);
   });
-  await operations.recordResultAndAccount(permit, digest, evidence.evidenceDigest, { guard });
   let answer: unknown;
   try { answer = outcome.answer === null ? undefined : JSON.parse(outcome.answer); } catch { answer = undefined; }
-  if (answer === undefined) throw new StudioModelCallRefused("invalid_answer", operation.id, "the answer did not match the requested schema", { kind: "parse" });
-  if (!validate(answer)) {
+  let invalid: StudioModelCallRefused | null = null;
+  if (answer === undefined) invalid = new StudioModelCallRefused("invalid_answer", operation.id, "the answer did not match the requested schema", { kind: "parse" });
+  else if (!validate(answer)) {
    const first = validate.errors?.[0];
    const keyword = first && /^[A-Za-z][A-Za-z0-9_$]{0,63}$/.test(first.keyword) ? first.keyword : "schema";
    const schemaPath = first && /^#[A-Za-z0-9_~./%-]{0,240}$/.test(first.schemaPath) ? first.schemaPath : "#";
-   throw new StudioModelCallRefused("invalid_answer", operation.id, "the answer did not match the requested schema", { kind: "schema", keyword, schemaPath });
+   invalid = new StudioModelCallRefused("invalid_answer", operation.id, "the answer did not match the requested schema", { kind: "schema", keyword, schemaPath });
   }
-  return { answer: answer as Json, operationId: operation.id, provider: prepared.chosen.provider, model: prepared.chosen.model, settledMicros: evidence.ledgerMicros, provisional: true };
+  let judged: StudioJudgedReadVerdicts | undefined;
+  if (invalid === null && options.judgedRead !== undefined) {
+   try {
+    judged = options.judgedRead(answer as Json, { operationId: operation.id, provider: prepared.chosen.provider, model: prepared.chosen.model });
+    if (instrumentMatch !== null) {
+     const record: StudioJudgedReadRecord = { format: "studio-judged-read-v1", accountId: address.accountId, productionId: address.productionId,
+      actionId, operationId: operation.id, slotId: studioShotAcceptedWorkIdentity(instrumentMatch.slot), logicalStepId: options.logicalStepId,
+      dispatchNonce: permit.nonce, resultDigest: digest, ...judged };
+     const view: ProviderOperation = { ...operation, state: "settled", dispatchConsumed: true, dispatchNonce: permit.nonce, resultDigest: digest,
+      actualMicros: null, costEvidenceDigest: evidence.evidenceDigest,
+      accounting: { schema: 1, basis: "metered_list_price", provisionalMicros: evidence.ledgerMicros } };
+     if (studioJudgedReadMatches(record, address, view, instrumentMatch.slot) === null) throw new Error("invalid judged read");
+     pendingJudged = { record, micros: evidence.ledgerMicros, evidenceDigest: evidence.evidenceDigest };
+    }
+   } catch {
+    judged = undefined;
+    invalid = new StudioModelCallRefused("invalid_answer", operation.id, "the read did not give a complete answer");
+   }
+  }
+  await operations.recordResultAndAccount(permit, digest, evidence.evidenceDigest, { guard });
+  if (invalid !== null) throw invalid;
+  return { answer: answer as Json, ...(judged === undefined ? {} : { judged }), operationId: operation.id, provider: prepared.chosen.provider, model: prepared.chosen.model, settledMicros: evidence.ledgerMicros, provisional: true };
  } finally {
   const cleanup = await Promise.allSettled(uploaded.map(async (file) => {
    await file.options.authorize();

@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "id": "client-mark",
+  "name": "Client mark",
+  "sentence": "Place the supplied mark in the still.",
+  "fixed": false,
+  "form": "modifier",
+  "modifies": "still",
+  "phase": {
+    "stage": "sources",
+    "rank": 3
+  },
+  "data": {
+    "kind": "contract",
+    "pointers": [
+      "/clientMark"
+    ]
+  },
+  "binds": [],
+  "makes": null,
+  "ask": null,
+  "work": [],
+  "requires": {
+    "sources": [
+      "generated",
+      "composite",
+      "ui_capture",
+      "source_excerpt"
+    ],
+    "elements": [],
+    "capabilities": [],
+    "asks": []
+  },
+  "checks": [],
+  "approval": {
+    "rides": "shot-plan",
+    "line": "Accepted with the Shot list."
+  },
+  "pick": {
+    "when": [],
+    "never": []
+  },
+  "licence": {
+    "tools": [],
+    "models": "none"
+  },
+  "status": "blocked",
+  "blockedBy": [
+    {
+      "kind": "implementation",
+      "ref": "client-mark",
+      "line": "Mark placement is not available here yet."
+    }
+  ]
+}

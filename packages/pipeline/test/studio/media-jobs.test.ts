@@ -16,6 +16,7 @@ import { artifactTypeSchema, type CreativeStation, type EngineGate, type Princip
 import { createAtlasWireFake } from "../../../providers/test/wire-fakes/atlas.ts";
 import { createFalWireFake } from "../../../providers/test/wire-fakes/fal.ts";
 import { mountStudioWireFakes } from "../../../providers/test/wire-fakes/mounts.ts";
+import { syntheticPng } from "../../../providers/test/wire-fakes/png.ts";
 import { createStudioFalQueueTransport } from "../../../cli/src/studio/fal-queue-transport.ts";
 import { createStudioStillTransport } from "../../../cli/src/studio/still-transport.ts";
 import { createStudioTransport } from "../../../cli/src/studio/transport.ts";
@@ -34,7 +35,8 @@ import { hostedAccountKey, hostedActionPath, hostedProductionPath, ProductionRep
 import type { ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import { commitStudioTransition, loadStudioRun, readStudioHead, studioProduction } from "../../src/hosted/studio/controller-core.ts";
-import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
+import { loadStudioBindingState, readStudioProductionView } from "../../src/hosted/studio/controller.ts";
+import { graphStateOf } from "../../src/hosted/studio/evaluation.ts";
 import { enqueueFundedGeneration as enqueueStudioGeneration, enqueueFundedMediaJob, fundBudget } from "./funding.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest, studioGateBinding } from "../../src/hosted/studio/graph.ts";
 import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision, recordStudioDecision } from "../../src/hosted/studio/review.ts";
@@ -59,17 +61,22 @@ import { authorizeStudioQuoteRead, recordStudioQuoteEvidence, STUDIO_QUOTE_EVIDE
 import { clearStudioOpenWork, readStudioOpenWork } from "../../src/hosted/studio/work-index.ts";
 import { markStudioOpenWork } from "../../src/hosted/studio/open-work-index.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../../src/hosted/workflow-graph.ts";
-import { MemoryArtifacts } from "./fixtures/produce-flow.ts";
+import { clock as fixtureClock, generate, judgeStillGate, lockIntent, MemoryArtifacts, reviewStills, runtimeOf, seedWorld } from "./fixtures/produce-flow.ts";
+import { spend } from "./fixtures/l-prod-world.ts";
 import { F3_ACCOUNT_ID, F3_OWNER_ID, F3_PRODUCTION_ID, F3_SHOT_IDS, f3Documents, f3Policy, f3Release, seedF3 } from "./fixtures/produce-production.ts";
 
 const ACCOUNT = F3_ACCOUNT_ID;
 const ADDRESS = { accountId: ACCOUNT, productionId: F3_PRODUCTION_ID };
 const LIBRARY = studioLibraryAddress(ACCOUNT);
 // Library makes use their fee flow; animatic sources use the greenlight's budget.
-const enqueueStudioMediaJob: typeof enqueueUnfundedMediaJob = (db, address, input, options) =>
- address.productionId === LIBRARY.productionId || input.requiresGreenlight === true
-  ? enqueueUnfundedMediaJob(db, address, input, options)
-  : enqueueFundedMediaJob(db, address, input, options);
+const enqueueStudioMediaJob: typeof enqueueUnfundedMediaJob = (db, address, input, options) => {
+ const scoped = address.productionId !== LIBRARY.productionId && (input.result.type === "shot-still" || input.result.type === "take")
+  ? { ...options, release: options?.release ?? f3Release() }
+  : options;
+ return address.productionId === LIBRARY.productionId || input.requiresGreenlight === true
+  ? enqueueUnfundedMediaJob(db, address, input, scoped)
+  : enqueueFundedMediaJob(db, address, input, scoped);
+};
 const NOW = Date.UTC(2026, 10, 16);
 const UNKNOWN = { unknown: true } as const;
 const fact = <T>(value: T): Fact<T> => ({ value, source: { kind: "measurement", observedAt: "2026-11-16T00:00:00Z" } });
@@ -115,12 +122,22 @@ const TEST_MODELS: Partial<Record<OperationClass, Record<string, string>>> = {
  "score": { kie: "suno/v6", atlasCloud: "suno/chirp-v6" },
 };
 async function world(operationClass: OperationClass, providers: readonly string[], options: { library?: boolean; routing?: boolean; prices?: Readonly<Record<string, number>>; models?: Readonly<Record<string, string>> } = {}): Promise<Harness> {
- const db = new MemoryStateDatabase();
+ const picture = operationClass === "still-edit" || operationClass === "shot-edit" || operationClass === "lip-sync" ? await seedWorld() : null;
+ const db = picture?.db ?? new MemoryStateDatabase();
  const store = new MemoryArtifacts();
  const entries = providers.map((provider) => entry(provider, options.models?.[provider] ?? TEST_MODELS[operationClass]?.[provider] ?? `test-${provider}`, operationClass));
  const catalog = catalogOf(entries);
  const routing = defaultClassRoutingRecords({ productionId: ADDRESS.productionId, catalog: entries }).records;
- await commissionStudioProduction(db, { ...ADDRESS, budgetLimitMicros: 100_000, policy: f3Policy(), ...(options.routing === false ? {} : { classRouting: routing }) }, { clock: () => NOW });
+ if (picture === null) {
+  await commissionStudioProduction(db, { ...ADDRESS, budgetLimitMicros: 100_000, policy: f3Policy(), ...(options.routing === false ? {} : { classRouting: routing }) }, { clock: () => NOW });
+ } else {
+  for (const record of routing) {
+   const artifactId = `routing/class/${record.scope.operationClass}`;
+   const current = await readStudioArtifact(db, { ...ADDRESS, artifactId });
+   await writeStudioArtifact(db, { ...ADDRESS, artifactId, type: "routing", baseRevision: current?.revision.revision ?? null, content: record as unknown as Json, author: { kind: "person", accountId: ACCOUNT }, origin: "human_edit", summary: "Test routing", lineage: { from: "human_input" } }, { clock: fixtureClock });
+  }
+  await lockIntent(db, picture.release);
+ }
  if (operationClass === "board-study") {
   await placeStudioProduction(db, ADDRESS, { kind: "person", accountId: ACCOUNT }, { client: { projectId: "own" }, part: null }, null, { clock: () => NOW });
   for (const doc of f3Documents()) await writeStudioArtifact(db, { lineage: { from: "human_input" }, ...ADDRESS, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content: doc.content, author: { kind: "person", accountId: ACCOUNT }, origin: "human_edit", summary: "Board fixture" }, { clock: () => NOW });
@@ -128,8 +145,15 @@ async function world(operationClass: OperationClass, providers: readonly string[
  const budget = new BudgetRepository(db, ACCOUNT);
  if (options.library) await ensureStudioLibrary(db, ACCOUNT);
  await db.transaction(async (tx) => {
-  tx.create(operationClassSettingsPath(ACCOUNT), { schemaVersion: 1, revision: 1, classes: { [operationClass]: { maxOperationMicroUsd: 1000 } } });
-  for (const provider of providers) tx.create(`providerCredentials/${hostedCredentialDocumentId(ACCOUNT, provider)}`, { schema: 1, revision: 1, state: "active" });
+  const settings = { schemaVersion: 1, revision: 1, classes: { [operationClass]: { maxOperationMicroUsd: 1000 } } };
+  if (picture === null) tx.create(operationClassSettingsPath(ACCOUNT), settings);
+  else tx.set(operationClassSettingsPath(ACCOUNT), settings);
+  for (const provider of providers) {
+   const path = `providerCredentials/${hostedCredentialDocumentId(ACCOUNT, provider)}`;
+   const credential = { schema: 1, revision: 1, state: "active" };
+   if (picture === null) tx.create(path, credential);
+   else tx.set(path, credential);
+  }
  });
  const sent: StudioMediaRequest[] = [];
  const quoted: StudioMediaRequest[] = [];
@@ -162,7 +186,7 @@ async function world(operationClass: OperationClass, providers: readonly string[
   }
  };
  const runtime: StudioMediaRuntime = {
-  release: f3Release(), transport, quotes, artifacts: store, credentials: { forOperation: async () => "test-key", forRead: async () => "test-key" }, pricing: { trustedTariffKeys: {}, quoteMaxAgeMs: null }, catalog: () => catalog,
+  release: picture?.release ?? f3Release(), transport, quotes, artifacts: store, credentials: { forOperation: async () => "test-key", forRead: async () => "test-key" }, pricing: { trustedTariffKeys: {}, quoteMaxAgeMs: null }, catalog: () => catalog,
   maxClockSkewMs: 0, workerId: "media-test", leaseMs: 1000, clock: () => now, measuredDuration: async () => duration,
   downloadMedia: async () => { throw new Error("this fake does not download"); },
  };
@@ -179,9 +203,44 @@ async function inputMedia(w: Harness, kind: "image" | "video" | "audio", address
  return { artifactId, revision: 1, digest: stored.digest, mediaType, durationSeconds: kind === "image" ? null : 999 };
 }
 
+/** Seed current picture inputs from the approved F3 board without creating paid operations. */
+async function pictureInput(w: Harness, type: "shot-still" | "take"): Promise<StudioInputRef> {
+ const stillId = "shot-still/SH02/1";
+ let still = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: stillId });
+ if (still === null) {
+  const study = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: "board-study/SH02" });
+  if (study === null) throw new Error("approved board study missing");
+  const ref = { artifactId: study.revision.artifactId, revision: study.revision.revision, digest: study.revision.digest };
+  const binding = studioArtifactInputDigest(await loadStudioBindingState(w.db, ADDRESS, w.runtime.release), stillId);
+  if (!binding.ok) throw new Error(`still inputs unavailable: ${binding.reasons.join("; ")}`);
+  const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: ADDRESS.productionId, unitId: "shot/SH02", operation: "fixture-still" }, state: w.db, store: w.store });
+  const stored = await owned.put(syntheticPng(320, 180), "image/png");
+  await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: stillId, type: "shot-still", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Still from the approved board study", lineage: { from: "sources", refs: [ref] }, inputs: [ref], inputDigest: binding.digest }, { clock: fixtureClock });
+  still = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: stillId });
+ }
+ if (still === null) throw new Error("still missing");
+ if (type === "shot-still") return { artifactId: stillId, revision: still.revision.revision, digest: still.revision.digest, mediaType: "image/png", durationSeconds: null };
+ const takeId = "take/SH02/1";
+ let take = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: takeId });
+ if (take === null) {
+  const runtime = { ...runtimeOf(w.runtime.release, spend), artifacts: w.store };
+  await judgeStillGate(w.db, runtime, w.runtime.release, "SH02");
+  await reviewStills(w.db, w.runtime.release, ["SH02"], { SH02: "approve" });
+  const ref = { artifactId: stillId, revision: still.revision.revision, digest: still.revision.digest };
+  const binding = studioArtifactInputDigest(graphStateOf((await readStudioProductionView(w.db, ADDRESS, w.runtime.release)).state), takeId);
+  if (!binding.ok) throw new Error(`take inputs unavailable: ${binding.reasons.join("; ")}`);
+  const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: ADDRESS.productionId, unitId: "shot/SH02", operation: "fixture-take" }, state: w.db, store: w.store });
+  const stored = await owned.put("same-shot take", "video/mp4");
+  await writeStudioArtifact(w.db, { ...ADDRESS, artifactId: takeId, type: "take", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Take from the approved still", lineage: { from: "sources", refs: [ref] }, inputs: [ref], inputDigest: binding.digest }, { clock: fixtureClock });
+  take = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: takeId });
+ }
+ if (take === null) throw new Error("take missing");
+ return { artifactId: takeId, revision: take.revision.revision, digest: take.revision.digest, mediaType: "video/mp4", durationSeconds: 999 };
+}
+
 async function inputFor(w: Harness, operationClass: OperationClass, address = ADDRESS): Promise<StudioMediaJobInput> {
- const image = () => inputMedia(w, "image", address);
- const video = () => inputMedia(w, "video", address);
+ const image = () => address.productionId === LIBRARY.productionId || operationClass === "model-3d" ? inputMedia(w, "image", address) : pictureInput(w, "shot-still");
+ const video = () => address.productionId === LIBRARY.productionId ? inputMedia(w, "video", address) : pictureInput(w, "take");
  const audio = () => inputMedia(w, "audio", address);
  let draft: StudioMediaRequestDraft;
  switch (operationClass) {
@@ -198,7 +257,8 @@ async function inputFor(w: Harness, operationClass: OperationClass, address = AD
  const definition = OPERATION_CLASSES[operationClass];
  const stationId = address.productionId === LIBRARY.productionId ? null : definition.owningStation.kind === "fixed" ? definition.owningStation.station as CreativeStation : "sources";
  const output = operationClass === "poc-study" ? "poc-study" : operationClass === "board-study" ? "board-study" : operationClass === "still-edit" ? "shot-still" : operationClass === "shot-edit" || operationClass === "lip-sync" ? "take" : operationClass === "model-3d" ? "source" : operationClass === "scratch-narration" || operationClass === "final-voice" ? "voice-take" : operationClass === "sound-effect" ? "sound" : "score-take";
- return { operationClass, unit: { kind: "test", id: "one" }, stationId, scope: stationId === null ? { kind: "client", id: "client-1" } : null, draft, technique: operationClass === "still-edit" || operationClass === "shot-edit" ? "edit-by-note" : null, pin: null, attempt: 1, result: { artifactId: operationClass === "board-study" ? "board-study/SH02" : `${output}/output/1`, type: output, summary: "Generated test output", inputs: [] } };
+ const picture = address.productionId !== LIBRARY.productionId && (output === "shot-still" || output === "take");
+ return { operationClass, unit: picture ? { kind: "shot", id: "SH02" } : { kind: "test", id: "one" }, stationId, scope: stationId === null ? { kind: "client", id: "client-1" } : null, draft, technique: operationClass === "still-edit" || operationClass === "shot-edit" ? "edit-by-note" : null, pin: null, attempt: 1, result: { artifactId: operationClass === "board-study" ? "board-study/SH02" : picture ? `${output}/SH02/2` : `${output}/output/1`, type: output, summary: "Generated test output", inputs: [] } };
 }
 
 function techniqueImage(technique: "composite-real-product" | "place-the-mark", library = false): StudioMediaJobInput {
@@ -725,20 +785,31 @@ describe("studio media jobs", () => {
 
  test("stage-real-product runs a still edit through the fal wire fake", async () => {
   const w = await world("still-edit", ["fal"]);
+  const actual = await seedWorld();
+  await lockIntent(actual.db, actual.release);
+  const picture = runtimeOf(actual.release, spend);
+  await generate(actual.db, picture, "SH02", "shot-still");
+  const still = await readStudioArtifact(actual.db, { ...ADDRESS, artifactId: "shot-still/SH02/1" });
+  if (still === null) throw new Error("approved-board still is missing");
+  const settings = await w.db.get(operationClassSettingsPath(ACCOUNT));
+  await actual.db.transaction(async (tx) => tx.set(operationClassSettingsPath(ACCOUNT), settings));
   const key = "fal-test-key";
   const fake = createFalWireFake({ apiKey: key });
   const fetcher = mountStudioWireFakes({ fal: fake });
   const transport = createStudioTransport({ still: w.runtime.transport, video: w.runtime.transport, falQueue: createStudioFalQueueTransport({ fetch: fetcher }) });
   const runtime: StudioMediaRuntime = {
-   ...w.runtime, transport, credentials: { forOperation: async () => key, forRead: async () => key },
+   ...w.runtime, release: actual.release, artifacts: picture.artifacts, transport, credentials: { forOperation: async () => key, forRead: async () => key },
    providerInput: () => ({ sign: async () => ({ url: "https://storage.googleapis.com/signed", expiresAtMs: NOW + 100_000 }), minValidityMs: 10, maxValidityMs: 100_000, allowedHosts: ["storage.googleapis.com"] }),
   };
-  const input = { ...await inputFor(w, "still-edit"), technique: "stage-real-product" };
-  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, input);
-  expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("sent");
+  const base = { artifactId: still.revision.artifactId, revision: still.revision.revision, digest: still.revision.digest, mediaType: "image/png", durationSeconds: null };
+  const input: StudioMediaJobInput = { operationClass: "still-edit", unit: { kind: "shot", id: "SH02" }, stationId: "sources", scope: null,
+   draft: { kind: "image_edit", base, instruction: "Change the light", area: null }, technique: "stage-real-product", pin: null, attempt: 2,
+   result: { artifactId: "shot-still/SH02/2", type: "shot-still", summary: "Edited still", inputs: [] } };
+  const queued = await enqueueStudioMediaJob(actual.db, ADDRESS, input, { release: actual.release, clock: () => NOW });
+  expect((await advanceStudioMediaJob(actual.db, ADDRESS, queued.actionId, runtime)).kind).toBe("sent");
   expect(fake.jobs).toHaveLength(1);
   expect(fake.requests.filter((request) => request.method === "POST")).toHaveLength(1);
-  expect((await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId))[0]).toMatchObject({ operationClass: "still-edit" });
+  expect((await readOperationLedger(actual.db, ACCOUNT, ADDRESS.productionId)).some((row) => row.operationClass === "still-edit")).toBe(true);
  });
 
  test("a send the provider accepted with a job id, then reported as failed, is held as route E: submission unknown, operation acknowledged", async () => {
@@ -1210,7 +1281,8 @@ describe("studio media jobs", () => {
    expect((await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).map((item) => [item.operationClass, item.stationId])).toEqual([[operationClass, input.stationId]]);
    expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(100);
    expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(100);
-   expect((await w.db.get<Reservation>(reservationPath(ACCOUNT, view.operationId!)))?.stationId).toBeUndefined();
+   const stationBudget = input.stationId === null ? null : await w.budget.getStationBudget(ADDRESS.productionId, input.stationId);
+   expect((await w.db.get<Reservation>(reservationPath(ACCOUNT, view.operationId!)))?.stationId).toBe(stationBudget === null ? undefined : input.stationId ?? undefined);
   }
  });
 
@@ -1846,8 +1918,9 @@ describe("studio media jobs", () => {
    });
    const input = await inputFor(w, "poc-study");
    const edit: StudioMediaJobInput = { ...input, operationClass: "still-edit", stationId: "sources", draft: { kind: "image_edit", base: ref, instruction: "change", area: null }, technique: "edit-by-note" };
+   const before = await w.db.listActions(hostedAccountKey(ACCOUNT), ADDRESS.productionId);
    await expect(enqueueStudioMediaJob(w.db, ADDRESS, edit)).rejects.toThrow(/prohibition/);
-   expect(await w.db.listActions(hostedAccountKey(ACCOUNT), ADDRESS.productionId)).toEqual([]);
+   expect(await w.db.listActions(hostedAccountKey(ACCOUNT), ADDRESS.productionId)).toEqual(before);
    expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(0);
   }
  });
@@ -2445,7 +2518,7 @@ describe("studio media jobs", () => {
    tx.create(studioArtifactRevisionPath(ACCOUNT, ADDRESS.productionId, recording.artifactId, 1), { ...base.revision, ...recording, type: "recording", inputs: [] });
   });
   await w.db.transaction(async (tx) => tx.set(studioArtifactRevisionPath(ACCOUNT, ADDRESS.productionId, base.revision.artifactId, base.revision.revision), {
-   ...base.revision, inputs: [{ artifactId: recording.artifactId, revision: recording.revision, digest: recording.digest }],
+   ...base.revision, inputs: [...(base.revision.inputs ?? []), { artifactId: recording.artifactId, revision: recording.revision, digest: recording.digest }],
   }));
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, input);
   const production = await w.db.get<Production>(hostedProductionPath(ACCOUNT, ADDRESS.productionId));
@@ -2471,7 +2544,10 @@ describe("studio media jobs", () => {
   const bytes = new Uint8Array(2 * 1024 * 1024).fill(0x5a);
   const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: ADDRESS.productionId, unitId: "large-input", operation: "fixture" }, state: w.db, store: w.store });
   const stored = await owned.put(bytes, "image/png");
-  await writeStudioArtifact(w.db, { lineage: { from: "no_recording_content" }, ...ADDRESS, artifactId: job.draft.base.artifactId, type: "shot-still", baseRevision: 1, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Large input", inputs: [], inputDigest: studioDigest({ large: true }) }, { clock: () => NOW });
+  const previous = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: job.draft.base.artifactId });
+  if (!previous?.revision.inputDigest) throw new Error("current still binding missing");
+  const sources = previous.revision.inputs ?? [];
+  await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: sources }, ...ADDRESS, artifactId: job.draft.base.artifactId, type: "shot-still", baseRevision: 1, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Large input", inputs: sources, inputDigest: previous.revision.inputDigest }, { clock: () => NOW });
   const input = { ...job.draft.base, revision: 2, digest: stored.digest };
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, { ...job, draft: { ...job.draft, base: input } });
   const production = await w.db.get<Production>(hostedProductionPath(ACCOUNT, ADDRESS.productionId));
@@ -2499,7 +2575,10 @@ describe("studio media jobs", () => {
   const bytes = new Uint8Array(2 * 1024 * 1024).fill(0x33);
   const owned = createOwnedArtifactStore({ accountId: ACCOUNT, source: { productionId: ADDRESS.productionId, unitId: "remote-input", operation: "fixture" }, state: w.db, store: w.store });
   const stored = await owned.put(bytes, "image/png");
-  await writeStudioArtifact(w.db, { lineage: { from: "no_recording_content" }, ...ADDRESS, artifactId: job.draft.base.artifactId, type: "shot-still", baseRevision: 1, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Remote input", inputs: [], inputDigest: studioDigest({ remote: true }) }, { clock: () => NOW });
+  const previous = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: job.draft.base.artifactId });
+  if (!previous?.revision.inputDigest) throw new Error("current still binding missing");
+  const sources = previous.revision.inputs ?? [];
+  await writeStudioArtifact(w.db, { lineage: { from: "sources", refs: sources }, ...ADDRESS, artifactId: job.draft.base.artifactId, type: "shot-still", baseRevision: 1, content: null, digest: stored.digest, author: { kind: "system", component: "test" }, origin: "transform", summary: "Remote input", inputs: sources, inputDigest: previous.revision.inputDigest }, { clock: () => NOW });
   const input = { ...job.draft.base, revision: 2, digest: stored.digest };
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, { ...job, draft: { ...job.draft, base: input } });
   const production = await w.db.get<Production>(hostedProductionPath(ACCOUNT, ADDRESS.productionId));
@@ -3093,16 +3172,16 @@ describe("studio media jobs", () => {
   expect(w.sent).toHaveLength(1);
  });
 
- test("a conflict at the permit with the greenlight still standing keeps its own ending: the source is not held as a greenlight hold", async () => {
+ test("a generic permit conflict with greenlight standing preserves the unsent reservation", async () => {
   const w = await greenlitSources();
   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await scoreSource(w), { clock: () => NOW });
-  // An unrelated artifact is recorded in the same window: the reservation's fence moves, and the greenlight is untouched.
   const race = await racingPermitIssuance(w, async () => { await inputMedia(w, "image"); }, w.runtime);
-  expect((await advanceStudioMediaJob(race.db, ADDRESS, queued.actionId, race.runtime)).kind).toBe("finished");
+  await expect(advanceStudioMediaJob(race.db, ADDRESS, queued.actionId, race.runtime)).rejects.toThrow("studio artifacts or reviews moved after the admission");
   expect(race.fired()).toBe(true);
   const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
-  expect(view.outcome).toMatchObject({ outcome: "not_submitted" });
-  expect((await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, view.operationId!)))?.notSubmittedReason).toBeUndefined();
+  const operation = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, view.operationId!));
+  expect(operation).toMatchObject({ state: "reserved", dispatchNonce: null });
+  expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBeGreaterThan(0);
   expect(w.sent).toEqual([]);
  });
 });

@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 1,
+  "id": "sketch",
+  "name": "Sketch",
+  "sentence": "Establish composition before the still.",
+  "fixed": true,
+  "form": "made",
+  "modifies": null,
+  "phase": {
+    "stage": "storyboard",
+    "rank": 1
+  },
+  "data": {
+    "kind": "none"
+  },
+  "binds": [],
+  "makes": {
+    "artifactType": "board-study",
+    "idPattern": "board-study/{shotId}"
+  },
+  "ask": null,
+  "work": [
+    {
+      "stage": "storyboard",
+      "operationClass": "board-study",
+      "quantity": "one",
+      "attempts": 1,
+      "tool": null,
+      "person": false
+    }
+  ],
+  "requires": {
+    "sources": [
+      "generated",
+      "composite",
+      "ui_capture",
+      "source_excerpt"
+    ],
+    "elements": [],
+    "capabilities": [],
+    "asks": []
+  },
+  "checks": [],
+  "approval": {
+    "rides": "storyboard",
+    "line": "Greenlight the board."
+  },
+  "pick": {
+    "when": [],
+    "never": []
+  },
+  "licence": {
+    "tools": [],
+    "models": "catalog"
+  },
+  "status": "built",
+  "blockedBy": []
+}

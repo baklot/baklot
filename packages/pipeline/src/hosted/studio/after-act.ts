@@ -14,7 +14,9 @@ import type { StudioAgentReviewSourcePort } from "./agent-ports.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { productionMedium, readStudioCommission, studioCommissionPath } from "./commission-store.ts";
 import { requestStudioReviewMedia, studioReviewCopyHandoff } from "./review-media.ts";
-import { loadStageBindingSource, readStagePinsFence, readStageSourceFence, stageBindingFrom } from "./stage-calls.ts";
+import { finalizeStudioShotAcceptance, loadStageBindingSource, readStagePinsFence, readStageSourceFence, readStudioShotAcceptanceForCall, stageBindingFrom } from "./stage-calls.ts";
+import { readStudioShotAcceptance, readStudioShotAcceptanceReadFence, studioShotAcceptanceDigest, type StudioShotAcceptance } from "./shot-acceptance.ts";
+import { readAgentExecutor } from "./agent-executor.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 import { studioStageModuleFor } from "./stages/modules.ts";
 import { STUDIO_GENERATE_ACTION_KIND, STUDIO_INTERPRET_ACTION_KIND, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
@@ -25,7 +27,7 @@ import { isStudioState } from "./kind.ts";
 import { isImportedState } from "./imported-kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
 import { studioLoopOptionsOf } from "./hold-writer-cutover.ts";
-import { assertStudioWorkActive, readStudioReviewedRelease, readStudioWorkFence, StudioWorkStopped, type StudioReviewedResumeAct } from "./resume-hold.ts";
+import { assertStudioWorkActive, readStudioReviewedRelease, readStudioWorkFence, studioResumeShotAcceptanceMatches, StudioWorkStopped, type StudioReviewedResumeAct, type StudioResumeShotAcceptance } from "./resume-hold.ts";
 import { StudioProductionWaiting } from "./held-gates.ts";
 import type { StudioProductionAct } from "./production-ports.ts";
 import type { StudioAct } from "./act.ts";
@@ -35,7 +37,7 @@ import type { StudioAct } from "./act.ts";
 export interface StudioReplayScope {
   readonly release: StudioReviewedResumeAct;
   readonly source:
-  | { readonly kind: "journal"; readonly key: string; readonly tokenId: string }
+  | { readonly kind: "journal"; readonly key: string; readonly tokenId: string; readonly shotAcceptance?: StudioResumeShotAcceptance }
   | { readonly kind: "after_work"; readonly actionId: string; readonly tokenId: string };
 }
 /** A scoped pass handed off reviewed effects but left new effects for owner review. */
@@ -54,7 +56,14 @@ export async function assertStudioReplayScope(reader: Pick<StateTransaction, "ge
   if (source.kind === "journal") {
     const { readStudioActJournal } = await import("./act-journal-store.ts");
     const entry = (await readStudioActJournal(reader, address))?.entries[source.key];
-    if (entry?.tokenId !== source.tokenId || !release.journal.some((item) => item.key === source.key && item.tokenId === source.tokenId)) throw new StateConflict("reviewed journal token changed");
+    if (entry?.tokenId !== source.tokenId) throw new StateConflict("reviewed journal token changed");
+    if (source.shotAcceptance !== undefined) {
+      const origin = source.shotAcceptance;
+      const accepted = await readStudioShotAcceptance(reader, address, origin.candidateId);
+      if (!studioResumeShotAcceptanceMatches(release, epoch, origin) || studioDigest(entry.shotAcceptanceOrigin ?? null) !== studioDigest(origin)
+        || accepted === null || accepted.state !== "recorded" || accepted.callId !== origin.callId
+        || studioShotAcceptanceDigest(accepted) !== origin.acceptanceDigest) throw new StateConflict("reviewed shot acceptance changed");
+    } else if (!release.journal.some((item) => item.key === source.key && item.tokenId === source.tokenId)) throw new StateConflict("reviewed journal token changed");
   } else {
     const { readStudioAfterWork } = await import("./work-index.ts");
     const obligation = (await readStudioAfterWork(reader, address))?.obligations[source.actionId];
@@ -81,9 +90,25 @@ export function fenceStudioReplayDatabase(db: StateDatabase, address: StudioAddr
 export const STUDIO_AFTER_ACT_ORDER = ["intent", "study", "agent", "production", "editorial", "delivery"] as const;
 type StudioAdvancer = (rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope) => Promise<void>;
 
-async function advanceIntent(rt: StudioRuntime, address: StudioAddress, _act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<void> {
+async function advanceIntent(rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<void> {
+  let shotAcceptance: StudioResumeShotAcceptance | undefined;
+  if (act.kind === "version" && act.stageId === "shot-plan") {
+    const revision = await readStudioArtifact(rt.db, { ...address, artifactId: act.artifactId, revision: act.revision });
+    const candidateId = revision?.revision.origin === "agent_proposal" ? revision.revision.proposalId : undefined;
+    const accepted = candidateId === undefined ? null : await readStudioShotAcceptance(rt.db, address, candidateId);
+    if (accepted?.state === "pending" && accepted.slots?.some((slot) => slot.kind === "gate_instrument")) {
+      const { readStudioActJournal } = await import("./act-journal-store.ts");
+      const entry = (await readStudioActJournal(rt.db, address))?.entries[studioDigest(act)];
+      if (entry === undefined || (entry.authorizedEpoch ?? null) !== accepted.authorizedEpoch) throw new StudioProductionWaiting();
+      shotAcceptance = { candidateId: accepted.candidateId, callId: accepted.callId, acceptanceDigest: studioShotAcceptanceDigest(accepted),
+        journal: { key: entry.key, tokenId: entry.tokenId } };
+      if (accepted.authorizedEpoch !== expectedEpoch && (scope?.source.kind !== "journal"
+        || scope.source.key !== entry.key || scope.source.tokenId !== entry.tokenId
+        || !studioResumeShotAcceptanceMatches(scope.release, expectedEpoch, shotAcceptance))) throw new StudioProductionWaiting();
+    }
+  }
   const holdNewGates = scope === undefined && expectedEpoch !== null;
-  const result = await advanceStudio(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, editJudge: rt.editJudge, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE(), leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch, ...studioLoopOptionsOf(rt, address), ...(scope === undefined ? {} : { scope }), ...(holdNewGates ? { holdNewGates: true } : {}) });
+  const result = await advanceStudio(rt.db, address, { isProven: rt.isProven, catalog: rt.catalog, measure: rt.measure, editJudge: rt.editJudge, clock: rt.clock, release: rt.release ?? STUDIO_GATE_RELEASE(), leaseMs: rt.leaseMs, maxClockSkewMs: rt.maxClockSkewMs, expectedEpoch, ...studioLoopOptionsOf(rt, address), ...(scope === undefined ? {} : { scope }), ...(holdNewGates ? { holdNewGates: true } : {}), ...(shotAcceptance === undefined ? {} : { shotAcceptance }) });
   if ((scope !== undefined || holdNewGates) && result.actions.some((action) => action.step === "held")) throw new StudioFollowOnHeld();
 }
 
@@ -174,6 +199,8 @@ async function mediaSignalSuperseded(rt: StudioRuntime, address: StudioAddress, 
 
 async function advanceAgents(rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<void> {
   if (act.kind === "proposal_accepted" || act.kind === "plan_assessed" || act.kind === "action_finished" || act.kind === "retry") return;
+  const accepted = await readStudioShotAcceptanceReadFence(rt.db, address);
+  if (accepted !== null && accepted.state !== "obsolete" && accepted.readSlotsComplete !== true) throw new StudioProductionWaiting();
   const tasks = loadStudioAgentTasks();
   const taskFor = (stageId: CreativeStation) => tasks[stageId];
   const source = rt.agentReviewSource;
@@ -396,6 +423,19 @@ export async function afterStudioAct(rt: StudioRuntime, address: StudioAddress, 
         return "delivered";
       }
     }
+    // An executor change cannot turn the accepted assistant work into unquoted hosted work.
+    let shotAcceptance: StudioShotAcceptance | null = null;
+    if (act.kind === "version" && act.stageId === "shot-plan") {
+      const revision = await readStudioArtifact(rt.db, { ...address, artifactId: act.artifactId, revision: act.revision });
+      const id = revision?.revision.origin === "agent_proposal" ? revision.revision.proposalId : undefined;
+      shotAcceptance = id === undefined ? null : await readStudioShotAcceptance(rt.db, address, id);
+    } else if (act.kind === "stage_call" && act.stageId === "shot-plan") {
+      shotAcceptance = await readStudioShotAcceptanceForCall(rt.db, address, act.callId);
+    }
+    if (shotAcceptance !== null && shotAcceptance.state !== "obsolete") {
+      if (shotAcceptance.slots === undefined || shotAcceptance.executor === undefined
+        || studioDigest(await readAgentExecutor(rt.db, address.accountId)) !== studioDigest(shotAcceptance.executor)) throw new StudioProductionWaiting();
+    }
     // Editorial candidates start paid follow-ons only from their price-bound stage call, after the edit is derived.
     const candidateVersion = act.kind === "version" && ["cut", "sound-edit", "picture", "mix", "titles-captions"].includes(act.stageId)
       && (await readStudioArtifact(rt.db, { ...address, artifactId: act.artifactId, revision: act.revision }))?.revision.origin === "agent_proposal";
@@ -406,6 +446,18 @@ export async function afterStudioAct(rt: StudioRuntime, address: StudioAddress, 
       if (step.name === "agent" && (act.kind === "proposal_accepted" || act.kind === "plan_assessed" || act.kind === "action_finished" || act.kind === "retry")) continue;
       await assertStudioWorkActive(rt.db, address, epoch);
       if (scope !== undefined) await assertStudioReplayScope(rt.db, address, epoch, scope);
+      if (step.name === "study") {
+        await finalizeStudioShotAcceptance(rt, address, act, epoch, scope);
+        if (scope?.source.kind === "journal" && act.kind === "version" && act.stageId === "shot-plan") {
+          const revision = await readStudioArtifact(rt.db, { ...address, artifactId: act.artifactId, revision: act.revision });
+          const id = revision?.revision.origin === "agent_proposal" ? revision.revision.proposalId : undefined;
+          const accepted = id === undefined ? null : await readStudioShotAcceptance(rt.db, address, id);
+          if (accepted !== null && accepted.state !== "pending" && studioResumeShotAcceptanceMatches(scope.release, epoch, {
+            candidateId: accepted.candidateId, callId: accepted.callId, acceptanceDigest: studioShotAcceptanceDigest(accepted),
+            journal: { key: scope.source.key, tokenId: scope.source.tokenId },
+          })) return "delivered";
+        }
+      }
       try { await step.run(rt, address, act, epoch, scope); }
       catch (error) {
         if ((scope !== undefined || epoch !== null) && error instanceof StudioFollowOnHeld) { held = true; continue; }

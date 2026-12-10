@@ -8,7 +8,7 @@
 import type { StudioEscalationApplied } from "../../../../core/src/studio/escalation-applied.ts";
 import { StateConflict } from "../production-state.ts";
 import { shotUnit, STUDIO_VIDEO_ATTEMPT_BUDGET, type StudioAttempt, type StudioBindingState, type StudioRunValue } from "./contract.ts";
-import { studioArtifactInputDigest } from "./graph.ts";
+import { studioArtifactInputDigests } from "./graph.ts";
 import { graphStateOf } from "./evaluation.ts";
 import { studioCurrentVersion, studioStillRejects, type StudioReviewState, type StudioStillReject } from "./review.ts";
 import type { StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
@@ -54,9 +54,13 @@ function stillBudget(policy: StudioPolicySnapshot): number {
  return budget;
 }
 
-function contextDigest(state: StudioBindingState, artifactId: string): { readonly digest: string | null; readonly reasons: readonly string[] } {
- const computed = studioArtifactInputDigest(graphStateOf(state), artifactId);
- return computed.ok ? { digest: computed.digest, reasons: [] } : { digest: null, reasons: computed.reasons };
+function contextDigest(state: StudioBindingState, artifactId: string): { readonly digest: string | null; readonly legacyDigest: string | null; readonly reasons: readonly string[] } {
+ const computed = studioArtifactInputDigests(graphStateOf(state), artifactId);
+ return computed.ok ? { digest: computed.digest, legacyDigest: computed.legacyDigest, reasons: [] } : { digest: null, legacyDigest: null, reasons: computed.reasons };
+}
+
+function inContext(digest: string, context: { readonly digest: string | null; readonly legacyDigest: string | null }): boolean {
+ return context.digest !== null && (digest === context.digest || digest === context.legacyDigest);
 }
 
 /**
@@ -125,7 +129,7 @@ export function studioShotAttempts(input: StudioAttemptsInput): StudioShotAttemp
  const budget = stillBudget(policy);
 
  const still = contextDigest(state, `shot-still/${shotId}/1`);
- const stillAttempts = still.digest === null ? [] : attempts.filter((item) => item.unitId === unit && item.kind === "still" && item.inputDigest === still.digest && (item.outcome === "result" || item.outcome === "failed"));
+ const stillAttempts = still.digest === null ? [] : attempts.filter((item) => item.unitId === unit && item.kind === "still" && inContext(item.inputDigest, still) && (item.outcome === "result" || item.outcome === "failed"));
  const stillApplied = appliedBoundary(state, shotId, "still", applied);
  // The model choice is presented and priced as two tries, including for a still escalation.
  const stillLimit = stillApplied === null ? budget : STUDIO_VIDEO_ATTEMPT_BUDGET;
@@ -135,7 +139,7 @@ export function studioShotAttempts(input: StudioAttemptsInput): StudioShotAttemp
  if (still.digest !== null) for (const reject of studioStillRejects(review)) {
   if (reject.shotId !== shotId) continue;
   const judged = rejectedStill(state, review, run, reject);
-  if (judged.inputDigest !== null && judged.inputDigest !== still.digest) continue;
+  if (judged.inputDigest !== null && !inContext(judged.inputDigest, still)) continue;
   stillRejects.push(reject);
   if (stillApplied === null || judged.attempt === null || judged.attempt > stillApplied.afterAttempt) countedRejects++;
  }
@@ -152,7 +156,7 @@ export function studioShotAttempts(input: StudioAttemptsInput): StudioShotAttemp
  };
 
  const take = contextDigest(state, `take/${shotId}/1`);
- const takeAttempts = take.digest === null ? [] : attempts.filter((item) => item.unitId === unit && item.kind === "take" && item.inputDigest === take.digest && (item.outcome === "result" || item.outcome === "failed"));
+ const takeAttempts = take.digest === null ? [] : attempts.filter((item) => item.unitId === unit && item.kind === "take" && inContext(item.inputDigest, take) && (item.outcome === "result" || item.outcome === "failed"));
  const takeApplied = appliedBoundary(state, shotId, "take", applied);
  const takeUsed = takeAttempts.filter((attempt) => takeApplied === null || attempt.n > takeApplied.afterAttempt).length;
  const takeContext: StudioAttemptContext = {

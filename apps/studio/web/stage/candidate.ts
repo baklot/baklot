@@ -7,6 +7,7 @@ import { stamp } from "../screens/parts.ts";
 import type { StageScreenActions } from "../screens/stage.ts";
 import { ruleRow } from "./blocks.ts";
 import { noteCard } from "./notes.ts";
+import { proposedShotList } from "../stages/shot-plan.ts";
 
 /**
  * An agent's proposal waiting on its stage, as the owner's view sends it (`candidate`), drawn above What was made. It is
@@ -255,6 +256,7 @@ function notesPane(view: StudioStageView, candidate: StudioCandidatePreview, act
 /** The proposal on its stage: its head, what it made (a request to generate has nothing made), and its notes. */
 export function candidateSection(view: StudioStageView, candidate: StudioCandidatePreview, actions: StageScreenActions): CandidateSection {
   const notes = notesPane(view, candidate, actions);
+  const shotList = candidate.kind === "made" ? proposedShotList(view, candidate, actions) : null;
   const element = h(
     "section",
     { class: "stage-candidate", "aria-labelledby": "candidate-h", "data-candidate": candidate.candidateId, "data-candidate-kind": candidate.kind },
@@ -266,7 +268,9 @@ export function candidateSection(view: StudioStageView, candidate: StudioCandida
       h("p", { class: "candidate-lead" }, candidate.kind === "made" ? "It changes nothing until you accept it." : "It asks for a generation. Nothing has been generated from it."),
       facts(view, candidate),
     ),
-    candidate.kind === "made" ? proposedContent(view, candidate) : null,
+    shotList,
+    candidate.kind !== "made" ? null : shotList === null ? proposedContent(view, candidate) :
+      h("details", { class: "glass-pane shot-contracts-fold" }, h("summary", null, "Shot contracts"), proposedContent(view, candidate)),
     notes.element,
   );
   return { element, openComposer: notes.open };

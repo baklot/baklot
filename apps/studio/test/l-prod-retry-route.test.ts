@@ -1,10 +1,11 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { Server } from "node:http";
 import { outstandingStudioActions } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
+import { openStudioIntentReview } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
 import { readStudioActJournal } from "../../../packages/pipeline/src/hosted/studio/act-journal-store.ts";
 import { studioActPaths } from "../../../packages/pipeline/src/hosted/studio/production-authority.ts";
 import type { StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
-import { ACCOUNT, ADDRESS } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
+import { ACCOUNT, ADDRESS, OPTIONS, opening } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import { DEPS, acceptStage, driveStudioProduction, leaveHeldCheck, ownedWorld, payloadOf, releaseHold, runAction, served, setOperationCaps, stillsHeldWorld } from "../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
 import { createStudioServer } from "../server/app.ts";
 import { accountPath, identityPath, normalizeEmail, readIdentity, type StudioIdentityRecord } from "../server/identity.ts";
@@ -200,6 +201,46 @@ test("the local transform's Sources card posts Try again without a price digest"
     const [action] = await outstandingStudioActions(world.db, ADDRESS);
     expect(await payloadOf(world.db, action!.id)).toMatchObject({ shotId: "SH01", mode: "transform", operationClass: null });
     expect((await runAction(world.db, world.runtime, action!.id)).outcome).toMatchObject({ outcome: "result", operationId: null });
+  } finally {
+    await closeServer(server);
+  }
+});
+
+test("a changed board removes the retry and refuses its old price through the stage route", async () => {
+  const { world } = await stillsHeldWorld();
+  const deps = testDeps({ db: world.db });
+  const now = Date.now();
+  let token = "";
+  const account = await world.db.get<{ readonly email: string }>(accountPath(ACCOUNT));
+  if (account === null) throw new Error("the world has no owner account");
+  const identity = await readIdentity(world.db, account.email);
+  await world.db.transaction(async (tx) => {
+    if (identity === null) tx.create<StudioIdentityRecord>(identityPath(account.email), { format: "studio-identity-v1", accountId: ACCOUNT, email: normalizeEmail(account.email), createdAt: now });
+    token = openSession(tx, { accountId: ACCOUNT, email: account.email, origin: "email_code", now, fresh: true });
+  });
+  (deps.config.accounts as string[]).push(account.email);
+  const server = createStudioServer(deps, [stageRoutes(served(world))]);
+  const port = await listenLoopback(server);
+  try {
+    const headers = { origin: deps.config.publicOrigin, cookie: `${sessionCookieName(deps.config)}=${token}`, "x-csrf-token": csrfTokenFor(token) };
+    const path = `/api/studio/productions/${ADDRESS.productionId}/stages/sources`;
+    const card = async () => {
+      const response = await loopbackRequest(port, { method: "GET", path: `${path}?tz=UTC`, headers });
+      expect(response.status).toBe(200);
+      const view = JSON.parse(response.body) as StudioStageView;
+      const block = view.made.kind === "table" ? view.made.blocks.find((item) => item.type === "stills") : undefined;
+      if (block?.type !== "stills") throw new Error("Sources shows no still cards");
+      return block.cards.find((item) => item.shotId === "SH03");
+    };
+    const retry = (await card())?.retry;
+    if (retry?.price.kind !== "priced") throw new Error("the fixture has no priced retry");
+    await openStudioIntentReview(world.db, ADDRESS, "board", opening(world.release, world.owner), OPTIONS);
+    expect((await card())?.retry).toBeNull();
+    const body = Buffer.from(JSON.stringify({ shotId: "SH03", retryId: retry.retryId, priceDigest: retry.price.digest }));
+    const response = await loopbackRequest(port, { method: "POST", path: `${path}/retry`, headers: { ...headers, "content-type": "application/json", "content-length": String(body.length) }, body });
+    expect({ status: response.status, body: JSON.parse(response.body) }).toEqual({ status: 409, body: { error: "not_ready", line: "Approve the current sketch on Storyboard before retrying." } });
+    expect(await world.db.get(studioActPaths.retry(ADDRESS, retry.retryId))).toBeNull();
+    expect(await outstandingStudioActions(world.db, ADDRESS)).toEqual([]);
   } finally {
     await closeServer(server);
   }

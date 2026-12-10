@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "id": "own-footage",
+  "name": "Your clip",
+  "sentence": "Use a trimmed clip as the picture.",
+  "fixed": false,
+  "form": "plan",
+  "modifies": null,
+  "phase": {
+    "stage": "sources",
+    "rank": 2
+  },
+  "data": {
+    "kind": "params",
+    "schema": "contracts/studio/shot-element-params/own-footage.schema.json"
+  },
+  "binds": [],
+  "makes": null,
+  "ask": null,
+  "work": [],
+  "requires": {
+    "sources": [
+      "source_excerpt"
+    ],
+    "elements": [],
+    "capabilities": [],
+    "asks": []
+  },
+  "checks": [],
+  "approval": {
+    "rides": "intake",
+    "line": "Record the clip rights at intake."
+  },
+  "pick": {
+    "when": [],
+    "never": []
+  },
+  "licence": {
+    "tools": [],
+    "models": "none"
+  },
+  "status": "blocked",
+  "blockedBy": [
+    {
+      "kind": "implementation",
+      "ref": "own-footage",
+      "line": "Video intake and clip conform are not available yet."
+    }
+  ]
+}

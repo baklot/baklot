@@ -15,7 +15,7 @@ import {
 import { validateWithZod, type StudioValidationResult } from "../validation.ts";
 
 /** The sha256 of contracts/studio/documents/shot-contract.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_SHOT_CONTRACT_SCHEMA_SHA256 = "65105d35628b339d25e9115d78b5cfe2e07256906547effa1131a212ebb414b3";
+export const STUDIO_SHOT_CONTRACT_SCHEMA_SHA256 = "6fd4651c3a3ec478d092be26ac62d6f695bc7713332732f7c151653fff2e981f";
 
 const visualStatusSchema = z.enum(["illustrative reconstruction", "hypothetical future", "deterministic diagram", "archival record"]);
 
@@ -92,6 +92,19 @@ const rawShotContractSchema = z
     visualStudy: nonEmptyStringSchema.optional(),
     narration: narrationRangeSchema.optional(),
     clientMark: clientMarkSchema.optional(),
+    design: z.object({
+      elements: z.array(z.object({
+        element: z.string().regex(/^[a-z][a-z0-9-]*$/),
+        reason: z.string().min(1).regex(/^[^\r\n\u2028\u2029]+$/u).refine((reason) => [...reason].length <= 120, "must be at most 120 characters"),
+        params: z.record(z.unknown()).optional(),
+      }).strict()).max(8).superRefine((elements, ctx) => {
+        const seen = new Set<string>();
+        elements.forEach(({ element }, index) => {
+          if (seen.has(element)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [index, "element"], message: "element must be unique" });
+          seen.add(element);
+        });
+      }),
+    }).strict().optional(),
   })
   .strict();
 

@@ -125,10 +125,14 @@ export const STUDIO_LIVE_FAMILIES: Readonly<Record<string, StudioLiveFamily>> = 
   ...family("none", "work", "An actor-bound passkey challenge, the marker that consumes it, and the price fence written with it (price-fence.ts): a person's private preparation, which changes nothing anyone sees. The decision it leads to is written to reviewDecisions, reviewVersionStates and review, which tell everyone.", ["reviewChallenges", "priceFences"]),
   ...family("owner", "work", "The owner's confirmed price for what a member's decision starts (decision-price.ts): the owner's page says whether it is confirmed, and a member's page shows no price or amount.", ["decisionPrices"]),
   ...family("owner", "work", "The animatic price wake contains owner-confirmed allocations and is visible only on the owner's pages.", ["animaticPrices"]),
+  ...family("owner", "work", "The shot-list acceptance holds the owner's confirmed quote and pending work, which member views do not expose.", ["shotAcceptances"]),
   ...family("none", "work", "The feed's own record of what changed.", ["live"]),
   ...family("none", "work", "An index of open agent work, written in the same transaction as the work records it lists, which name their stages.", ["agentWorkIndex"]),
   ...family("none", "work", "History entries and their event indexes are created with the controller head, whose write tells every stage.", ["history", "historyEventIds"]),
   ...family("none", "work", "The act journal and the scheduling records no page reads; `studioWork/resumeHold`, which a page shows as paused, is everyone's.", ["studioWork"]),
+  ...family("none", "work", "A recovery marker retains a stale result digest; the completed action updates the production.", ["stalePictureResults"]),
+  ...family("none", "work", "A call-to-acceptance index is written with the stage call and owner acceptance, which notify their audiences.", ["shotAcceptanceCalls"]),
+  ...family("none", "work", "The shot acceptance read fence is written with the owner's acceptance record, which already notifies the owner.", ["shotAcceptanceState"]),
   ...family("owner", "team", "Invitations are the owner's to send and to read; a member's page shows none.", ["invitations", "invitationIndex"]),
   ...family("owner", "work", "Final checks can report a production refusal whose details are intended for the owner.", ["editorialStatus"]),
   ...family("owner", "work", "Delivery work reports mastering and package progress and failures to the owner.", ["deliveryWork"]),
@@ -414,6 +418,9 @@ function noteTouch(touched: Map<string, Touched>, path: string, value?: unknown)
 function recording(tx: StateTransaction, touched: Map<string, Touched>): StateTransaction {
   return {
     get: <T>(path: string) => tx.get<T>(path),
+    ...(tx.queryOutstandingActions === undefined ? {} : {
+      queryOutstandingActions: (accountKey: string, productionId: string) => tx.queryOutstandingActions!(accountKey, productionId),
+    }),
     create: <T>(path: string, value: T): void => { tx.create(path, value); noteTouch(touched, path, value); },
     set: <T>(path: string, value: T): void => { tx.set(path, value); noteTouch(touched, path, value); },
     delete: (path: string): void => { tx.delete(path); noteTouch(touched, path); },

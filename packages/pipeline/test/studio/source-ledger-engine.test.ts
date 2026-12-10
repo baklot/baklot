@@ -2,6 +2,9 @@ import { createHash } from "node:crypto";
 import { describe, expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedProductionPath } from "../../src/hosted/production-state.ts";
+import { canonicalStateJson } from "../../src/hosted/state-values.ts";
+import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { readStudioBoardIndex } from "../../src/hosted/studio/board-index-record.ts";
 import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import type { StudioMediaStore } from "../../src/hosted/studio/media-ports.ts";
 import { buildStudioSourceLedger } from "../../src/hosted/studio/reels.ts";
@@ -11,7 +14,12 @@ async function world(options: { readonly damaged?: string; readonly unavailable?
   const db = new MemoryStateDatabase();
   const clock = () => Date.UTC(2026, 10, 19);
   const seeded = await seedF3(db, { clock });
-  const data = new Map(seeded.mediaIds.map((id) => [f3MediaDigest(id), Buffer.from(JSON.stringify({ f3Media: id }))] as const));
+  const data = new Map(seeded.mediaIds.filter((id) => id !== "board").map((id) => [f3MediaDigest(id), Buffer.from(JSON.stringify({ f3Media: id }))] as const));
+  const board = await readStudioArtifact(db, { ...seeded.address, artifactId: "board" });
+  if (board === null) throw new Error("fixture board is missing");
+  const index = await readStudioBoardIndex(db, seeded.address, board.pointer.revision, board.pointer.digest);
+  if (index === null) throw new Error("fixture board index is missing");
+  data.set(board.pointer.digest, Buffer.from(canonicalStateJson(index)));
   const counts = new Map<string, number>();
   const store: StudioMediaStore = {
     async stat() { throw new Error("ledger must use the integrity result"); },

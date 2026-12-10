@@ -5,7 +5,7 @@ import { studioAgentCandidateSchema } from "../../../core/src/studio/agent-work.
 import { hostedArtifactPath, hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-grants.ts";
 import type { OwnedArtifact } from "../../src/hosted/artifact-registry-v2.ts";
 import { agentCandidateHeadPath, agentCandidatePath } from "../../src/hosted/studio/agent-records.ts";
-import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import type { StudioMediaRuntime } from "../../src/hosted/studio/media-ports.ts";
 import { claimStudioLoopRequest, readStudioLoopAnswer, recordStudioLoopAnswer, STUDIO_LOOP_ANSWER_FORMAT, STUDIO_LOOP_CLAIM_LEASE_MS, STUDIO_LOOP_GUARANTEE, STUDIO_LOOP_SEAM_JUMPS } from "../../src/hosted/studio/production-loop.ts";
 import { readStudioProductionView } from "../../src/hosted/studio/controller.ts";
@@ -77,6 +77,37 @@ describe("P7: the driver answers a request that a shot loops", () => {
     const stored = (await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "take/SH02/2" }))!;
     expect(stored.pointer.digest).toBe(digest);
     expect(stored.revision.origin).toBe("transform");
+  }, 60_000);
+
+  test("a still revision moving during the loop records a refusal and publishes no take", async () => {
+    const { rt, world } = await loopAsked(Array<number>(228).fill(4));
+    const source = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "take/SH02/1" });
+    const still = await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "shot-still/SH02/1" });
+    const tools = rt.tools;
+    if (source === null || still === null || still.revision.inputDigest === undefined || tools === undefined) throw new Error("missing loop fixture");
+    const inputDigest = still.revision.inputDigest;
+    let moved = false;
+    const changingTools = {
+      ...tools,
+      async run(...args: Parameters<typeof tools.run>) {
+        if (!moved && args[1].command === "ffmpeg/loop-palindrome") {
+          moved = true;
+          await writeStudioArtifact(world.db, {
+            ...ADDRESS, artifactId: still.pointer.artifactId, type: "shot-still", baseRevision: still.pointer.revision,
+            content: null, digest: still.pointer.digest, inputDigest,
+            author: { kind: "person", accountId: ADDRESS.accountId }, origin: "human_edit", summary: "Changed the still",
+            lineage: { from: "human_input" },
+          }, { clock });
+        }
+        return tools.run(...args);
+      },
+    };
+    const stepped = await advanceStudioProduction({ ...rt, tools: changingTools }, ADDRESS, ACT, DEPS);
+    expect(moved).toBe(true);
+    expect(stepped.opened).not.toContain("loop:SH02");
+    expect(stepped.held).toEqual([expect.objectContaining({ reason: "decision_required", detail: "The loop's inputs changed while it was made." })]);
+    expect(await readStudioArtifact(world.db, { ...ADDRESS, artifactId: "take/SH02/2" })).toBeNull();
+    expect(await readStudioLoopAnswer(world.db, ADDRESS, CANDIDATE_ID, "SH02", source.pointer.digest)).toMatchObject({ outcome: "refused", line: "The loop's inputs changed while it was made." });
   }, 60_000);
 
   test("a seam that jumps publishes nothing, holds the shot for a person, and a later work wake does not try it again", async () => {

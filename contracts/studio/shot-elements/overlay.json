@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "id": "overlay",
+  "name": "Text over picture",
+  "sentence": "Place readable text on this shot.",
+  "fixed": false,
+  "form": "plan",
+  "modifies": null,
+  "phase": {
+    "stage": "titles-captions",
+    "rank": 1
+  },
+  "data": {
+    "kind": "params",
+    "schema": "contracts/studio/shot-element-params/overlay.schema.json"
+  },
+  "binds": [
+    {
+      "reader": "titles",
+      "fields": [
+        "*"
+      ]
+    }
+  ],
+  "makes": null,
+  "ask": null,
+  "work": [],
+  "requires": {
+    "sources": [
+      "generated",
+      "composite",
+      "ui_capture",
+      "source_excerpt"
+    ],
+    "elements": [],
+    "capabilities": [],
+    "asks": []
+  },
+  "checks": [],
+  "approval": {
+    "rides": "titles-captions",
+    "line": "Approve titles and captions."
+  },
+  "pick": {
+    "when": [],
+    "never": []
+  },
+  "licence": {
+    "tools": [],
+    "models": "none"
+  },
+  "status": "blocked",
+  "blockedBy": [
+    {
+      "kind": "implementation",
+      "ref": "overlay",
+      "line": "Shot-anchored overlays are not available yet."
+    }
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://backlot.local/contracts/studio/shot-element-params/overlay.schema.json",
+  "type": "object", "additionalProperties": false, "required": ["items"],
+  "properties": { "items": { "type": "array", "maxItems": 3, "items": { "type": "object", "additionalProperties": false, "required": ["kind", "text", "placement", "fromFrame", "frames"], "properties": { "kind": { "enum": ["title", "lower-third", "label", "card"] }, "text": { "type": "string", "minLength": 1, "maxLength": 120 }, "placement": { "enum": ["upper-third", "center", "lower-third"] }, "fromFrame": { "type": "integer", "minimum": 0 }, "frames": { "type": "integer", "minimum": 1 } } } } }
+}

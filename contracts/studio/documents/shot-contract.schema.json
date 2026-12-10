@@ -149,6 +149,29 @@
     },
     "clientMark": {
       "$ref": "https://backlot.local/contracts/studio/documents/shot-contract.schema.json#/$defs/clientMark"
+    },
+    "design": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["elements"],
+      "properties": {
+        "elements": {
+          "description": "Optional shot elements; element ids must be unique (enforced by the mirror).",
+          "type": "array",
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["element", "reason"],
+            "properties": {
+              "element": { "type": "string", "pattern": "^[a-z][a-z0-9-]*$" },
+              "reason": { "type": "string", "minLength": 1, "maxLength": 120, "pattern": "^[^\\r\\n\\u2028\\u2029]+$" },
+              "params": { "type": "object" }
+            }
+          }
+        }
+      }
     }
   },
   "allOf": [

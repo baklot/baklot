@@ -24,7 +24,7 @@ import { hostedOperationPath, operationInputDigest, OperationRepository, type Op
 import { TariffRepository } from "../../../packages/pipeline/src/hosted/tariff-state.ts";
 import { assertStudioLease, fenceStudioWorkDatabase, type StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { studioDigest, type StudioCredentials, type StudioMediaTransport, type StudioSpoolReservation, type StudioStillRenderer } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
-import type { StudioServerDeps, VendorFetch } from "./deps.ts";
+import { localAtlasProofPolicy, type StudioServerDeps, type VendorFetch } from "./deps.ts";
 import { advanceStudioMediaJob, type StudioMediaRoute, type StudioMediaRuntime, type StudioProviderInputPolicy } from "../../../packages/pipeline/src/hosted/studio/media-jobs.ts";
 import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../../packages/pipeline/src/hosted/studio/media-fetch.ts";
 import type { StudioModelPort } from "../../../packages/pipeline/src/hosted/studio/model-call.ts";
@@ -318,7 +318,7 @@ export async function studioDownloadMedia(
  clock: () => number,
  skew: number,
 ): Promise<{ readonly bytes: Uint8Array; readonly mediaType: string }> {
- const policy = studioResultPolicy(binding, endpointId);
+ const policy = studioResultPolicy(binding, endpointId, localAtlasProofPolicy(deps));
  if (deps.providerIo === undefined || policy === null) throw new StudioMediaFetchRefused("The provider's result cannot be fetched safely.");
  const snapshot = await db.transaction(async (tx) => {
   const claim = await actionClaim(tx, address, actionId, owner, clock, skew);
@@ -695,7 +695,7 @@ export function studioMediaRuntimeOf(
    if (route === null) throw new StudioAdmissionHeld("route_unavailable", "The provider route is unavailable.");
    const directAudio = DIRECT_AUDIO_ENDPOINTS[route.endpointId] === true;
    if (directAudio && context !== undefined && (spool === undefined || spool.released)) throw new StateConflict("Direct audio spool was not reserved");
-   const hold = studioRouteHold({ provider: request.provider, model: request.model, operationClass: request.operationClass }, route.endpointId);
+   const hold = studioRouteHold({ provider: request.provider, model: request.model, operationClass: request.operationClass }, route.endpointId, localAtlasProofPolicy(deps));
    if (hold !== null) throw Object.assign(new StudioAdmissionHeld("route_unavailable", hold.sentence), { routeHoldKind: hold.kind });
    return routed.prepare(request, context);
   },

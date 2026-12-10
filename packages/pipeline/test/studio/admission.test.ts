@@ -1,5 +1,8 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, test } from "bun:test";
+import shotContract from "../../../../contracts/studio/documents/shot-contract/valid-sample-ep01-in01.json";
+import { validateReviewDecision, validateReviewVersion } from "../../../core/src/studio/review.ts";
+import { createSyntheticFactory } from "../../../core/test/synthetic-factory.ts";
 import type { ArtifactType, OperationClass } from "../../../core/src/studio/common.ts";
 import { validateProductionPlanV3, type ProductionPlanV3 } from "../../../core/src/production-plan-v3.ts";
 import type { CatalogEntry } from "../../../core/src/provider-catalog-entry.ts";
@@ -23,12 +26,13 @@ import {
   type OperationAuthority,
   type ProviderOperation,
 } from "../../src/hosted/operation-state.ts";
-import { ProductionRepository, type Json, type Lease, type StateDatabase } from "../../src/hosted/production-state.ts";
+import { ProductionRepository, type Json, type Lease, type Production, type StateDatabase } from "../../src/hosted/production-state.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { STUDIO_ADMISSION, STUDIO_ARTIFACT_INDEX_FORMAT, STUDIO_GENERATE_ACTION_FORMAT, STUDIO_GENERATE_ACTION_KIND, STUDIO_REVIEW_HEAD_FORMAT, STUDIO_RUN_FORMAT, STUDIO_STATE_FORMAT } from "../../src/hosted/studio/kind.ts";
 import {
   shotUnit,
   studioArtifactIndexPath,
+  studioSubjectKey,
   studioReviewHeadPath,
   studioDigest,
   type StudioArtifactSnapshot,
@@ -39,7 +43,12 @@ import {
   type StudioRunValue,
   type StudioStartFrame,
 } from "../../src/hosted/studio/contract.ts";
-import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
+import { studioBoardIndexSchema } from "../../src/hosted/studio/board-index-record.ts";
+import { evaluateStudio, type StudioEvaluation } from "../../src/hosted/studio/evaluation.ts";
+import { loadPipeline } from "../../src/load.ts";
+import type { BacklotRunState } from "../../src/run.ts";
+import { confirmedProduceRelease, f1Policy, f1Release } from "./fixtures/synthetic-production.ts";
+import { studioApprovedShotStudy, studioArtifactInputDigest, studioGateBinding, studioRecordedDecisionBinding } from "../../src/hosted/studio/graph.ts";
 import { StudioControllerRefused } from "../../src/hosted/studio/controller-core.ts";
 import {
   approvedStartFrame,
@@ -53,7 +62,7 @@ import {
   type StudioAdmissionContext,
   type StudioAdmissionFacts,
 } from "../../src/hosted/studio/admission.ts";
-import type { StudioReviewState } from "../../src/hosted/studio/review.ts";
+import { studioHumanAuthority, type StudioReviewState } from "../../src/hosted/studio/review.ts";
 import { fundBudget } from "./funding.ts";
 
 /** Phase C3 and C4 slice S2: candidate selection, requests, and admission through beginOperation. No network, no spend. */
@@ -63,6 +72,13 @@ const ACCOUNT = "account";
 const CREATED = "2026-11-12T00:00:00.000Z";
 const DIGEST = `sha256:${"0".repeat(64)}`;
 const BIG = 1_000_000_000_000;
+
+const release = confirmedProduceRelease(f1Release());
+const factory = createSyntheticFactory();
+const loaded = loadPipeline(factory.path);
+factory.cleanup();
+if (!loaded.ok) throw new Error(JSON.stringify(loaded.problems));
+const pipeline = loaded.spec;
 
 /** The plan fixture with its production prohibitions replaced, so the generator is not banned unless a test says so. */
 function planWith(prohibitions: readonly Record<string, string>[]): ProductionPlanV3 {
@@ -106,15 +122,18 @@ const CANON: Json = {
     { key: "hall", domain: "environment", body: { name: "the hall" } },
   ],
 };
-const SHOT_CONTRACT: Json = { id: SHOT, canonKeys: ["look", "hall"], performance: { source: { kind: "generated" }, characters: { kind: "present", ids: ["host"] } } };
+const SHOT_CONTRACT: Json = { ...shotContract, id: SHOT, canonKeys: ["look", "hall"], performance: { source: { kind: "generated" }, characters: { kind: "present", ids: ["host"] }, audio: { mode: "native_joint", sceneIntent: "A host speaks.", dialogue: [] } } };
 const POLICY = {
   schemaVersion: 1,
   productionId: "film",
   version: 1,
   createdAt: CREATED,
   createdBy: { kind: "system", component: "test" },
-  memberships: [],
-  gates: [],
+  memberships: [
+    { schemaVersion: 1, scope: "production", scopeId: "film", principal: { kind: "person", accountId: "owner" }, role: "owner", grantedBy: { kind: "system", component: "test" }, grantedAt: CREATED },
+    { schemaVersion: 1, scope: "production", scopeId: "film", principal: { kind: "person", accountId: "reviewer" }, role: "approver", grantedBy: { kind: "system", component: "test" }, grantedAt: CREATED },
+  ],
+  gates: f1Policy().gates,
   minimumScreeners: 1,
   reviewMode: "connected-agent",
   stillAttemptBudget: 3,
@@ -122,7 +141,6 @@ const POLICY = {
   maxEvaluationsPerArtifact: 3,
   animaticSound: { music: {}, effects: [], ambientBeds: [] },
 };
-const NO_REVIEW = { head: null, versions: [] } as unknown as StudioReviewState;
 
 function snapshot(artifactId: string, type: ArtifactType, content: Json | null): StudioArtifactSnapshot {
   return { artifactId, type, revision: 1, digest: content === null ? studioDigest({ artifactId }) : studioDigest(content), content, inputDigest: null };
@@ -158,15 +176,26 @@ function stateOf(options: { artifacts?: StudioArtifactSnapshot[]; qualified?: St
     const shotId = item.artifactId.replace("shot-contract/", "");
     shotContracts.set(shotId, { shotId, digest: item.digest, content: item.content });
   }
-  return {
+  const state: StudioBindingState = {
     productionId: "film",
     artifacts: new Map(artifacts.map((item) => [item.artifactId, item])),
     policy: { ...POLICY, ...(options.policy ?? {}) } as unknown as StudioBindingState["policy"],
-    release: null,
+    release: release.release,
     plan: options.plan ?? PLAN_RESOLUTION,
     shotContracts,
     ...(options.qualified === undefined ? {} : { qualified: options.qualified }),
   };
+  const current = state.artifacts as Map<string, StudioArtifactSnapshot>;
+  const studyId = `board-study/${SHOT}`;
+  const study = snapshot(studyId, "board-study", null);
+  current.set(studyId, { ...study, inputDigest: digestOf(state, studyId) });
+  const boardIndex = studioBoardIndexSchema.parse({
+    format: "studio-board-index-v1",
+    entries: [{ shotId: SHOT, textOnly: false, study: { artifactId: studyId, revision: study.revision, digest: study.digest } }],
+    retiredStudies: [],
+  });
+  current.set("board", { artifactId: "board", type: "board", revision: 1, digest: studioDigest(boardIndex), content: null, inputDigest: digestOf(state, "board"), boardIndex });
+  return state;
 }
 
 /** A state whose shot has an approved still, the artifact and digest the qualified table names. */
@@ -179,6 +208,46 @@ function digestOf(state: StudioBindingState, artifactId: string): string {
   const computed = studioArtifactInputDigest(state, artifactId);
   if (!computed.ok) throw new Error(`no input digest for ${artifactId}: ${computed.reasons.join("; ")}`);
   return computed.digest;
+}
+
+/** A current, human-approved board, evaluated through the same bindings and graph as production. */
+function approvedBoardContext(state: StudioBindingState, production: Production): { review: StudioReviewState; evaluation: StudioEvaluation } {
+  const subject = { kind: "production" } as const;
+  const binding = studioRecordedDecisionBinding(state, "board", subject);
+  if (!binding.ok) throw new Error(`board binding unavailable: ${binding.reasons.join("; ")}`);
+  const actor = { kind: "person", accountId: "reviewer" } as const;
+  const version = validateReviewVersion({
+    schemaVersion: 1, productionId: "film", stage: "board", subject, version: 1, binding: binding.binding,
+    eligibleReviewersByRole: { approver: [actor] }, viewingDigests: [], workingDocumentsShown: [], policySnapshotVersion: 1, createdAt: CREATED,
+  });
+  const decision = validateReviewDecision({
+    schemaVersion: 1, id: "decision-1", version: 1, digests: binding.binding, actor, createdAt: CREATED, committedSequence: 2,
+    subject, stage: "board", policySnapshotVersion: 1, eligibilityAtDecision: { role: "approver", scope: "production", grantedAt: CREATED },
+    credentialId: "fixture-credential", challengeId: "challenge-1", decision: "approve",
+  });
+  if (!version.valid || !decision.valid) throw new Error("invalid board review fixture");
+  const review: StudioReviewState = {
+    head: { format: STUDIO_REVIEW_HEAD_FORMAT, productionId: "film", sequence: 2, nextVersion: 2, current: { [studioSubjectKey("board", subject)]: 1 } },
+    versions: [{ version: version.value, state: { format: "studio-review-version-state-v1", version: 1, openedAtProductionRevision: production.revision, decisionIds: ["decision-1"] }, decisions: [decision.value] }],
+  };
+  const instrument = studioGateBinding(state, { kind: "intent", id: "intent", params: {} }, "greenlight", "instrument");
+  if (!instrument.ok) throw new Error(`greenlight binding unavailable: ${instrument.reasons.join("; ")}`);
+  const run: BacklotRunState = {
+    schemaVersion: 1, id: "run-admission", pipelineId: pipeline.id, status: "active", activeStationIndex: 0,
+    stations: [
+      { slug: "intent", status: "active", lockedAt: null, units: [{ id: "intent", outputs: [], requiredGates: ["greenlight"], beats: [], gates: { greenlight: { status: "pass", detail: "fixture" } } }] },
+      { slug: "produce", status: "pending", lockedAt: null, units: [] },
+      { slug: "deliver", status: "pending", lockedAt: null, units: [] },
+    ],
+    createdAt: CREATED, updatedAt: CREATED,
+  };
+  const evaluation = evaluateStudio({
+    state, run: { format: STUDIO_RUN_FORMAT, run, evidence: [{ station: "intent", unitId: "intent", gate: "greenlight", binding: instrument.binding, evidenceId: "greenlight-instrument", instrumentAvailable: true, result: "pass", authority: "instrument", recordedAt: CREATED }] },
+    human: studioHumanAuthority(review, state.policy, production, ACCOUNT), policy: state.policy, pipeline, productionId: "film", confirmed: release.confirmed,
+  });
+  const approved = studioApprovedShotStudy({ state, review, evaluation }, SHOT);
+  if (!approved.ok) throw new Error(`fixture board is not approved: ${approved.reason}`);
+  return { review, evaluation };
 }
 
 function catalogOf(entries: readonly CatalogEntry[]): ProviderCatalog {
@@ -390,6 +459,7 @@ interface Rig {
   readonly authority: OperationAuthority;
   readonly budget: BudgetRepository;
   readonly requests: unknown[];
+  readonly context: StudioAdmissionContext;
 }
 
 async function setCredentialRevision(db: StateDatabase, revision: number): Promise<void> {
@@ -412,6 +482,7 @@ async function rig(state: StudioBindingState, options: RigOptions = {}): Promise
   const budget = new BudgetRepository(db, ACCOUNT);
   const productions = new ProductionRepository(db, ACCOUNT, { maxClockSkewMs: 0, clock });
   const requests: unknown[] = [];
+  let context: StudioAdmissionContext;
   const authority = createStudioOperationAuthority({
     db,
     accountId: ACCOUNT,
@@ -426,11 +497,12 @@ async function rig(state: StudioBindingState, options: RigOptions = {}): Promise
       },
     },
     quotes: { quote: async ({ candidate }) => ({ ...quoteOf(candidate, 1_000), source: options.quoteSource ?? "provider_facts" }) },
-    context: async (): Promise<StudioAdmissionContext> => ({ state, run: runOf([]), review: NO_REVIEW }),
+    context: async (): Promise<StudioAdmissionContext> => context,
     clock,
   });
   const operations = new OperationRepository(db, ACCOUNT, { maxClockSkewMs: 0, clock, authority });
-  await productions.create("film", { hostedAdmission: STUDIO_ADMISSION, stateFormat: STUDIO_STATE_FORMAT, policyVersion: 1, engine: null });
+  const production = await productions.create("film", { hostedAdmission: STUDIO_ADMISSION, stateFormat: STUDIO_STATE_FORMAT, policyVersion: 1, engine: null });
+  context = { state, run: runOf([]), ...approvedBoardContext(state, production) };
   await budget.createProductionBudget("film", BIG);
   await budget.createStationBudget("film", "sources", BIG);
   await budget.createStationBudget("film", "takes", options.stationLimit ?? BIG);
@@ -440,7 +512,7 @@ async function rig(state: StudioBindingState, options: RigOptions = {}): Promise
       tx.create(operationClassSettingsPath(ACCOUNT), { schemaVersion: 1, revision: 1, classes: { "shot-still": { maxOperationMicroUsd: BIG }, "shot-video": { maxOperationMicroUsd: BIG } } });
     });
   }
-  return { db, productions, operations, authority, budget, requests };
+  return { db, productions, operations, authority, budget, requests, context };
 }
 
 function runOf(attempts: readonly unknown[]): StudioRunValue {
@@ -582,7 +654,7 @@ describe("admission through the operation repository", () => {
     const failed = [1, 2, 3].map((n) => ({ unitId: shotUnit(SHOT).id, kind: "still", n, mode: "generation", inputDigest: still, operationId: null, artifactId: null, outcome: "failed", at: CREATED }));
     const r = await rig(state);
     const run = await enqueue(r, "action-1", 0, stillPayload(still));
-    const context = async (): Promise<StudioAdmissionContext> => ({ state, run: runOf(failed), review: NO_REVIEW });
+    const context = async (): Promise<StudioAdmissionContext> => ({ ...r.context, run: runOf(failed) });
     const refusal = await refusalOf(prepareStudioAdmission({ db: r.db, accountId: ACCOUNT, productionId: "film", actionId: run.lease.actionId, context, transport: { prepare: async () => { throw new Error("unreached"); }, send: async () => { throw new Error("unreached"); } }, quotes: { quote: async () => null }, clock: () => 1000 }));
     expect((refusal as Error).message).toContain("attempt budget is used");
   });
@@ -669,7 +741,7 @@ describe("admission through the operation repository", () => {
     armed = true;
     await expect(r.operations.beginOperation({ productionId: "film", expectedRevision: run.expectedRevision, lease: run.lease, logicalStepId: `shot/${SHOT}/still/1`, inputBindingDigest: prepared.requestDigest })).rejects.toThrow("moved after the admission it was prepared");
     expect(writes).toBe(1);
-    expect(r.requests.slice(firstPreparations.length)).toEqual(firstPreparations);
+    expect(r.requests.slice(firstPreparations.length)).toEqual(firstPreparations.slice(0, 1));
     expect((await r.budget.getStationBudget("film", "sources"))?.reservedMicros ?? 0).toBe(0);
   });
 

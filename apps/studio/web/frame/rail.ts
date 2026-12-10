@@ -47,6 +47,9 @@ export function rail(frame: StudioProductionFrameView, stageId: string | null, l
   close.addEventListener("click", () => setRailOpen(false, true));
   const all = h("button", { type: "button", class: "all-stages", "data-focus-key": "all-stages" }, "All stages");
   all.addEventListener("click", () => openAllStages(frame));
+  const shots = !("shots" in frame) || frame.shots === undefined ? null : h("div", { class: "rail-links", "aria-label": "Shots" },
+    h("a", { href: frame.shots.href, "aria-current": location.pathname === frame.shots.href || location.pathname.startsWith(`${frame.shots.href}/`) ? "page" : undefined },
+      frame.shots.waiting === 0 ? "Shots" : `Shots · ${frame.shots.waiting} waiting`));
   const phases = frame.phases.map((phase) => h(
     "details",
     { class: "rail-links", "aria-label": phase.name, open: phase.stages.some((stage) => stage.id === stageId) },
@@ -79,7 +82,7 @@ export function rail(frame: StudioProductionFrameView, stageId: string | null, l
   const aux = notes.length === 0 && workspaceSection === null ? null : h("div", { class: "aux" },
     notes.length === 0 ? null : h("div", { class: "rail-links", "aria-label": "Library and notes" }, notes),
     workspaceSection);
-  return h("nav", { class: "rail glass-rail", id: "rail", "aria-label": "Phases" }, h("div", { class: "rail-scroll" }, close, all, h("div", { class: "phase-list" }, phases), aux));
+  return h("nav", { class: "rail glass-rail", id: "rail", "aria-label": "Phases" }, h("div", { class: "rail-scroll" }, close, all, shots, h("div", { class: "phase-list" }, phases), aux));
 }
 
 /** Wires the top bar's Phases toggle: at 700px and below the rail is a drawer it opens and closes. */

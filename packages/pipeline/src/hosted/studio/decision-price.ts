@@ -16,7 +16,7 @@ import { hostedProductionPath } from "../production-state.ts";
 import { assertStudioWorkActive, readStudioWorkFence } from "./resume-hold.ts";
 import { studioDigest, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress, StudioReader } from "./controller-core.ts";
-import { assertStudioPriceFence, studioPriceFence } from "./price-fence.ts";
+import { assertStudioPriceFence, studioPriceFence, validStudioPricedBoardStudies, type StudioPricedBoardStudy } from "./price-fence.ts";
 import { readStudioDecisionNotes, studioSendBackNotesDigest } from "./production-stage-support.ts";
 import { readStageCallsHead, readStageNotesHead, readStageSourceFence, stageCallFence, StudioStageCallRefused } from "./stage-calls.ts";
 import { readStudioStageCallView, studioExactMoney, type StageId, type StudioPriceConfirmation, type StudioPriceConfirmations, type StudioStageViewOptions } from "./stage-view.ts";
@@ -38,6 +38,8 @@ export interface StudioDecisionPrice {
   readonly whatDigest: string;
   readonly round: string | null;
   readonly items: readonly StudioPricedItem[];
+  /** Exact storyboard replacements covered by this confirmation. */
+  readonly boardStudies?: readonly StudioPricedBoardStudy[];
   /** Finite: what the owner's page printed. Becomes the ceiling of the decision's budget. */
   readonly ceilingMicros: number;
   /** The price fence (`price-fence.ts`) the confirmation stood on. */
@@ -57,6 +59,7 @@ function validPrice(value: unknown, address: StudioAddress, stageId: string, cal
   return price !== null && typeof price === "object" && price.format === STUDIO_DECISION_PRICE_FORMAT && price.stageId === stageId && price.call === call
     && (price.choice === null || typeof price.choice === "string") && typeof price.whatDigest === "string"
     && (price.round === null || typeof price.round === "string") && Array.isArray(price.items)
+    && (price.boardStudies === undefined || validStudioPricedBoardStudies(price.boardStudies))
     && Number.isSafeInteger(price.ceilingMicros) && (price.ceilingMicros as number) >= 0 && typeof price.fence === "string"
     && (price.authorizedEpoch === null || typeof price.authorizedEpoch === "string")
     && price.person?.kind === "person" && price.person.accountId === address.accountId && typeof price.at === "string";
@@ -74,6 +77,7 @@ export interface StudioDecisionPriceQuote {
   readonly whatDigest: string;
   readonly round: string | null;
   readonly items: readonly StudioPricedItem[];
+  readonly boardStudies?: readonly StudioPricedBoardStudy[];
   readonly notesDigest?: string;
   readonly startsDigest?: string;
   readonly ceiling: StudioCallCeiling;
@@ -120,6 +124,7 @@ export async function studioDecisionPriceQuote(rt: StudioRuntime, address: Studi
     whatDigest: detail?.whatDigest?.[which] ?? studioDigest(null),
     round: detail?.pricedWork?.[which].round ?? null,
     items: detail?.pricedWork?.[which].items ?? [],
+    ...(which === "sendBack" && detail?.sendBackStudies !== undefined ? { boardStudies: detail.sendBackStudies } : {}),
     ...(which === "sendBack" && detail?.sendBackNotesDigest !== undefined ? { notesDigest: detail.sendBackNotesDigest } : {}),
     ...(detail === null ? {} : { startsDigest: studioStartsDigest(detail) }),
     ceiling: detail?.ceilings[which] ?? null,
@@ -197,7 +202,7 @@ export async function confirmStudioDecisionPrice(rt: StudioRuntime, address: Stu
   }
   const record: StudioDecisionPrice = {
     format: STUDIO_DECISION_PRICE_FORMAT, stageId: input.stageId, call: input.call, choice: input.choice, whatDigest: quote.whatDigest,
-    round: quote.round, items: quote.items,
+    round: quote.round, items: quote.items, ...(quote.boardStudies === undefined ? {} : { boardStudies: quote.boardStudies }),
     ceilingMicros: quote.ceiling, fence: priceFence, authorizedEpoch: fence.epoch, person: { kind: "person", accountId: address.accountId },
     at: new Date((rt.clock ?? Date.now)()).toISOString(),
   };

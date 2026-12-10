@@ -25,6 +25,7 @@ import type { StudioAgentReadinessPort, StudioAgentReviewSourcePort, StudioHoste
 import type { StudioMediaRuntime } from "./media-ports.ts";
 import type { StudioProgramWorker } from "../../../../bridge/src/program-client.ts";
 import type { StudioMeasurePort } from "./instruments/media/port.ts";
+import type { StudioResumeShotAcceptance } from "./resume-hold.ts";
 import type { EditJudge } from "./edit-judge.ts";
 import type { StudioProductionPort } from "./production-ports.ts";
 import type { StudioBoardIndex } from "./board-index-record.ts";
@@ -90,6 +91,8 @@ export type StudioGateActionPayload = {
   readonly binding: WorkflowBinding;
   readonly planRevision: number;
   readonly planDigest: string;
+  /** Exact owner-accepted work and journal token, not a client-selected budget. */
+  readonly shotAcceptance?: StudioResumeShotAcceptance;
 };
 
 /** The outcome an instrument or agent reports for one gate action. */
@@ -441,6 +444,8 @@ export type StudioGenerateActionPayload = {
   readonly planDigest: string;
   /** The graph context retained for attempt accounting and artifact currency when request steering changes. */
   readonly contextDigest?: string;
+  /** New stills bind the exact approved study; actions stored before this field have none. */
+  readonly study?: ArtifactRef | null;
   /** New takes bind the exact approved still; actions stored before this field have none. */
   readonly startFrame?: ArtifactRef | null;
   /** Reserved for a bridge request, which its owning lane gates. A take with one is refused until that check is armed. */
@@ -524,6 +529,17 @@ export interface StudioStudyAuthorization {
   readonly callId: string;
   readonly bindingDigest: string;
   readonly callsHeadDigest: string;
+  /** Server-recorded candidate and confirmed work for a shot-design acceptance. Absent on older calls. */
+  readonly shotStudy?: { readonly candidateId: string; readonly workDigest: string };
+  /** The distinct owner action and finite budget that authorize this particular scheduled study. */
+  readonly request?: {
+    readonly stageId: "storyboard" | "proof-of-concept";
+    readonly trigger: string;
+    readonly epoch: string | null;
+    readonly releaseHoldId?: string;
+    readonly budgetId: string;
+    readonly workDigest?: string;
+  };
   readonly source: {
     readonly artifacts: string;
     readonly production: string;
@@ -1038,6 +1054,8 @@ export interface StudioRuntime {
   db: StateDatabase;
   /** Test-only simulation, accepted only for an in-memory database. It is not rollout evidence. */
   testOnlySimulatedHoldWriterCutover?: (reader: Pick<StateTransaction, "get">) => Promise<boolean>;
+  /** Exercises the judged quote path only on an in-memory, non-production runtime; never rollout evidence. */
+  testOnlyShotJudgedQuote?: true;
   /** Which store and revision this process is. Without it no attestation is accepted and no creation receipt is written. */
   identity?: StudioStoreIdentity;
   clock?: () => number;
@@ -1051,6 +1069,8 @@ export interface StudioRuntime {
   release?: StudioGateRelease;
   delivery?: StudioDeliveryRuntime;
   catalog?: readonly CatalogEntry[];
+  /** Server-supplied result-route hold. Without it, paid shot elements are not offered. */
+  shotRouteHold?: (provider: string, operationClass: OperationClass, model: string) => boolean;
   agentExecutor?: StudioHostedExecutor;
   workDispatcher?: StudioWorkDispatcher | undefined;
   /** The read-only readiness the agent availability lines read. Required: the process supplies the port it uses, and nothing falls back. */

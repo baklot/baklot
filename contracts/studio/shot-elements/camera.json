@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "id": "camera",
+  "name": "Camera and lens",
+  "sentence": "Set framing, lens and camera motion.",
+  "fixed": false,
+  "form": "plan",
+  "modifies": null,
+  "phase": {
+    "stage": "shot-plan",
+    "rank": 1
+  },
+  "data": {
+    "kind": "params",
+    "schema": "contracts/studio/shot-element-params/camera.schema.json"
+  },
+  "binds": [
+    {
+      "reader": "board-study",
+      "fields": [
+        "*"
+      ]
+    },
+    {
+      "reader": "shot-still",
+      "fields": [
+        "*"
+      ]
+    },
+    {
+      "reader": "key-still",
+      "fields": [
+        "*"
+      ]
+    },
+    {
+      "reader": "take",
+      "fields": [
+        "*"
+      ]
+    }
+  ],
+  "makes": null,
+  "ask": null,
+  "work": [],
+  "requires": {
+    "sources": [
+      "generated",
+      "composite",
+      "ui_capture",
+      "source_excerpt"
+    ],
+    "elements": [],
+    "capabilities": [],
+    "asks": []
+  },
+  "checks": [],
+  "approval": {
+    "rides": "shot-plan",
+    "line": "Accepted with the Shot list."
+  },
+  "pick": {
+    "when": [
+      "The move, framing or crop needs a specific plan."
+    ],
+    "never": [
+      "The shot needs no camera plan."
+    ]
+  },
+  "licence": {
+    "tools": [],
+    "models": "none"
+  },
+  "status": "built",
+  "blockedBy": []
+}

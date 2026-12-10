@@ -11,6 +11,7 @@ import { canonicalStateJson } from "../state-values.ts";
 import { studioDigest, type StudioAssertionVerifier, type StudioPerson, type StudioRuntime } from "./contract.ts";
 import { acceptStudioAgentCandidate, candidateNotes, prepareStudioAgentCandidateAccept, prepareStudioAgentCandidateSendBack, prepareStudioCandidateNoteTarget, readStudioAgentCandidate, readStudioAgentCandidateView, sendBackStudioAgentCandidate } from "./agent-candidates.ts";
 import { readStageAgentState } from "./agent-records.ts";
+import { readStudioShotAcceptance } from "./shot-acceptance.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { prepareStudioListeningAcceptance } from "./audio/acceptance-order.ts";
 import { productionMedium } from "./commission-store.ts";
@@ -112,6 +113,9 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
  if (typeof displayedCeiling === "number" && !confirmed && (input.call === "accept" ? view.startsMediaWork?.accept : view.startsMediaWork?.sendBack) !== false)
   throw new StudioStageCallRefused("price_unconfirmed", "Confirm the price shown before making this call.");
  const agent = await readStageAgentState(rt.db, address, input.stageId);
+ if (input.stageId === "shot-plan" && input.call === "accept" && input.candidate === undefined && agent.candidate?.state === "accepted"
+  && (await readStudioShotAcceptance(rt.db, address, agent.candidate.candidateId))?.state === "pending")
+  throw new StudioStageCallRefused("not_ready", "The accepted shot list is waiting for its checks.");
  if (input.call === "send_back" && isStudioEditorialStage(input.stageId)
   && (await readAgentExecutor(rt.db, address.accountId)).choice === "studio") {
   const ceiling = view.startsCeilings?.sendBack;
@@ -134,6 +138,7 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
   if (preview !== null && preview.ceilings[which] !== ceiling) throw new StudioStageCallRefused("price_changed", "the price this call showed has changed");
   const candidate = {
    person: input.person, ...input.candidate, expectedEpoch,
+   ...(input.startsDigest === undefined ? {} : { confirmedStartsDigest: input.startsDigest }),
    ...(editorial ? { ceilingMicros: typeof ceiling === "number" ? ceiling : null, pricedItems: preview?.pricedWork?.[which].items ?? [] } : {}),
    guard: async (reader: StudioReader) => {
     if (input.call === "accept" || input.stageId !== "bridges") await assertStageCallReviewMediaCurrent(reader, address, view);
@@ -455,7 +460,8 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
  if (challenge === null) throw new StateConflict("prepared decision has no challenge");
  // Some stages open their review version while preparing the challenge, after the price was confirmed.
  const preparedRound = await studioReviewRoundKey(rt.db, address, challenge.challenge.stage);
- const write = studioPreparedPriceWrite(address, decision.challengeId, { fence: priceFence, ceilingMicros, round: preparedRound, items: ownerPrice?.items ?? quote.items, ...(consumes === undefined ? {} : { consumes }) });
+ const boardStudies = ownerPrice?.boardStudies ?? quote.boardStudies;
+ const write = studioPreparedPriceWrite(address, decision.challengeId, { fence: priceFence, ceilingMicros, round: preparedRound, items: ownerPrice?.items ?? quote.items, ...(boardStudies === undefined ? {} : { boardStudies }), ...(consumes === undefined ? {} : { consumes }) });
  await fencedDb.transaction(async (tx) => { tx.set(write.path, write.value); });
  return decision;
  };
@@ -556,6 +562,7 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
    if (consumes.kind === "owner_price") {
     const record = await readStudioDecisionPrice(reader, address, consumes.stageId, consumes.call);
     if (record === null || consumes.stageId !== input.stageId || record.whatDigest !== consumes.whatDigest || record.ceilingMicros !== preparedPrice?.ceilingMicros || record.fence !== preparedPrice.fence || record.authorizedEpoch !== decisionEpoch || record.round !== consumes.round || (record.round !== null && record.round !== round) || decisions.some((decision) => decision.stage !== reviewStage)) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
+    if (studioDigest(record.boardStudies ?? null) !== studioDigest(preparedPrice.boardStudies ?? null)) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
     if (consumes.call === "send_back" && (consumes.notesDigest === undefined || consumes.notesDigest !== studioSendBackNotesDigest(await decisionNotes(reader, address, input.stageId)))) throw new StudioStageCallRefused("price_unconfirmed", PRICE_UNCONFIRMED);
     pricedItems = record.items;
     confirmedPrice = record;
@@ -568,12 +575,14 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
   const escalation = currentChallenge?.challenge.stage === "escalation"
    ? await reader.get<StudioEscalationConsent>(studioEscalationConsentPath(address, input.challengeId)) : null;
   if (budget !== null && currentChallenge?.challenge.stage === "escalation" && escalation === null) throw new StateConflict("priced escalation has no choice provenance");
+  const boardStudies = confirmedPrice?.boardStudies ?? preparedPrice?.boardStudies;
   const budgetValue = budget === null ? null : {
    ...budget.value, confirmedBy: confirmedPrice?.person.accountId ?? address.accountId,
    confirmedAt: confirmedPrice?.at ?? firstDecision!.createdAt, round: preparedPrice?.round ?? null,
    confirmedRound: confirmedPrice === null ? preparedPrice?.round ?? null : confirmedPrice.round,
    stageId: input.stageId, authorizedEpoch: decisionEpoch, decisionKind: escalation === null ? prepared!.call : "choose",
    choice: confirmedPrice?.choice ?? escalation?.choiceId ?? null, subjects: decisions.map((decision) => decision.subject),
+   ...(boardStudies === undefined ? {} : { boardStudies }),
   };
   const approval = input.stageId === "shot-plan" && prepared?.call === "accept"
    ? decisions.find((decision) => decision.stage === "plan" && decision.subject.kind === "production" && decision.decision === "approve") : undefined;

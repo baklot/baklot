@@ -111,6 +111,7 @@ export const STUDIO_LOCAL_OPTIONS: { readonly [K in keyof StudioLocalStackOption
   testOnlyDatabaseUid: { deployed: null, reason: "test-only UID injection is restricted to the in-memory local stack (apps/studio/server/local-stack.ts); deployed UID comes from Firestore metadata (apps/studio/server/main.ts)" },
   testOnlyDelivery: { deployed: null, reason: "hooks for in-memory delivery proofs (apps/studio/server/local-stack.ts:128-129)" },
   testOnlySimulatedHoldWriterCutover: { deployed: null, reason: "in-memory simulation, never deployment evidence (apps/studio/server/deps.ts:40-41)" },
+  testOnlyAtlasProof: { deployed: null, reason: "the fake Atlas result routes and judged quote are admitted only for an in-memory local proof (apps/studio/server/deps.ts:89-105)" },
   recordings: { deployed: null, reason: "a deployed studio's recording gate is closed and has no environment switch (apps/studio/server/local-stack.ts:133-136)" },
   holdWriterInventory: { deployed: "STUDIO_HOLD_WRITER_INVENTORY", reason: "the local option and deployment configuration supply the writer inventory (apps/studio/server/local-stack.ts:238, apps/studio/server/config.ts:266)" },
   holdAttestationSecretName: { deployed: "STUDIO_HOLD_ATTESTATION_SECRET_NAME", reason: "the local option and deployment configuration supply the attestation secret name (apps/studio/server/local-stack.ts:239, apps/studio/server/config.ts:267)" },
@@ -185,6 +186,7 @@ export const STUDIO_INTENDED_DIFFERENCES: readonly { readonly id: string; readon
  * guard was added on. A new entry needs a reason a reviewer accepts; the list is not to grow.
  */
 export const STUDIO_LANE_SWEEP_BYPASS: Readonly<Record<string, string>> = {
+  "apps/studio/proof/fixtures/shot-path.ts": "steps one production's turns with a log sink and a per-call budget (nudgeStudioWork); the mounted sweep route takes no address or log and runs at a fixed budget (apps/studio/server/routes/work.ts:5-6)",
   "apps/studio/proof/lanes/archive-resume.ts": "injects a bounded renderer and a no-renderer worker and restarts over one store, which the mounted route cannot take",
   "apps/studio/proof/lanes/l-deliv.ts": "drains the delivery fixture's continuation roots under the fixture's release",
   "apps/studio/proof/lanes/l-ij-audio.ts": "holds KIE music before send and supplies the lane's own result host",

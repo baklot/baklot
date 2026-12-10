@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "id": "product-staged",
+  "name": "Staged product",
+  "sentence": "Stage a product model in the shot.",
+  "fixed": false,
+  "form": "modifier",
+  "modifies": "still",
+  "phase": {
+    "stage": "sources",
+    "rank": 6
+  },
+  "data": {
+    "kind": "contract",
+    "pointers": [
+      "/productStaging"
+    ]
+  },
+  "binds": [],
+  "makes": null,
+  "ask": null,
+  "work": [],
+  "requires": {
+    "sources": [
+      "generated",
+      "composite",
+      "ui_capture",
+      "source_excerpt"
+    ],
+    "elements": [],
+    "capabilities": [],
+    "asks": []
+  },
+  "checks": [],
+  "approval": {
+    "rides": "shot-plan",
+    "line": "Accepted with the Shot list."
+  },
+  "pick": {
+    "when": [],
+    "never": []
+  },
+  "licence": {
+    "tools": [],
+    "models": "none"
+  },
+  "status": "blocked",
+  "blockedBy": [
+    {
+      "kind": "implementation",
+      "ref": "product-staged",
+      "line": "Product staging is not available yet."
+    }
+  ]
+}
