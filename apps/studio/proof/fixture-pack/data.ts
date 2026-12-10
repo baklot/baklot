@@ -4,6 +4,11 @@ import type { DepartmentId, RubricVersion } from "../../../../packages/core/src/
 import { PROVIDER_CATEGORIES } from "../../../../packages/core/src/provider-records.ts";
 import { hostedContentDigest } from "../../../../packages/pipeline/src/hosted/intent.ts";
 import type { StudioPackCode } from "../../../../packages/pipeline/src/hosted/studio/pack/api.ts";
+import { z } from "zod";
+import { studioDigest } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { createRequire } from "node:module";
+import { studioBoardIndexSchema } from "../../../../packages/pipeline/src/hosted/studio/board-index-record.ts";
+import type { studioArtifactCurrency as StudioArtifactCurrency } from "../../../../packages/pipeline/src/hosted/studio/graph.ts";
 
 // Invented prices and limits used only by the wire fakes. These are not vendor prices.
 const observedAt = "2026-12-01T00:00:00Z";
@@ -112,6 +117,64 @@ function fixtureStillSubject(state: StudioBindingState, unit: StudioUnitRef) {
  const artifact = [...state.artifacts.values()].filter((item) => item.artifactId.startsWith(prefix)).sort((a, b) => b.revision - a.revision)[0];
  return { subjects: artifact ? [{ medium: "image" as const, files: [{ role: "still", digest: artifact.digest, label: artifact.artifactId, ref: { artifactId: artifact.artifactId, revision: artifact.revision } }], input: null, documents: [] }] : [] };
 }
+
+const fixtureBoardInputSchema = z.object({
+ planReady: z.boolean(), board: studioBoardIndexSchema.nullable(), boardDigest: z.string().nullable(), boardCurrent: z.boolean(),
+ shots: z.array(z.object({ shotId: z.string(), textOnly: z.boolean() }).strict()),
+ studies: z.array(z.object({ artifactId: z.string(), revision: z.number(), digest: z.string(), current: z.boolean() }).strict()),
+}).strict();
+
+/** The actual board, plan and current study pointers the fixture instrument checks. */
+export function fixtureBoardInput(state: StudioBindingState): z.infer<typeof fixtureBoardInputSchema> {
+ const { studioArtifactCurrency } = createRequire(import.meta.url)("../../../../packages/pipeline/src/hosted/studio/graph.ts") as { studioArtifactCurrency: typeof StudioArtifactCurrency };
+ const board = state.artifacts.get("board");
+ const shots = state.plan.ok ? state.plan.plan.shots.map((shot) => ({
+  shotId: shot.id,
+  textOnly: state.plan.ok && state.plan.plan.prohibitions.some((item) => item.kind === "generated_imagery" && (item.scope === "production" || item.shotId === shot.id)),
+ })) : [];
+ const studies = shots.flatMap(({ shotId }) => {
+  const artifactId = `board-study/${shotId}`, artifact = state.artifacts.get(artifactId);
+  return artifact === undefined ? [] : [{ artifactId, revision: artifact.revision, digest: artifact.digest, current: studioArtifactCurrency(state, artifactId).current }];
+ });
+ return { planReady: state.plan.ok, board: board?.boardIndex ?? null, boardDigest: board?.digest ?? null,
+  boardCurrent: board !== undefined && studioArtifactCurrency(state, "board").current, shots, studies };
+}
+
+/** Reject missing, stale, retired or wrong-shot studies rather than granting a board pass by fixture. */
+export function checkFixtureBoard(input: unknown) {
+ const parsed = fixtureBoardInputSchema.safeParse(input);
+ const reasons: string[] = [];
+ if (!parsed.success) reasons.push("invalid board-check input");
+ else {
+  const { planReady, board, boardDigest, boardCurrent, shots, studies } = parsed.data;
+  if (!planReady || shots.length === 0) reasons.push("the current shot plan is missing");
+  if (board === null || boardDigest === null) reasons.push("the board index is missing");
+  else {
+   if (studioDigest(board) !== boardDigest || !boardCurrent) reasons.push("the board index is stale");
+   if (board.entries.length !== shots.length) reasons.push("the board does not name exactly the plan shots");
+   for (const shot of shots) {
+    const entry = board.entries.find((item) => item.shotId === shot.shotId);
+    if (!entry || entry.textOnly !== shot.textOnly) { reasons.push(`${shot.shotId}: board entry missing or incorrect`); continue; }
+    if (shot.textOnly) continue;
+    const ref = entry.study;
+    const study = studies.find((item) => item.artifactId === `board-study/${shot.shotId}`);
+    if (ref === null || !study || ref.artifactId !== study.artifactId || ref.revision !== study.revision || ref.digest !== study.digest || !study.current
+      || board.retiredStudies.some((item) => item.study.artifactId === ref.artifactId && item.study.revision === ref.revision && item.study.digest === ref.digest)) {
+     reasons.push(`${shot.shotId}: the indexed study is missing, stale or retired`);
+    }
+   }
+  }
+ }
+ const result = reasons.length === 0 ? "pass" as const : "fail" as const;
+ return { instrument: "board-index", result, checks: [{ instrument: "board-index", check: "valid", result, reasons }] };
+}
+
+Object.assign(fixtureInstruments, {
+ "board-index": {
+  name: "Board index", labels: { valid: "Current same-shot studies" }, controlsFile: "board-index.json", input: "state",
+  run: (state: StudioBindingState) => checkFixtureBoard(fixtureBoardInput(state)), runControl: checkFixtureBoard,
+ },
+});
 Object.assign(fixtureInstruments["still-decode-dimensions"]!, { subject: fixtureStillSubject });
 Object.assign(fixtureInstruments["still-forbidden-text"]!, { subject: fixtureStillSubject });
 Object.assign(fixtureInstruments["still-decode-dimensions"]!, { labels: { decodes: "Decodes" } });
