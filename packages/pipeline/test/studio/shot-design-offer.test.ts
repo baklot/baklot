@@ -394,4 +394,18 @@ test("a confirmed judged group is priced in the hosted shot acceptance", async (
  expect(charged?.shotSlotCharges).toHaveLength(2);
  expect(charged?.shotSlotCharges?.map((charge) => charge.admissions.length)).toEqual([1, 1]);
  expect((await readStageCalls(world.db, ADDRESS, "shot-plan")).some((call) => call.id === pending.callId)).toBe(false);
+ const due = (await readStudioActJournal(world.db, ADDRESS))?.entries[accepted.token.key]?.dueAtMs;
+ if (due === undefined) throw new Error("accepted shot continuation disappeared while waiting");
+const recorded = await readStudioShotAcceptance(world.db, ADDRESS, candidate.candidateId);
+if (recorded === null) throw new Error("accepted shot record disappeared");
+expect(recorded.readSlotsComplete).toBe(true);
+expect(studioShotAcceptanceDigest(recorded)).toBe(studioShotAcceptanceDigest(pending));
+expect(studioShotAcceptanceDigest({ ...pending, offerDigest: `sha256:${"1".repeat(64)}` })).not.toBe(studioShotAcceptanceDigest(pending));
+expect(studioShotAcceptanceDigest({ ...pending, slots: pending.slots?.slice(1) })).not.toBe(studioShotAcceptanceDigest(pending));
+expect(studioShotAcceptanceDigest({ ...pending, slots: pending.slots?.map((slot) => slot.kind === "gate_instrument" ? { ...slot, bindingDigest: `sha256:${"2".repeat(64)}` } : slot) })).not.toBe(studioShotAcceptanceDigest(pending));
+ const resumed = await deliverStudioJournalAct({ ...rt, clock: () => due }, ADDRESS, accepted.token, null);
+ expect(resumed).toBe("delivered");
+ expect((await readStudioShotAcceptance(world.db, ADDRESS, candidate.candidateId))?.state).toBe("recorded");
+ expect((await readStageCalls(world.db, ADDRESS, "shot-plan")).filter((call) => call.id === pending.callId)).toHaveLength(1);
+ expect(wire.generations).toHaveLength(2);
 }, 30_000);
