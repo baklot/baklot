@@ -109,6 +109,7 @@ export const STUDIO_LOCAL_OPTIONS: { readonly [K in keyof StudioLocalStackOption
   db: { deployed: "STUDIO_GCP_PROJECT,STUDIO_FIRESTORE_DATABASE", reason: "the deployed entry opens Firestore named by these (apps/studio/server/main.ts:84)" },
   testOnlyDelivery: { deployed: null, reason: "hooks for in-memory delivery proofs (apps/studio/server/local-stack.ts:128-129)" },
   testOnlySimulatedHoldWriterCutover: { deployed: null, reason: "in-memory simulation, never deployment evidence (apps/studio/server/deps.ts:40-41)" },
+  testOnlyAtlasProof: { deployed: null, reason: "the fake Atlas result routes and judged quote are admitted only for an in-memory local proof" },
   recordings: { deployed: null, reason: "a deployed studio's recording gate is closed and has no environment switch (apps/studio/server/local-stack.ts:133-136)" },
   holdWriterInventory: { deployed: "STUDIO_HOLD_WRITER_INVENTORY", reason: "the local option and deployment configuration supply the writer inventory (apps/studio/server/local-stack.ts:238, apps/studio/server/config.ts:266)" },
   holdAttestationSecretName: { deployed: "STUDIO_HOLD_ATTESTATION_SECRET_NAME", reason: "the local option and deployment configuration supply the attestation secret name (apps/studio/server/local-stack.ts:239, apps/studio/server/config.ts:267)" },

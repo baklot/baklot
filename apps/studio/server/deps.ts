@@ -6,6 +6,9 @@ import type { ArtifactStore, StoredArtifact } from "../../../packages/core/src/p
 import type { StudioPricing } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import type { AffiliateLink } from "../../../packages/core/src/affiliate-links.ts";
 import type { StudioChecksRuntime } from "./checks-store.ts";
+import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
+import { studioLiveInner } from "../../../packages/pipeline/src/hosted/studio/live-inner.ts";
+import { studioFetchPolicy } from "./fetch-policy.ts";
 
 /** The fetch vendor clients use. Locally it is the guard below; deployed it is the platform fetch. */
 export type VendorFetch = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -77,6 +80,26 @@ export interface StudioServerDeps {
   readonly providerAffiliates?: Readonly<Record<string, AffiliateLink | null>>;
   /** Reads one bounded page of persisted studio account document IDs. */
   readonly studioAccountsPage?: (after: string | null, limit: number) => Promise<readonly string[]>;
+}
+
+/** A local proof may admit only these fake Atlas routes; deployed dependencies never carry this scope. */
+const localAtlasProofs = new WeakSet<object>();
+export function attachLocalAtlasProof(deps: StudioServerDeps): void {
+  if (process.env.NODE_ENV === "production" || !(studioLiveInner(deps.db) instanceof MemoryStateDatabase)
+    || !isLoopbackHost(new URL(deps.config.publicOrigin).hostname)) {
+    throw new Error("the Atlas proof policy requires a non-production loopback stack with an in-memory store");
+  }
+  localAtlasProofs.add(deps);
+}
+export function localAtlasProofPolicy(deps: object): typeof studioFetchPolicy | undefined {
+  if (process.env.NODE_ENV === "production" || !localAtlasProofs.has(deps)) return undefined;
+  return (binding, endpointId) => {
+    if (binding.provider === "atlasCloud" && endpointId === "atlas.image" && ["board-study", "shot-still"].includes(binding.operationClass)
+      && (binding.model === "" || binding.model === "atlas:black-forest-labs/flux-dev")) return { name: "proof.atlas.image", types: ["image/png"] };
+    if (binding.provider === "atlasCloud" && endpointId === "atlas.video" && binding.operationClass === "shot-video"
+      && (binding.model === "" || binding.model === "kwaivgi/kling-v3.0-pro/image-to-video")) return { name: "proof.atlas.video", types: ["video/mp4"] };
+    return studioFetchPolicy(binding, endpointId);
+  };
 }
 
 export interface VendorFetchMount {

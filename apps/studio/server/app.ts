@@ -10,7 +10,7 @@ import type { ArtifactStore } from "../../../packages/core/src/ports.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { studioLiveInner, withStudioLiveFeed } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
-import type { StudioServerDeps } from "./deps.ts";
+import { attachLocalAtlasProof, localAtlasProofPolicy, type StudioServerDeps } from "./deps.ts";
 import { studioRouteHoldOf } from "./route-holds.ts";
 import { STUDIO_MAX_CLOCK_SKEW_MS } from "./clock.ts";
 import { attachLocalReleaseScope, localReleaseScopeOf } from "./local-release.ts";
@@ -94,7 +94,8 @@ export function studioWorkerRuntimeOf(deps: Pick<StudioServerDeps, "db" | "clock
     ...(deps.media === undefined ? {} : { media: deps.media }),
     agentReviewSource: studioAgentReviewSource,
     agentReadiness: providersAgentReadiness,
-    shotRouteHold: (provider, operationClass) => studioRouteHoldOf(provider, operationClass) !== null,
+    shotRouteHold: (provider, operationClass) => studioRouteHoldOf(provider, operationClass, localAtlasProofPolicy(deps)) !== null,
+    ...(localAtlasProofPolicy(deps) === undefined ? {} : { testOnlyShotJudgedQuote: true as const }),
     ...(deps.workDispatcher === undefined ? {} : { workDispatcher: deps.workDispatcher }),
     production: createStudioProductionPort(),
     ...(deps.editorial === undefined ? {} : { editorial: deps.editorial }),
@@ -165,6 +166,7 @@ export function createStudioRequestListener(deps: StudioServerDeps, extraModules
   const served: StudioServerDeps = { ...deps, db: live };
   const releaseScope = localReleaseScopeOf(deps);
   if (releaseScope !== undefined) attachLocalReleaseScope(served, releaseScope);
+  if (localAtlasProofPolicy(deps) !== undefined) attachLocalAtlasProof(served);
   const runtime = studioRuntimeOf(served);
   // The sweep runtime is built once here, mounted below and exposed by composition(); an unconfigured scheduler identity has none.
   const work = studioWorkRuntimeOrNull(served, runtime, studioDeployedWorkOptions(served, runtime));
