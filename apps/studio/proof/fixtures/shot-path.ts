@@ -337,7 +337,7 @@ export async function runShotPath(session: BrowserSession, stack: StudioLocalSta
   const budget = await readStudioCallBudget(stack.deps.db, address, studioCallBudgetId("stage_call", acceptance.callId));
   const request = await readStudioStudyRequest(stack.deps.db, address, "storyboard");
   if ((await readStudioAgentCandidate(stack.deps.db, address, fixture.candidateId))?.state !== "accepted"
-    || acceptance.executor.choice !== "assistant"
+    || acceptance.executor?.choice !== "assistant"
     || acceptance.state !== "recorded" || calls.length !== 1 || budget?.ceilingMicros !== acceptance.ceilingMicros
     || JSON.stringify(budget?.items) !== JSON.stringify(acceptance.items)
     || JSON.stringify(acceptance.studies.map((study) => study.artifactId)) !== JSON.stringify(fixture.shots.map((id) => `board-study/${id}`))
@@ -389,7 +389,7 @@ export async function runShotPath(session: BrowserSession, stack: StudioLocalSta
 /** Each fake video request must carry the approved image for the shot named by its prompt. */
 export function shotVideoFramesMatch(
   expected: readonly { readonly prompt: string; readonly url: string }[],
-  requests: readonly { readonly json: unknown }[],
+  requests: readonly { readonly json?: unknown }[],
 ): boolean {
   if (expected.length === 0 || requests.length !== expected.length) return false;
   const seen = new Set<number>();
@@ -397,7 +397,8 @@ export function shotVideoFramesMatch(
     const body = request.json;
     if (body === null || typeof body !== "object" || !("prompt" in body) || typeof body.prompt !== "string"
       || !("image" in body) || typeof body.image !== "string") return false;
-    const matches = expected.flatMap((item, index) => body.prompt.includes(item.prompt) ? [index] : []);
+    const prompt: string = body.prompt;
+    const matches = expected.flatMap((item, index) => prompt.includes(item.prompt) ? [index] : []);
     if (matches.length !== 1 || seen.has(matches[0]!) || expected[matches[0]!]!.url !== body.image) return false;
     seen.add(matches[0]!);
   }
