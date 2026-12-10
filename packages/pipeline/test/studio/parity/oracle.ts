@@ -549,6 +549,15 @@ function projectionEntries(ctx: Ctx, key: string, args: string | undefined, para
     const type = key.split("#")[0] ?? key;
     return input.artifacts.filter((artifact) => artifact.type === type).flatMap((artifact) => pointers.map((pointer) => ({ artifact: artifact.artifactId, pointer })));
   }
+  if (key === "board-study#revision" || key === "shot-contract#design-for-board-study"
+    || key === "shot-contract#design-for-shot-still" || key === "shot-contract#design-for-take") {
+    const argument = bindText(args ?? "", params);
+    if (argument.includes("{")) throw new Error(`oracle: ${key}(${args}) names no single artifact until its placeholders are bound`);
+    const type = key === "board-study#revision" ? "board-study" : "shot-contract";
+    const artifact = input.artifacts.find((candidate) => candidate.artifactId === argument && candidate.type === type);
+    if (artifact === undefined) return [];
+    return [{ artifact: artifact.artifactId, pointer: key === "board-study#revision" ? "/revision" : "/design" }];
+  }
   if (key === "passage#previous" || key === "passage#takes") {
     const argument = bindText(args ?? "", params);
     const passages = input.artifacts.filter((artifact) => artifact.type === "passage");
