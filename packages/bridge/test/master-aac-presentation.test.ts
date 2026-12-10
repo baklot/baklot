@@ -133,6 +133,24 @@ it("masters 144000 presented AAC samples to exactly 132300 AAC and WAV samples",
  });
 }, 120000);
 
+it("preserves the exact sample count across AAC frame boundaries and resampling", async () => {
+ await inWorkspace(async directory => {
+  const source = join(directory, "source.wav");
+  const aac = join(directory, "master-output.m4a");
+  const wav = join(directory, "master-output.wav");
+  for (const samples of [134143, 134144, 134145]) {
+   command("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-af", `atrim=end_sample=${samples}`, "-c:a", "pcm_s16le", source]);
+   const encoded = await runMaster(source, await requestFor(source, "m4a", 48000));
+   expect(encoded.probe.sampleCount).toBe(samples);
+   expect(encoded.output.facts.sampleCount).toBe(samples);
+   const converted = await runMaster(aac, await requestFor(aac, "wav", 44100));
+   expect(converted.output.facts.sampleCount).toBe(Math.round(samples * 44100 / 48000));
+   await rm(aac);
+   await rm(wav);
+  }
+ });
+}, 120000);
+
 it("uses the first audio stream when a second AAC stream has a different length", async () => {
  await inWorkspace(async directory => {
   const source = join(directory, "two-tracks.m4a");

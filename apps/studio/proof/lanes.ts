@@ -40,7 +40,7 @@ export function laneMessages(name: string, result: StudioLaneResult): string[] {
 const UNPROVEN_BY_DEFAULT: ReadonlySet<string> = new Set(["study-hold.ts"]);
 
 // Heavy lanes run separately from the default selection.
-export const HEAVY_LANES: ReadonlySet<string> = new Set(["l-edit.ts"]);
+export const HEAVY_LANES: ReadonlySet<string> = new Set(["l-edit.ts", "l-ij-audio.ts"]);
 
 /** Select by discovered lane filename; no selector runs every proven, light lane in filename order. */
 export function selectLaneFiles(filenames: readonly string[], argv: readonly string[]): string[] {
