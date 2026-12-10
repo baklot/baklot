@@ -169,12 +169,16 @@ export function checkFixtureBoard(input: unknown) {
  return { instrument: "board-index", result, checks: [{ instrument: "board-index", check: "valid", result, reasons }] };
 }
 
-Object.assign(fixtureInstruments, {
+/**
+ * The proof's board instrument. Only the proof's pack registers it (`createFixturePack({ proofInstruments: true })`). Unit tests share this
+ * module's instrument registry, where a board gate would change their plan gates.
+ */
+export const proofInstruments = {
  "board-index": {
   name: "Board index", labels: { valid: "Current same-shot studies" }, controlsFile: "board-index.json", input: "state",
   run: (state: StudioBindingState) => checkFixtureBoard(fixtureBoardInput(state)), runControl: checkFixtureBoard,
  },
-});
+};
 Object.assign(fixtureInstruments["still-decode-dimensions"]!, { subject: fixtureStillSubject });
 Object.assign(fixtureInstruments["still-forbidden-text"]!, { subject: fixtureStillSubject });
 Object.assign(fixtureInstruments["still-decode-dimensions"]!, { labels: { decodes: "Decodes" } });

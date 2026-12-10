@@ -361,6 +361,7 @@ describe("every opening of a production's review carries its notice (naming conv
   test("the delegates are named only by the adapters, the controller itself, and the lanes and proof shots that drive them directly (by name)", () => {
     expect(users(DELEGATES)).toEqual([
       "apps/studio/proof/fixtures/delivery-production.ts", // fixture exception: opens a cut review on a seeded world
+      "apps/studio/proof/fixtures/shot-path.ts", // fixture exception: opens the screening review of a seeded production
       "apps/studio/proof/lanes/l-prod.ts", // lane exception
       "apps/studio/proof/member-spend-authority.ts", // proof exception: opens the board review of a seeded production
       `${STUDIO}controller.ts`,
