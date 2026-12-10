@@ -170,7 +170,7 @@ export interface StudioBegun {
 }
 
 
-const SYSTEM: Principal = { kind: "system", component: "studio.generate" };
+const SYSTEM = { kind: "system", component: "studio.generate" } satisfies Principal;
 
 function refuse(message: string, reasons: readonly string[] = []): never {
  throw new StudioControllerRefused(message, reasons);
