@@ -1,4 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { createOwnedArtifactStore, type ArtifactWriteGuard } from "../../src/hosted/artifact-registry-v2.ts";
+import { MemoryArtifacts } from "./fixtures/produce-flow.ts";
+import { markStudioShotReadSlotsSettled } from "../../src/hosted/studio/call-budget.ts";
+import { studioShotAcceptancePath } from "../../src/hosted/studio/shot-acceptance.ts";
 import { validateShotContract } from "../../../core/src/studio/documents/shot-contract.ts";
 import fixture from "../../../../contracts/studio/agent-candidate/valid-made.json";
 import { studioAgentCandidateSchema } from "../../../core/src/studio/agent-work.ts";
@@ -186,6 +190,22 @@ test("a confirmed judged group is priced in the hosted shot acceptance", async (
   return;
  }
  const world = await seedWorld({ ownerAccountId: ACCOUNT });
+const planInstrument = "basic-plan-schema", planMedium = "document" as const, planCheck = "valid", planRunId = "fixture-plan-run", planCallId = "fixture-plan-call";
+const planEntry = world.release.instruments[planInstrument];
+if (planEntry === undefined) throw new Error("fixture plan instrument missing");
+const planManifest = planEntry.controls[planMedium];
+if (planManifest === undefined) throw new Error("fixture plan controls missing");
+const planRun = { format: "studio-check-run-v1", instrument: planInstrument, medium: planMedium, manifestDigest: planManifest, runId: planRunId, checks: [planCheck], judge: null, results: [] };
+const planRunDigest = studioDigest(planRun);
+const planRecordDigest = studioDigest({ schema: "studio-check-confirmation-v1", instrument: planInstrument, medium: planMedium, manifestDigest: planManifest, runId: planRunId, runDigest: planRunDigest, checks: [planCheck], judge: null });
+const planCall = { format: "studio-check-call-v1", callId: planCallId, call: "accept", instrument: planInstrument, medium: planMedium, manifestDigest: planManifest, runId: planRunId, runDigest: planRunDigest, checks: [planCheck], judge: null, recordDigest: planRecordDigest };
+await world.db.transaction(async (tx) => {
+ tx.set(studioCheckRunPath(planInstrument, planMedium, planRunId), planRun);
+ tx.set(studioCheckRunHeadPath(planInstrument, planMedium, planManifest, null), { runId: planRunId, runDigest: planRunDigest });
+ tx.set(studioCheckCallPath(planInstrument, planMedium, planCallId), planCall);
+ tx.set(studioCheckCallHeadPath(planInstrument, planMedium, planManifest, null), { callId: planCallId });
+});
+Object.assign(world, { release: { ...world.release, instruments: { ...world.release.instruments, [planInstrument]: { ...planEntry, armed: { ...planEntry.armed, [planMedium]: { confirmation: { callId: planCallId, recordDigest: planRecordDigest }, checks: [planCheck], judge: null } } } } } });
  const owner = { kind: "person", accountId: ACCOUNT } as const;
  await acceptStage(world.db, "pages", world.release, ADDRESS, owner);
  await acceptStage(world.db, "direction-book", world.release, ADDRESS, owner);
@@ -249,7 +269,12 @@ test("a confirmed judged group is priced in the hosted shot acceptance", async (
   async readRange(_address: unknown, digest: string) { return digest === study.revision.digest ? mediaBytes : null; },
  };
  const measure = studioMeasurePortOf({ db: world.db, release, offers: () => catalog.entries, media, worker: { measure: never("worker") }, model: { port: model, keys: async () => GEMINI_FAKE_API_KEY, catalog: () => catalog }, clock: baseRuntime.clock!, maxClockSkewMs: 0 });
- const rt = { ...baseRuntime, catalog: catalog.entries, measure, testOnlyShotJudgedQuote: true as const };
+const artifactMemory = new MemoryArtifacts();
+// Stills are untimed: durationSeconds is null, as media.stat reports for image/png.
+const rt = { ...baseRuntime, media: { ...baseRuntime.media!, store: { ...baseRuntime.media!.store, put: async (owner: { readonly accountId: string; readonly productionId: string; readonly unitId: string; readonly operation: string }, bytes: Uint8Array, mediaType: string, guard?: ArtifactWriteGuard) => {
+  const written = await createOwnedArtifactStore({ accountId: owner.accountId, source: { productionId: owner.productionId, unitId: owner.unitId, operation: owner.operation }, state: world.db, store: artifactMemory, ...(guard === undefined ? {} : { guard }) }).put(bytes, mediaType);
+  return { digest: written.digest, bytes: written.bytes, mediaType: written.mediaType, durationSeconds: null };
+} } }, catalog: catalog.entries, measure, testOnlyShotJudgedQuote: true as const };
  const before = await loadStudioBindingState(world.db, ADDRESS, release);
  const base = before.artifacts.get("shot-contract/SH02")!;
  const content = { ...base.content as object, prompt: "A lantern turns on a plain table." };
@@ -384,18 +409,17 @@ test("a confirmed judged group is priced in the hosted shot acceptance", async (
  expect((await readStudioCallBudget(retryDb, ADDRESS, budgetId))?.shotSlotCharges?.[0]?.admissions).toHaveLength(2);
  expect(retryWire.generations).toHaveLength(1);
  acceptedBudgetId = studioCallBudgetId("stage_call", pending.callId);
- const delivered = await deliverStudioJournalAct(rt, ADDRESS, accepted.token, null);
- const charged = await readStudioCallBudget(world.db, ADDRESS, acceptedBudgetId);
- expect(delivered).toBe("waiting");
- expect(debitsAtSend).toHaveLength(2);
- expect(debitsAtSend.every(({ committed, ownDebit }) => committed > 0 && ownDebit)).toBe(true);
- expect(wire.generations).toHaveLength(2);
- expect(charged?.committedMicros).toBeGreaterThan(0);
- expect(charged?.shotSlotCharges).toHaveLength(2);
- expect(charged?.shotSlotCharges?.map((charge) => charge.admissions.length)).toEqual([1, 1]);
- expect((await readStageCalls(world.db, ADDRESS, "shot-plan")).some((call) => call.id === pending.callId)).toBe(false);
- const due = (await readStudioActJournal(world.db, ADDRESS))?.entries[accepted.token.key]?.dueAtMs;
- if (due === undefined) throw new Error("accepted shot continuation disappeared while waiting");
+const delivered = await deliverStudioJournalAct(rt, ADDRESS, accepted.token, null);
+expect(delivered).toBe("delivered");
+const charged = await readStudioCallBudget(world.db, ADDRESS, acceptedBudgetId);
+expect(debitsAtSend).toHaveLength(2);
+expect(debitsAtSend.every(({ committed, ownDebit }) => committed > 0 && ownDebit)).toBe(true);
+expect(wire.generations).toHaveLength(2);
+expect(charged?.committedMicros).toBeGreaterThan(0);
+expect(charged?.shotSlotCharges).toHaveLength(2);
+expect(charged?.shotSlotCharges?.map((charge) => charge.admissions.length)).toEqual([1, 1]);
+expect((await readStudioShotAcceptance(world.db, ADDRESS, candidate.candidateId))?.state).toBe("recorded");
+expect((await readStageCalls(world.db, ADDRESS, "shot-plan")).filter((call) => call.id === pending.callId)).toHaveLength(1);
 const recorded = await readStudioShotAcceptance(world.db, ADDRESS, candidate.candidateId);
 if (recorded === null) throw new Error("accepted shot record disappeared");
 expect(recorded.readSlotsComplete).toBe(true);
@@ -403,9 +427,38 @@ expect(studioShotAcceptanceDigest(recorded)).toBe(studioShotAcceptanceDigest(pen
 expect(studioShotAcceptanceDigest({ ...pending, offerDigest: `sha256:${"1".repeat(64)}` })).not.toBe(studioShotAcceptanceDigest(pending));
 expect(studioShotAcceptanceDigest({ ...pending, slots: pending.slots?.slice(1) })).not.toBe(studioShotAcceptanceDigest(pending));
 expect(studioShotAcceptanceDigest({ ...pending, slots: pending.slots?.map((slot) => slot.kind === "gate_instrument" ? { ...slot, bindingDigest: `sha256:${"2".repeat(64)}` } : slot) })).not.toBe(studioShotAcceptanceDigest(pending));
- const resumed = await deliverStudioJournalAct({ ...rt, clock: () => due }, ADDRESS, accepted.token, null);
- expect(resumed).toBe("delivered");
- expect((await readStudioShotAcceptance(world.db, ADDRESS, candidate.candidateId))?.state).toBe("recorded");
- expect((await readStageCalls(world.db, ADDRESS, "shot-plan")).filter((call) => call.id === pending.callId)).toHaveLength(1);
- expect(wire.generations).toHaveLength(2);
+const acceptancePath = studioShotAcceptancePath(ADDRESS, candidate.candidateId);
+const readOps = await Promise.all((charged?.shotSlotCharges ?? []).map((charge) => world.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, charge.admissions[0]!.operationId))));
+const admitted = readOps.map((op) => { if (op === null) throw new Error("admitted operation disappeared"); return op; });
+expect(admitted).toHaveLength(2);
+const op1 = admitted[0]!;
+const op2 = admitted[1]!;
+const parentOf = (op: ProviderOperation): string => { if (op.parentActionId === undefined) throw new Error("operation has no action"); return op.parentActionId; };
+const action1 = await world.db.get<Record<string, unknown>>(hostedActionPath(ACCOUNT, parentOf(op1)));
+if (action1 === null) throw new Error("first read action disappeared");
+const reset = async (fixture: { readonly op1: ProviderOperation; readonly op2: ProviderOperation; readonly action1: Record<string, unknown> }) => {
+ await world.db.transaction(async (tx) => {
+  tx.set(acceptancePath, { ...recorded, state: "pending", readSlotsComplete: false });
+  tx.set(hostedOperationPath(ACCOUNT, fixture.op1.id), fixture.op1);
+  tx.set(hostedOperationPath(ACCOUNT, fixture.op2.id), fixture.op2);
+  tx.set(hostedActionPath(ACCOUNT, parentOf(fixture.op1)), fixture.action1);
+ });
+};
+const settle = (op: ProviderOperation) => world.db.transaction(async (tx) => { const write = await markStudioShotReadSlotsSettled(tx, ADDRESS, op); write(); });
+const marker = async () => (await readStudioShotAcceptance(world.db, ADDRESS, candidate.candidateId))?.readSlotsComplete;
+const actionPayload = action1.payload as Record<string, unknown>;
+const otherShot = { ...action1, payload: { ...actionPayload, shotAcceptance: { ...(actionPayload.shotAcceptance as Record<string, unknown>), candidateId: `cand_${"f".repeat(32)}` } } };
+// Positive control: with both reads intact, settling the last read sets the marker.
+await reset({ op1, op2, action1 }); await settle(op2); expect(await marker()).toBe(true);
+// One read missing: the first read has not settled.
+await reset({ op1: { ...op1, state: "result_ready" }, op2, action1 }); await settle(op2); expect(await marker()).toBe(false);
+// One read failed: the first read was never submitted.
+await reset({ op1: { ...op1, state: "not_submitted" }, op2, action1 }); await settle(op2); expect(await marker()).toBe(false);
+// Stale or other-shot read: the first read's action is bound to another candidate.
+await reset({ op1, op2, action1: otherShot }); await settle(op2); expect(await marker()).toBe(false);
+// Owner write-off first: the first read settled without a result, so the second read's settle must not count it.
+await reset({ op1: { ...op1, state: "settled", resultDigest: null, costEvidenceDigest: studioDigest("owner write-off"), actualMicros: op1.maximumMicros }, op2, action1 }); await settle(op2); expect(await marker()).toBe(false);
+// Replay: settling the same reads again after the marker is set changes nothing.
+await reset({ op1, op2, action1 }); await settle(op2); await settle(op2); await settle(op1); expect(await marker()).toBe(true);
+await world.db.transaction(async (tx) => { tx.set(acceptancePath, recorded); });
 }, 30_000);

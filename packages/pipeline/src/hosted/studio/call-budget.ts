@@ -423,8 +423,8 @@ export async function assertStudioGateInstrumentDebit(reader: StudioReader, addr
 /**
  * Prepares the read-completion marker for the transaction that settles one of a shot's judged instrument reads. It reads only,
  * and returns the write, which the settle runs after its last read. The marker is set only when every gate-instrument slot has
- * exactly one settled read bound to this shot. A missing, failed, duplicate, stale or mismatched read leaves it unset. The marker
- * is progress, so the acceptance digest excludes it; the slots and their reads stay bound.
+ * exactly one settled read with a result, bound to this shot. A missing, failed, written-off, duplicate, stale or mismatched
+ * read leaves it unset. The marker is progress, so the acceptance digest excludes it; the slots and their reads stay bound.
  */
 export async function markStudioShotReadSlotsSettled(tx: Pick<StateTransaction, "get" | "set">, address: { readonly accountId: string; readonly productionId: string }, settled: ProviderOperation): Promise<() => void> {
  const unchanged = (): void => {};
@@ -447,6 +447,8 @@ export async function markStudioShotReadSlotsSettled(tx: Pick<StateTransaction, 
    if (operation === null || operation.id !== admission.operationId || operation.productionId !== address.productionId || operation.state !== "settled"
     || operation.operationClass !== "gate-instrument" || operation.stationId !== slot.stageId || operation.maximumMicros > slot.maxAdmissionMicros
     || operation.parentActionId === undefined || operation.logicalStepId !== admission.step || admission.step !== studioShotInstrumentStep(operation.parentActionId, slot)) continue;
+   // An owner write-off settles a read without a result: only a read that produced one counts.
+   if (operation.resultDigest === null) continue;
    const read = (await tx.get<Action>(hostedActionPath(address.accountId, operation.parentActionId)))?.payload as unknown as StudioGateActionPayload | undefined;
    if (read?.authority !== "instrument" || read.cost !== "judged" || read.shotAcceptance?.candidateId !== candidateId || read.unitId !== slot.unitId
     || read.unitKind !== slot.unitKind || read.gate !== slot.gate || studioDigest(read.binding) !== slot.bindingDigest) continue;
