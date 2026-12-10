@@ -929,10 +929,36 @@ async function finishUnadmittedStale(db: StateDatabase, address: StudioAddress, 
  }
  catch (error) { if (!(error instanceof StudioControllerRefused)) throw error; refused = error; }
  if (refused === null || !sameStudioCommitFence(fence, await studioCommitFenceReviewLast(db, address))) throw original;
- const outcome: StudioGenerationOutcome = { outcome: "not_submitted", operationId: null, reason: "request_changed", detail: refused.message };
- return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: payload.mode, operationId: null, artifactId: null, outcome: "not_submitted" }, (runtime.clock ?? Date.now)()), outcome, "succeeded", async (tx) => {
+ const artifactId = `${payload.artifact}/${payload.shotId}/${payload.attempt}`;
+ const pointerPath = studioArtifactPointerPath(address.accountId, address.productionId, artifactId);
+ // Preserve the raw pointer too: an absent or removed artifact must remain absent until the finish commits.
+ const pointer = payload.mode === "transform" ? await db.get<ArtifactRef & { readonly type: string }>(pointerPath) : null;
+ const stored = payload.mode === "transform" && pointer !== null ? await readStudioArtifact(db, { ...address, artifactId }) : null;
+ if (stored !== null && (pointer === null || stored.pointer.artifactId !== pointer.artifactId || stored.pointer.type !== pointer.type
+  || stored.pointer.revision !== pointer.revision || stored.pointer.digest !== pointer.digest)) {
+  throw new StateConflict("picture result moved while it was read");
+ }
+ const revision = stored?.revision;
+ // Older revisions have no explicit action id: serialized enqueues and the attempt-number scan bind the
+ // first publication of this artifact to the sole outstanding action. Honor old unmarked lineage as the provider path does.
+ const published = revision !== undefined && revision.revision === 1 && revision.type === payload.artifact && revision.origin === "transform"
+  && revision.author.kind === "system" && revision.author.component === SYSTEM.component && revision.operationId === undefined
+  && revision.inputDigest === (payload.contextDigest ?? payload.inputDigest)
+  && (payload.artifact !== "shot-still" || !("study" in payload) || revision.inputs?.some((ref) => matchesBoundStudy(payload, ref)) === true)
+  && (payload.artifact !== "take" || payload.startFrame == null || revision.inputs?.some((ref) => sameFrame(ref, payload.startFrame!)) === true);
+ const outcome: StudioGenerationOutcome = published && stored !== null
+  ? { outcome: "result", artifactId, revision: stored.pointer.revision, digest: stored.pointer.digest, operationId: null }
+  : { outcome: "not_submitted", operationId: null, reason: "request_changed", detail: refused.message };
+ const attempt = attemptOf(payload, { mode: payload.mode, operationId: null, artifactId: published ? artifactId : null, outcome: published ? "result" : "not_submitted" }, (runtime.clock ?? Date.now)());
+ return finish(db, address, claim, runtime, context, payload, attempt, outcome, "succeeded", async (tx) => {
   await unadmittedGuard(address, claim, payload)(tx);
   if (!sameStudioCommitFence(fence, await studioCommitFence(tx, address))) throw new StateConflict("picture inputs moved before obsolete work finished");
+  if (payload.mode === "transform") {
+   const current = await tx.get<ArtifactRef & { readonly type: string }>(pointerPath);
+   if (pointer === null ? current !== null : current === null || current.type !== pointer.type || !sameFrame(current, pointer)) {
+    throw new StateConflict("picture result moved before obsolete work finished");
+   }
+  }
  });
 }
 
