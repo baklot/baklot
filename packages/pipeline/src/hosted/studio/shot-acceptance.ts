@@ -120,9 +120,12 @@ export const studioShotAcceptanceSchema = z.object({
 });
 export type StudioShotAcceptance = z.infer<typeof studioShotAcceptanceSchema>;
 
-/** The reviewed Resume names immutable acceptance content, not its mutable lifecycle state. */
+/**
+ * The reviewed Resume names immutable acceptance content. Lifecycle state and the read-completion marker are progress, so both
+ * are excluded. The exact slots, bindings and read identities stay in the digest, so changing any of them still changes it.
+ */
 export function studioShotAcceptanceDigest(acceptance: StudioShotAcceptance): string {
- const { state: _state, ...immutable } = acceptance;
+ const { state: _state, readSlotsComplete: _readSlotsComplete, ...immutable } = acceptance;
  return studioDigest(immutable);
 }
 export function studioShotAcceptancePath(address: StudioAddress, candidateId: string): string {
