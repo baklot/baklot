@@ -9,6 +9,7 @@ import { hostedActionPath, hostedProductionPath, type StateDatabase } from "../.
 import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
 import { ensureStudioTitle } from "../../src/hosted/studio/commission.ts";
+import { studioDeliveryLinkHeadPath, studioDeliveryLinkRecordPath } from "../../src/hosted/studio/delivery/links.ts";
 import { editorialRenderPath } from "../../src/hosted/studio/editorial/render-read.ts";
 import { hasStudioHoldWriterCutover } from "../../src/hosted/studio/hold-writer-cutover.ts";
 import {
@@ -112,6 +113,49 @@ describe("which stages a write touches", () => {
       .filter((family) => !["none", "owner"].includes(STUDIO_LIVE_FAMILIES[family]?.scope ?? "owner"));
     expect(told).toEqual([]);
     expect(STUDIO_LIVE_FAMILIES["reviewChallenges"]?.scope).toBe("none");
+  });
+
+  test("delivery link creation and revocation tell only the owner", async () => {
+    const db = new MemoryStateDatabase();
+    const live = withStudioLiveFeed(db, { clock });
+    const link = studioDeliveryLinkRecordPath(address, "link_000000000000000000000001");
+    await live.transaction(async (tx) => {
+      tx.create(link, { file: "private-file", revoked: null });
+      tx.set(studioDeliveryLinkHeadPath(address), { linkIds: ["link_000000000000000000000001"] });
+    });
+    await live.flushLive();
+    await live.transaction(async (tx) => { tx.set(link, { file: "private-file", revoked: { at: AT } }); });
+    await live.flushLive();
+    const head = await readStudioLiveHead(db, address);
+    expect(head.events).toEqual([
+      { seq: 1, at: AT, stages: "owner", kinds: ["work"] },
+      { seq: 2, at: AT, stages: "owner", kinds: ["work"] },
+    ]);
+    expect(studioLiveRead(head, 0, seeing("destinations", "archive")).events).toEqual([]);
+    expect(studioLiveRead(head, 0, "all").events).toEqual([
+      { seq: 1, at: AT, stages: "all", kinds: ["work"] },
+      { seq: 2, at: AT, stages: "all", kinds: ["work"] },
+    ]);
+    expect(JSON.stringify(head)).not.toContain("private-file");
+  });
+
+  test("history and its index share the controller head's stage-wide wake", async () => {
+    const db = new MemoryStateDatabase();
+    const live = withStudioLiveFeed(db, { clock });
+    const history = `${production}/history/00000000000000000001`;
+    const index = `${production}/historyEventIds/a`;
+    expect(studioLiveTouchOf(history)).toBeNull();
+    expect(studioLiveTouchOf(index)).toBeNull();
+    await live.transaction(async (tx) => {
+      tx.create(history, { payload: "private-history" });
+      tx.create(index, { sequence: 1 });
+      tx.set(`${production}/controller/current`, { sequence: 1 });
+    });
+    await live.flushLive();
+    const head = await readStudioLiveHead(db, address);
+    expect(head.events).toEqual([{ seq: 1, at: AT, stages: "all", kinds: ["work"] }]);
+    expect(studioLiveRead(head, 0, seeing("archive")).events).toEqual([{ seq: 1, at: AT, stages: "all", kinds: ["work"] }]);
+    expect(JSON.stringify(head)).not.toContain("private-history");
   });
 
   test("editorial, technique and policy families are listed once with their intended audiences", () => {

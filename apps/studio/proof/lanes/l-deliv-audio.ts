@@ -144,5 +144,5 @@ async function deliver(world: AudioLockedWorld): Promise<readonly string[]> {
 }
 
 export async function run(stack: LaneStack): Promise<readonly string[]> {
-  return runWithAudioWorld(stack, deliver);
+  return runWithAudioWorld(stack, name, deliver);
 }

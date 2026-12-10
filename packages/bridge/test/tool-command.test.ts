@@ -134,6 +134,17 @@ describe("declared tool command boundary", () => {
       await expect(buildToolCommand(registry, "ffmpeg", "missing", params, job)).rejects.toThrow("unknown tool command");
     } finally { await rm(job.directory, { recursive: true, force: true }); }
   });
+  test("master gain and trim filters accept only bounded sample counts and gain", async () => {
+    const job = await workspace();
+    const sound = { input: "audio.wav", output: "master.m4a", "sample-rate": 48000, channels: 2, "gain-filter": "atrim=end_sample=134400,volume=-2.5dB" };
+    try {
+      await expect(buildToolCommand(registry, "ffmpeg", "master-sound-aac", sound, job)).resolves.toBeDefined();
+      await expect(buildToolCommand(registry, "ffmpeg", "master-sound-aac", { ...sound, "gain-filter": "volume=0dB" }, job)).resolves.toBeDefined();
+      for (const filter of ["atrim=end_sample=9007199254740992,volume=0dB", "atrim=end_sample=10,volume=101dB", "atrim=end_sample=10,volume=0dB;anull"]) {
+        await expect(buildToolCommand(registry, "ffmpeg", "master-sound-aac", { ...sound, "gain-filter": filter }, job)).rejects.toThrow();
+      }
+    } finally { await rm(job.directory, { recursive: true, force: true }); }
+  });
   test("refuses a command naming another tool's executable", async () => {
     const job = await workspace();
     try {

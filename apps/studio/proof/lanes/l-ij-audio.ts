@@ -218,13 +218,12 @@ async function closedTakeLeg(stack: LaneStack, productionId: string, hex: string
   openStudioRecordingsForTest(db);
 }
 
-async function createPodcast(stack: LaneStack): Promise<string> {
-  const { page } = stack.session;
-  await page.goto(`${stack.local.origin}/studio/new`, { waitUntil: "load" });
+export async function createPodcast(page: Page, origin: string, lane: string): Promise<string> {
+  await page.goto(`${origin}/studio/new`, { waitUntil: "load" });
   await page.waitForSelector('main[data-screen="new"][data-ready="true"]');
   await page.fill("#new-title", AUDIO_TITLE);
   await page.selectOption("#new-for", { label: "A new client" });
-  await page.fill("#new-client-name", "Audio proof client");
+  await page.fill("#new-client-name", `Audio proof client (${lane})`);
   await page.getByLabel("A new project").check();
   await page.selectOption("#new-part-kind", "series");
   await page.fill("#new-part-name", "Audio proof series");
@@ -233,7 +232,12 @@ async function createPodcast(stack: LaneStack): Promise<string> {
   await page.selectOption("#new-story", "documentary/interview");
   await page.fill("#new-ask", "Record a conversation about the second attempt.");
   await page.click('form[data-action="create"] button[type="submit"]');
-  await page.waitForURL(/\/studio\/[^/]+\/brief$/, { timeout: 20_000 });
+  try {
+    await page.waitForURL(/\/studio\/[^/]+\/brief$/, { timeout: 20_000 });
+  } catch (error) {
+    const status = await page.locator("#new-status").textContent({ timeout: 1_000 }).catch(() => null);
+    throw new Error(`${lane}: podcast did not open its brief: url=${page.url()} status=${JSON.stringify(status)}: ${String(error)}`);
+  }
   await page.waitForSelector('main[data-screen="brief"][data-ready="true"]');
   return decodeURIComponent(new URL(page.url()).pathname.split("/")[2]!);
 }
@@ -363,11 +367,11 @@ export interface AudioLockedWorld {
 }
 export type AfterAudioLock = (world: AudioLockedWorld) => Promise<readonly string[]>;
 
-async function runAudio(stack: LaneStack, afterLock?: AfterAudioLock): Promise<readonly string[]> {
+async function runAudio(stack: LaneStack, lane: string, afterLock?: AfterAudioLock): Promise<readonly string[]> {
   const lines: string[] = [];
   const { page } = stack.session;
   await addVirtualPasskey(page);
-  const productionId = await createPodcast(stack);
+  const productionId = await createPodcast(page, stack.local.origin, lane);
   const address = { accountId: stack.accountId, productionId };
   const db = stack.local.deps.db;
   const root = `/api/studio/productions/${encodeURIComponent(productionId)}`;
@@ -1061,11 +1065,11 @@ async function runAudio(stack: LaneStack, afterLock?: AfterAudioLock): Promise<r
 }
 
 export async function run(stack: LaneStack): Promise<readonly string[]> {
-  return runWithAudioWorld(stack);
+  return runWithAudioWorld(stack, name);
 }
 
 /** The l-ij-audio podcast, locked, then `afterLock` (when given) in place of the consent legs. */
-export async function runWithAudioWorld(stack: LaneStack, afterLock?: AfterAudioLock): Promise<readonly string[]> {
+export async function runWithAudioWorld(stack: LaneStack, lane: string, afterLock?: AfterAudioLock): Promise<readonly string[]> {
   await stack.providers.setSyntheticAudio(true);
   const rt = studioRuntimeOf(stack.local.deps);
   const address = { accountId: stack.accountId };
@@ -1077,7 +1081,7 @@ export async function runWithAudioWorld(stack: LaneStack, afterLock?: AfterAudio
   requireThat(previousKie.state !== "active" || previousKieKey !== null, "the prior local KIE key could not be preserved");
   try {
     if (previous.choice !== "studio") await setAgentExecutor(rt, address, { person, executor: "studio", expectedRevision: previous.revision });
-    return await runAudio(stack, afterLock);
+    return await runAudio(stack, lane, afterLock);
   } finally {
     try {
       const currentKie = await vault.metadata(address, "kie");
