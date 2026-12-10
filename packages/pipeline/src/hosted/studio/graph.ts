@@ -762,27 +762,70 @@ export function studioRecordedDecisionBinding(state: StudioBindingState, stage: 
  return studioDecisionBinding(state, stage, subject);
 }
 
-/** The digest of an artifact's declared inputs, resolved with the params its id binds (02 section 4.3). */
-export function studioArtifactInputDigest(
- state: StudioBindingState,
- artifactId: string,
-): { ok: true; digest: string } | { ok: false; reasons: string[] } {
+// Inputs introduced after the pre-design graph. Only an undesigned shot can use its older input identity.
+const LEGACY_SHOT_INPUTS: Readonly<Record<string, readonly string[]>> = {
+ "board-study": ["shot-contract#design-for-board-study(shot-contract/{shotId})"],
+ "shot-still": ["board-study/{shotId}", "board-study#revision(board-study/{shotId})", "shot-contract#design-for-shot-still(shot-contract/{shotId})"],
+ take: ["shot-contract#design-for-take(shot-contract/{shotId})"],
+};
+
+type StudioInputDigests = { ok: true; digest: string; legacyDigest: string | null } | { ok: false; reasons: string[] };
+
+function artifactInputDigests(state: StudioBindingState, artifactId: string, includeLegacy: boolean): StudioInputDigests {
  const found = artifactTypeOf(artifactId);
  if (found === undefined) return { ok: false, reasons: [`no artifact type matches ${artifactId}`] };
  const reasons: string[] = [];
  const resolutions: StudioResolution[] = [];
+ const removed = includeLegacy ? LEGACY_SHOT_INPUTS[found.type] : undefined;
+ const legacyResolutions: StudioResolution[] | null = removed === undefined ? null : [];
+ let seen = 0;
+ let designIsNone = false;
+ let duplicate = false;
  for (const input of found.node.inputs) {
   if (input.requiredForMedium !== undefined && !input.requiredForMedium.includes(studioProductionMedium(state))) continue;
   const outcome = resolveStudioSelector(state, input.selector, found.params);
-  if ("unavailable" in outcome) reasons.push(`${substitute(input.selector, found.params)}: ${outcome.unavailable}`);
-  else resolutions.push(outcome);
+  if ("unavailable" in outcome) {
+   reasons.push(`${substitute(input.selector, found.params)}: ${outcome.unavailable}`);
+   continue;
+  }
+  resolutions.push(outcome);
+  if (removed === undefined || legacyResolutions === null) continue;
+  const index = removed.indexOf(input.selector);
+  if (index < 0) {
+   legacyResolutions.push(outcome);
+   continue;
+  }
+  const bit = 1 << index;
+  if ((seen & bit) !== 0) duplicate = true;
+  seen |= bit;
+  if (input.selector.startsWith("shot-contract#design-for-")) {
+   const entry = outcome.entries[0];
+   designIsNone = outcome.entries.length === 1 && entry !== undefined && entry.id === `${found.params.shotId}#none`
+    && entry.digest === studioDigest(null);
+  }
  }
  if (reasons.length > 0) return { ok: false, reasons };
  const digest = studioDigest(sortResolutions(resolutions).map(resolutionJson));
  // A music take is bound to the measured span of its cue as well as to the plan: a replacement animatic that moves the cue moves the digest.
  const span = studioScoreCueSpan(state, artifactId);
  if (span === "held") return { ok: false, reasons: ["the music cue waits for the animatic's timing"] };
- return { ok: true, digest: span === null ? digest : studioDigest({ inputs: digest, cue: span }) };
+ const legacyDigest = removed !== undefined && legacyResolutions !== null && !duplicate && designIsNone && seen === (1 << removed.length) - 1
+  ? studioDigest(sortResolutions(legacyResolutions).map(resolutionJson)) : null;
+ return { ok: true, digest: span === null ? digest : studioDigest({ inputs: digest, cue: span }), legacyDigest };
+}
+
+/** Current inputs and, for an undesigned legacy shot, the corresponding pre-design digest. */
+export function studioArtifactInputDigests(state: StudioBindingState, artifactId: string): StudioInputDigests {
+ return artifactInputDigests(state, artifactId, true);
+}
+
+/** The v2 digest to record or admit for an artifact's declared inputs. */
+export function studioArtifactInputDigest(
+ state: StudioBindingState,
+ artifactId: string,
+): { ok: true; digest: string } | { ok: false; reasons: string[] } {
+ const computed = artifactInputDigests(state, artifactId, false);
+ return computed.ok ? { ok: true, digest: computed.digest } : computed;
 }
 
 /** Whether any of the artifact's declared graph inputs applies in this production's medium. A type with none has no input digest and no currency. */
@@ -838,16 +881,18 @@ export function studioArtifactCurrency(
   // A digest stored on a revision of such a type (an agent proposal accepted before accepts stopped recording one) is not a recorded input: it has nothing to be compared with.
   return { artifactId, current: false, recorded: null, recomputed: null, reasons: ["the type has no graph inputs, so currency is not reported"] };
  }
- const computed = studioArtifactInputDigest(state, artifactId);
+ const computed = studioArtifactInputDigests(state, artifactId);
  // A take a lip sync made is recorded under its graph inputs and the two files it joined; read as the make reads them, from what is current now.
  const joined = snapshot?.joined === undefined || !computed.ok ? null : studioJoinedCurrentDigest(state, computed.digest, snapshot.joined);
  const recomputed = joined === null ? (computed.ok ? computed.digest : null) : joined.digest;
+ let legacy = computed.ok ? computed.legacyDigest : null;
+ if (legacy !== null && snapshot?.joined !== undefined) legacy = studioJoinedCurrentDigest(state, legacy, snapshot.joined).digest;
+ const current = snapshot !== undefined && computed.ok && recorded !== null && (recorded === recomputed || recorded === legacy);
  const reasons: string[] = [];
  if (snapshot === undefined) reasons.push("no current revision");
  if (!computed.ok) reasons.push(...computed.reasons);
  else if (snapshot !== undefined && recorded === null) reasons.push("no recorded input digest");
- else if (recorded !== null && recorded !== recomputed) reasons.push(joined?.reason ?? "recorded input digest differs from the current inputs");
- const current = snapshot !== undefined && computed.ok && recorded !== null && recorded === recomputed;
+ else if (recorded !== null && !current) reasons.push(joined?.reason ?? "recorded input digest differs from the current inputs");
  return { artifactId, current, recorded, recomputed, reasons };
 }
 
