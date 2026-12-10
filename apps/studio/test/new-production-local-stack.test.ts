@@ -1,6 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import type { Page } from "playwright";
+import type { Page, Response as PlaywrightResponse } from "playwright";
 import { openBrowserSession, type BrowserSession } from "../proof/browser.ts";
+import { AUDIO_TITLE } from "../proof/fixtures/l-ij-audio.ts";
+import { name as deliveryLane } from "../proof/lanes/l-deliv-audio.ts";
+import { createPodcast, name as audioLane } from "../proof/lanes/l-ij-audio.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
 import { testBundleDirectory } from "./bundle.ts";
 
@@ -117,7 +120,96 @@ describe("New production on the local stack", () => {
     expect(listOf(after.choices, "projects").filter((entry) => entry["clientId"] === clientId && entry["kind"] === "campaign" && entry["title"] === CAMPAIGN).length).toBe(1);
     expect(listOf(after.home, "items").filter((item) => item["productionId"] === placed).length).toBe(1);
   }, TIMEOUT_MS);
+
+  test("both audio lanes create their own client and series across a browser and listener restart", async () => {
+    const ownerCookie = await session.context.cookies(stack.origin);
+    let delivery: BrowserSession | undefined;
+    let audio: BrowserSession | undefined;
+    try {
+      delivery = await openBrowserSession();
+      await delivery.context.addCookies(ownerCookie);
+      const deliveryId = await createRecordedPodcast(delivery.page, deliveryLane);
+      expect(await delivery.page.locator("main").innerText()).toContain(AUDIO_TITLE);
+      await delivery.close();
+      delivery = undefined;
+      await stack.restartListener();
+
+      audio = await openBrowserSession();
+      await audio.context.addCookies(ownerCookie);
+      const audioId = await createRecordedPodcast(audio.page, audioLane);
+      expect(await audio.page.locator("main").innerText()).toContain(AUDIO_TITLE);
+      expect(audioId).not.toBe(deliveryId);
+      const before = await audioPlacements(audio.page, [
+        { title: `Audio proof client (${deliveryLane})`, productionId: deliveryId },
+        { title: `Audio proof client (${audioLane})`, productionId: audioId },
+      ]);
+
+      const page = audio.page;
+      await page.goto(`${stack.origin}/studio/new`, { waitUntil: "load" });
+      await page.waitForSelector('main[data-screen="new"][data-ready="true"]');
+      let posts = 0;
+      const recordPost = (request: { method(): string; url(): string }) => {
+        if (request.method() === "POST" && new URL(request.url()).pathname === "/api/studio/productions") posts++;
+      };
+      page.on("request", recordPost);
+      await page.fill("#new-title", "Duplicate audio client");
+      await page.selectOption("#new-for", { label: "A new client" });
+      await page.fill("#new-client-name", `Audio proof client (${deliveryLane})`);
+      await page.fill("#new-ask", "The duplicate client must be refused.");
+      await page.click(CREATE);
+      await page.waitForFunction(() => document.getElementById("new-status")?.textContent === "A client with this name already exists.");
+      expect(await page.evaluate(() => document.activeElement?.id)).toBe("new-client-name");
+      expect(posts).toBe(0);
+      page.off("request", recordPost);
+      expect(await audioPlacements(page, [
+        { title: `Audio proof client (${deliveryLane})`, productionId: deliveryId },
+        { title: `Audio proof client (${audioLane})`, productionId: audioId },
+      ])).toEqual(before);
+    } finally {
+      await delivery?.close();
+      await audio?.close();
+    }
+  }, TIMEOUT_MS);
 });
+
+async function createRecordedPodcast(page: Page, lane: string): Promise<string> {
+  const responses: Promise<{ status: number; body: unknown }>[] = [];
+  const record = (response: PlaywrightResponse) => {
+    if (response.request().method() === "POST" && new URL(response.url()).pathname === "/api/studio/productions") {
+      responses.push(response.json().then((body: unknown) => ({ status: response.status(), body })));
+    }
+  };
+  page.on("response", record);
+  try {
+    const productionId = await createPodcast(page, stack.origin, lane);
+    const recorded = await Promise.all(responses);
+    expect(recorded.length).toBe(1);
+    expect(recorded[0]?.status).toBe(200);
+    expect(fieldOf(recorded[0]?.body, "productionId")).toBe(productionId);
+    return productionId;
+  } finally {
+    page.off("response", record);
+  }
+}
+
+async function audioPlacements(page: Page, expected: readonly { title: string; productionId: string }[]): Promise<unknown[]> {
+  const data = await page.evaluate(async () => {
+    const read = async (path: string): Promise<unknown> => (await fetch(path, { headers: { accept: "application/json" } })).json();
+    return { choices: await read("/api/studio/new"), home: await read(`/api/studio/home?tz=${encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone)}`) };
+  });
+  return expected.map(({ title, productionId }) => {
+    const client = listOf(data.choices, "clients").find((entry) => entry["title"] === title);
+    const clientId = client?.["projectId"];
+    expect(typeof clientId).toBe("string");
+    const series = listOf(data.choices, "projects").filter((entry) => entry["clientId"] === clientId && entry["kind"] === "series" && entry["title"] === "Audio proof series");
+    expect(series.length).toBe(1);
+    const seriesId = series[0]?.["projectId"];
+    const homeClient = listOf(fieldOf(data.home, "grouping"), "clients").find((entry) => fieldOf(entry["project"], "projectId") === clientId);
+    const homeSeries = listOf(homeClient, "groups").find((entry) => fieldOf(entry["project"], "projectId") === seriesId);
+    expect(fieldOf(homeSeries, "productionIds")).toEqual([productionId]);
+    return { clientId, seriesId, productionIds: fieldOf(homeSeries, "productionIds") };
+  });
+}
 
 /** One field of a JSON answer, read without trusting its shape: undefined when the answer is not an object holding it. */
 function fieldOf(value: unknown, key: string): unknown {
