@@ -157,9 +157,9 @@ describe("main-written media bindings after the design upgrade", () => {
       "shot-still": ["board-study/{shotId}", "board-study#revision(board-study/{shotId})", "shot-contract#design-for-shot-still(shot-contract/{shotId})"],
       take: ["shot-contract#design-for-take(shot-contract/{shotId})"],
     };
-    for (const [type, selectors] of Object.entries(added)) {
-      const inputs = STUDIO_DEPENDENCY_GRAPH().artifactTypes[type]!.inputs.map((item) => item.selector);
-      for (const selector of selectors) expect(inputs).toContain(selector);
+    for (const type of ["board-study", "shot-still", "take"] as const) {
+      const inputs: readonly string[] = STUDIO_DEPENDENCY_GRAPH().artifactTypes[type]!.inputs.map((item) => item.selector);
+      for (const selector of added[type]) expect(inputs).toContain(selector);
     }
   });
 
