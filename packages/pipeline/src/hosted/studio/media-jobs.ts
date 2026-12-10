@@ -479,7 +479,7 @@ async function assertConfirmedShotStudy(reader: Pick<StateTransaction, "get">, a
  readonly requiredCapabilities: readonly ModelCapability[];
  readonly graphInputDigest: string | undefined; readonly budgetId: string | undefined;
  readonly logicalStepId: string; readonly inputDigest: string; readonly actionId?: string;
-}): Promise<void> {
+}): Promise<number | null> {
  const stamp = input.auth.request;
  if (stamp !== undefined) {
   const request = await readStudioStudyRequest(reader, address, stamp.stageId);
@@ -491,7 +491,7 @@ async function assertConfirmedShotStudy(reader: Pick<StateTransaction, "get">, a
    throw new StudioStudyAuthorizationMoved("study request or its price changed");
   }
  }
- if (input.auth.stageId !== "shot-plan") return;
+ if (input.auth.stageId !== "shot-plan") return null;
  const accepted = await readStudioShotAcceptanceForCall(reader, address, input.auth.callId);
  if (accepted === null) {
   if (input.auth.shotStudy !== undefined) throw new StudioStudyAuthorizationMoved("shot study acceptance is unavailable");
@@ -500,7 +500,7 @@ async function assertConfirmedShotStudy(reader: Pick<StateTransaction, "get">, a
     throw new StudioStudyAuthorizationMoved("study work changed since it was scheduled");
    }
   }
-  return;
+  return null;
  }
  const request = await readStudioStudyRequest(reader, address, "storyboard");
  if (request === null || request.state !== "active" || request.callStageId !== "shot-plan" || request.priceNeeded === true
@@ -532,7 +532,7 @@ async function assertConfirmedShotStudy(reader: Pick<StateTransaction, "get">, a
   if (wake.epoch !== request.authorizedEpoch || wake.budgetId !== input.budgetId || budget.stageId !== "storyboard"
    || budget.decisionKind !== "make_again" || budget.round !== request.trigger || budget.authorizedEpoch !== wake.epoch
    || job?.workDigest !== digest) throw new StudioStudyAuthorizationMoved("shot study has no confirmed price for this work");
-  return;
+  return null;
  }
  if (decisionId !== null) {
   const decisionBudget = await studioDecisionBudgetId(reader, address, decisionId);
@@ -541,12 +541,17 @@ async function assertConfirmedShotStudy(reader: Pick<StateTransaction, "get">, a
    || !budget.boardStudies.some((item) => item.artifactId === input.artifactId && item.workDigest === digest)) {
    throw new StudioStudyAuthorizationMoved("storyboard replacement was not in the confirmed rejection price");
   }
-  return;
+  return null;
  }
  const quote = accepted.studies.find((item) => item.artifactId === input.artifactId);
  if (input.budgetId !== studioCallBudgetId("stage_call", input.auth.callId) || !accepted.studiesReady || accepted.ceilingMicros === null
   || quote === undefined || input.auth.shotStudy?.candidateId !== accepted.candidateId || input.auth.shotStudy.workDigest !== quote.workDigest
   || digest !== quote.workDigest) throw new StudioStudyAuthorizationMoved("shot study changed since its price was confirmed");
+ if (accepted.slots === undefined) return null;
+ const slot = accepted.slots.find((item) => item.kind === "study" && item.stageId === "storyboard"
+  && item.artifactId === input.artifactId && item.workDigest === quote.workDigest);
+ if (slot === undefined) throw new StudioStudyAuthorizationMoved("shot study has no confirmed slot");
+ return slot.maximumMicros;
 }
 
 function payloadOf(action: Action | null, address: StudioAddress): StudioMediaActionPayload {
@@ -1192,16 +1197,19 @@ function authorityOf(db: StateDatabase, address: StudioAddress, runtime: StudioM
   quote: async (tx, context) => {
    const payload = context.action.payload as unknown as StudioMediaActionPayload;
    await assertShotStudyBudgetOrigin(tx, address, payload.operationClass, context.action.spendBudgetId, payload.studyAuthorization);
+   let slotMaximum: number | null = null;
    if (payload.studyAuthorization !== undefined) {
     await assertStudyAuthorization(tx, address, payload.studyAuthorization, false);
-    await assertConfirmedShotStudy(tx, address, {
+    slotMaximum = await assertConfirmedShotStudy(tx, address, {
      auth: payload.studyAuthorization, artifactId: payload.result.artifactId, draft: payload.draft, graphInputDigest: payload.artifactInputDigest,
      technique: payload.technique, pin: payload.pin, requiredCapabilities: payload.requiredCapabilities,
      budgetId: context.action.spendBudgetId, logicalStepId: payload.logicalStepId, inputDigest: payload.inputDigest, actionId: context.action.id,
     });
    }
    if (payload.listeningAuthorization !== undefined) await assertStudioListeningCallsCurrent(tx, address, payload.listeningAuthorization);
-   return base.quote!(tx, context);
+   const quote = await base.quote!(tx, context);
+   if (slotMaximum !== null && quote.maximumMicros > slotMaximum) throw new StudioCallBudgetExceeded(slotMaximum, slotMaximum, quote.maximumMicros);
+   return quote;
   },
   dispatch: async (tx, context) => {
    await base.dispatch(tx, context);

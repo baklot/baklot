@@ -26,7 +26,7 @@ import { runtimeWithFixedReadiness } from "./fixtures/readiness-port.ts";
 import { withSimulatedHoldWriterCutover } from "./fixtures/hold-cutover-simulation.ts";
 import { readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
 import { deliverStudioJournalAct } from "../../src/hosted/studio/act-journal.ts";
-import { assertStudioReplayScope } from "../../src/hosted/studio/after-act.ts";
+import { afterStudioAct, assertStudioReplayScope } from "../../src/hosted/studio/after-act.ts";
 import { STUDIO_WAITING_RETRY_MS } from "../../src/hosted/studio/held-gates.ts";
 import { readStudioCallBudget, studioCallBudgetId, studioCallBudgetPath } from "../../src/hosted/studio/call-budget.ts";
 import { INTENT_UNIT, studioDigest, studioProductionScope } from "../../src/hosted/studio/contract.ts";
@@ -42,12 +42,23 @@ import { assertStudioStudyRequestCurrent, readStudioStudyRequest, studioStudyReq
 import { ADDRESS, ACCOUNT, claimAction, clock, FLOW_TAKE_FRAMES } from "./fixtures/produce-flow.ts";
 import { seedF3 } from "./fixtures/produce-production.ts";
 import { acceptStage, setOperationCaps, studioRuntime } from "./fixtures/l-prod-world.ts";
+import { studioRouteFor } from "../../../core/src/provider-endpoints.ts";
+import { reservationPath } from "../../src/hosted/budget-state.ts";
+import { hostedOperationId, hostedOperationPath, operationInputDigest } from "../../src/hosted/operation-state.ts";
+import type { Json } from "../../src/hosted/production-state.ts";
+import { advanceStudioMediaJob, readStudioMediaJob, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
+import { MemoryArtifacts } from "./fixtures/produce-flow.ts";
+import { studioStageCall } from "../../src/hosted/studio/front-door.ts";
+import { readStudioStageCallView } from "../../src/hosted/studio/stage-view.ts";
+import { tmpdir } from "node:os";
+import { MemoryGcsStorageDriver } from "../../../core/src/gcs-driver.ts";
+import { createStudioMediaStore } from "../../src/hosted/studio/media-store.ts";
 
 const owner = { kind: "person", accountId: ACCOUNT } as const;
 const camera = { size: "close", angle: "eye", lensMm: 50, move: { kind: "dolly", direction: "in", speed: "slow" } };
 
 /** A candidate built from the real shot list and owner-visible offer. */
-async function draftCandidate(priced: boolean) {
+async function draftCandidate(priced: boolean, secondStudy = false) {
  const db = new MemoryStateDatabase();
  const seeded = await seedF3(db, { clock, generatedTakeFrames: FLOW_TAKE_FRAMES, ownerAccountId: ACCOUNT, unarmedInstruments: ["basic-plan-schema"] });
  const world = { db, seeded, release: seeded.release };
@@ -56,6 +67,13 @@ async function draftCandidate(priced: boolean) {
  await acceptStage(db, "pages", release, ADDRESS, owner);
  await acceptStage(db, "direction-book", release, ADDRESS, owner);
  if (priced) await setOperationCaps(db, { "board-study": 40_000, "model-review": 40_000, "agent-authoring": 40_000, "shot-still": 1_000_000, "shot-video": 8_000_000 }, 22);
+ if (secondStudy) {
+  const other = await readStudioArtifact(db, { ...ADDRESS, artifactId: "shot-contract/SH03" });
+  if (!other?.content || typeof other.content !== "object" || Array.isArray(other.content)) throw new Error("second shot fixture missing");
+  await writeStudioArtifact(db, { ...ADDRESS, artifactId: other.revision.artifactId, type: "shot-contract", baseRevision: other.revision.revision,
+   content: { ...other.content, prompt: "A second lantern turns on the table." }, author: owner, origin: "human_edit",
+   summary: "Change the second shot", lineage: { from: "human_input" } });
+ }
  const base = await readStudioArtifact(db, { ...ADDRESS, artifactId: "shot-contract/SH02" });
  if (!base?.content || typeof base.content !== "object" || Array.isArray(base.content)) throw new Error("shot fixture missing");
  const baseRef = { artifactId: base.revision.artifactId, revision: base.revision.revision, digest: base.revision.digest };
@@ -75,8 +93,8 @@ async function draftCandidate(priced: boolean) {
  return { ...world, rt, candidate, baseRef };
 }
 
-async function acceptedCandidate(priced: boolean) {
- const draft = await draftCandidate(priced);
+async function acceptedCandidate(priced: boolean, secondStudy = false) {
+ const draft = await draftCandidate(priced, secondStudy);
  const { db, rt, candidate, baseRef } = draft;
  const page = await readStudioAgentCandidateView(rt, ADDRESS, { person: owner, candidateId: candidate.candidateId });
  if (priced && typeof page.shotQuote?.starts?.ceilings.accept !== "number") throw new Error("fixture did not produce a finite study price");
@@ -282,15 +300,124 @@ if (process.env.BAKLOT_SHOT_FINALIZER_PACK !== "1") {
   await noAuthority(changedWork);
  });
 
- test("switching an accepted assistant quote to hosted cannot start or reserve work", async () => {
+ test("executor changes keep the pending quote held without starting production", async () => {
   const w = await acceptedCandidate(true);
   expect(w.pending.executor).toEqual({ choice: "assistant", revision: 0 });
+  const candidateBefore = await w.db.get(agentCandidatePath(ADDRESS, w.candidate.candidateId));
+  const revisionBefore = await readStudioArtifact(w.db, { ...ADDRESS, artifactId: w.baseRef.artifactId });
   await setAgentExecutor(w.rt, { accountId: ACCOUNT }, { person: owner, executor: "studio", expectedRevision: 0 });
+  await ensureStudioTitle(w.db, ADDRESS, "A local production");
+  let productionDispatches = 0;
+  const store = createStudioMediaStore({ db: w.db, bucket: "acceptance-test", driver: new MemoryGcsStorageDriver(), cacheDir: tmpdir(), probe: async () => ({ durationSeconds: 1 }) });
+  const safeRt = { ...w.rt, media: { ...w.rt.media!, store, jobs: { start: async () => true } },
+   production: { afterAct: async () => { productionDispatches++; return { enqueued: [], opened: [], held: [] }; } } };
   const before = await w.db.listActions(ACCOUNT, ADDRESS.productionId);
-  expect(await deliverStudioJournalAct(w.rt, ADDRESS, w.accepted.token, null)).toBe("waiting");
-  expect(await w.db.listActions(ACCOUNT, ADDRESS.productionId)).toEqual(before);
+  const callsBefore = await readStageCalls(w.db, ADDRESS, "shot-plan");
+  expect(await deliverStudioJournalAct(safeRt, ADDRESS, w.accepted.token, null)).toBe("waiting");
   expect((await readStudioShotAcceptance(w.db, ADDRESS, w.candidate.candidateId))?.state).toBe("pending");
+  expect((await readStudioActJournal(w.db, ADDRESS))?.entries[w.accepted.token.key]?.tokenId).toBe(w.accepted.token.tokenId);
+  expect(await w.db.get(agentCandidatePath(ADDRESS, w.candidate.candidateId))).toEqual(candidateBefore);
+  expect(await readStudioArtifact(w.db, { ...ADDRESS, artifactId: w.baseRef.artifactId })).toEqual(revisionBefore);
+  const options = { reads: { release: w.release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
+  const view = await readStudioStageCallView(safeRt, ADDRESS, owner, "shot-plan", options);
+  await expect(studioStageCall(safeRt, ADDRESS, { person: owner, stageId: "shot-plan", call: "accept", viewDigest: view.viewDigest }, options))
+   .rejects.toMatchObject({ code: "not_ready" });
+  expect(view.startsDigest).toBeUndefined();
+  expect(await readStageCalls(w.db, ADDRESS, "shot-plan")).toEqual(callsBefore);
+  expect(await w.db.listActions(ACCOUNT, ADDRESS.productionId)).toEqual(before);
+  expect(productionDispatches).toBe(0);
   await noAuthority(w);
+  await setAgentExecutor(w.rt, { accountId: ACCOUNT }, { person: owner, executor: "assistant", expectedRevision: 1 });
+  const retryRt = { ...safeRt, clock: () => clock() + STUDIO_WAITING_RETRY_MS };
+  expect(await deliverStudioJournalAct(retryRt, ADDRESS, w.accepted.token, null)).toBe("waiting");
+  expect((await readStudioShotAcceptance(w.db, ADDRESS, w.candidate.candidateId))?.state).toBe("pending");
+  expect((await readStudioActJournal(w.db, ADDRESS))?.entries[w.accepted.token.key]?.tokenId).toBe(w.accepted.token.tokenId);
+  expect(await w.db.listActions(ACCOUNT, ADDRESS.productionId)).toEqual(before);
+  expect(productionDispatches).toBe(0);
+  await noAuthority(w);
+ });
+
+ test("a recorded acceptance waits after an executor change without starting its continuation", async () => {
+  const w = await acceptedCandidate(true);
+  await runIntent(w);
+  await finalizeStudioShotAcceptance(w.rt, ADDRESS, w.act, null);
+  const call = Object.values((await readStudioActJournal(w.db, ADDRESS))?.entries ?? {})
+   .find((entry) => entry.act.kind === "stage_call" && entry.act.callId === w.pending.callId);
+  if (call === undefined) throw new Error("recorded call continuation missing");
+  const beforeActions = await w.db.listActions(ACCOUNT, ADDRESS.productionId);
+  const beforeBudget = await readStudioCallBudget(w.db, ADDRESS, studioCallBudgetId("stage_call", w.pending.callId));
+  const beforeRequest = await readStudioStudyRequest(w.db, ADDRESS, "storyboard");
+  await setAgentExecutor(w.rt, { accountId: ACCOUNT }, { person: owner, executor: "studio", expectedRevision: 0 });
+  let productionDispatches = 0;
+  const store = createStudioMediaStore({ db: w.db, bucket: "recorded-test", driver: new MemoryGcsStorageDriver(), cacheDir: tmpdir(), probe: async () => ({ durationSeconds: 1 }) });
+  const safeRt = { ...w.rt, media: { ...w.rt.media!, store, jobs: { start: async () => true } },
+   production: { afterAct: async () => { productionDispatches++; return { enqueued: [], opened: [], held: [] }; } } };
+  expect(await deliverStudioJournalAct(safeRt, ADDRESS, call, null)).toBe("waiting");
+  expect((await readStudioShotAcceptance(w.db, ADDRESS, w.candidate.candidateId))?.state).toBe("recorded");
+  expect((await readStudioActJournal(w.db, ADDRESS))?.entries[call.key]?.tokenId).toBe(call.tokenId);
+  expect(await w.db.listActions(ACCOUNT, ADDRESS.productionId)).toEqual(beforeActions);
+  expect(await readStudioCallBudget(w.db, ADDRESS, studioCallBudgetId("stage_call", w.pending.callId))).toEqual(beforeBudget);
+  expect(await readStudioStudyRequest(w.db, ADDRESS, "storyboard")).toEqual(beforeRequest);
+  expect(productionDispatches).toBe(0);
+ });
+
+ test("a raised class cap cannot spend another accepted sketch's headroom", async () => {
+  const w = await acceptedCandidate(true, true);
+  const slots = w.pending.slots?.filter((slot) => slot.kind === "study") ?? [];
+  expect(slots.length).toBeGreaterThan(1);
+  await runIntent(w);
+  await finalizeStudioShotAcceptance(w.rt, ADDRESS, w.act, null);
+  const planned = await planStudioStudies(w.rt, ADDRESS, "storyboard");
+  if (planned.kind !== "jobs" || planned.jobs.length < 2) throw new Error("multiple studies were not planned");
+  const job = planned.jobs[0]!;
+  const slot = slots.find((item) => item.artifactId === job.input.result.artifactId);
+  if (slot === undefined) throw new Error("planned study has no frozen slot");
+  const budgetId = studioCallBudgetId("stage_call", w.pending.callId);
+  const before = await readStudioCallBudget(w.db, ADDRESS, budgetId);
+  if (before?.ceilingMicros == null || before.ceilingMicros - before.committedMicros <= slot.maximumMicros) throw new Error("fixture has no sibling headroom");
+  const recorded = await readStudioShotAcceptance(w.db, ADDRESS, w.candidate.candidateId);
+  if (recorded?.slots === undefined) throw new Error("recorded slots missing");
+  await w.db.transaction(async (tx) => tx.set(studioShotAcceptancePath(ADDRESS, recorded.candidateId), {
+   ...recorded, slots: recorded.slots!.filter((item) => item.kind !== "study" || item.artifactId !== slot.artifactId),
+  }));
+  await expect(enqueueStudioMediaJob(w.db, ADDRESS, job.input, { clock, expectedWorkEpoch: null, release: w.release, spendBudgetId: budgetId }))
+   .rejects.toThrow("shot study has no confirmed slot");
+  await w.db.transaction(async (tx) => tx.set(studioShotAcceptancePath(ADDRESS, recorded.candidateId), recorded));
+  const request = await readStudioStudyRequest(w.db, ADDRESS, "storyboard");
+  if (request === null || job.input.studyAuthorization === undefined || job.workDigest === undefined) throw new Error("study request is unavailable");
+  const input = { ...job.input, studyAuthorization: { ...job.input.studyAuthorization, request: {
+   stageId: request.stageId, trigger: request.trigger, epoch: request.authorizedEpoch, budgetId, workDigest: job.workDigest,
+  } } };
+  const queued = await enqueueStudioMediaJob(w.db, ADDRESS, input, { clock, expectedWorkEpoch: null, release: w.release, spendBudgetId: budgetId,
+   guard: async (tx, id) => {
+    const current = await assertStudioStudyRequestCurrent(tx, ADDRESS, request);
+    return () => tx.set(studioStudyRequestPath(ADDRESS, "storyboard"), { ...current, lastActionId: id });
+   },
+  });
+  const actionId = queued.actionId;
+  await setOperationCaps(w.db, { "board-study": slot.maximumMicros + 1, "model-review": 40_000, "agent-authoring": 40_000, "shot-still": 1_000_000, "shot-video": 8_000_000 }, 23);
+  let sends = 0;
+  const media: StudioMediaRuntime = {
+   release: w.release, clock, maxClockSkewMs: 1000, workerId: "cap-test", leaseMs: 60_000,
+   transport: {
+    async prepare(request) {
+     const route = studioRouteFor(request.provider, request.operationClass);
+     if (route === null) throw new Error("fake route unavailable");
+     return { operationClass: request.operationClass, transport: { endpointId: route.endpointId, url: "https://vendor.test.invalid/submit", method: "POST", bodyDigest: operationInputDigest(request as unknown as Json) }, handle: request };
+    },
+    async send() { sends++; return { providerJobId: "fake", pending: true }; },
+   },
+   quotes: { async quote({ candidate }) { return { ...candidate, accountId: ACCOUNT, ref: `${candidate.provider}/${candidate.model}`, maximumMicroUsd: slot.maximumMicros + 1, source: "provider_facts", current: true }; } },
+   artifacts: new MemoryArtifacts(), credentials: { forOperation: async () => "fake", forRead: async () => "fake" },
+   pricing: { trustedTariffKeys: {}, quoteMaxAgeMs: null }, measuredDuration: async () => null, downloadMedia: async () => { throw new Error("unexpected download"); },
+  };
+  const opId = hostedOperationId(ADDRESS.productionId, job.logicalStepId, 0);
+  expect((await advanceStudioMediaJob(w.db, ADDRESS, actionId, media)).kind).toBe("held");
+  expect((await readStudioMediaJob(w.db, ADDRESS, actionId)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused" });
+  expect(await w.db.get(hostedOperationPath(ACCOUNT, opId))).toBeNull();
+  expect(await w.db.get(reservationPath(ACCOUNT, opId))).toBeNull();
+  expect(await readStudioCallBudget(w.db, ADDRESS, budgetId)).toEqual(before);
+  expect(sends).toBe(0);
  });
 
  test("changed study inputs record the call but hold the changed work for a new price", async () => {
@@ -334,6 +461,35 @@ if (process.env.BAKLOT_SHOT_FINALIZER_PACK !== "1") {
   expect(await readStudioCallBudget(w.db, ADDRESS, studioCallBudgetId("stage_call", w.pending.callId))).toMatchObject({ ceilingMicros: w.pending.ceilingMicros });
   expect(await readStudioStudyRequest(w.db, ADDRESS, "storyboard")).toMatchObject({ trigger: `call:${w.pending.callId}`, state: "active" });
   expect((await readStudioStudyRequest(w.db, ADDRESS, "storyboard"))?.priceNeeded).toBeUndefined();
+ });
+
+ test("an executor change remains held within a reviewed epoch and its exact journal token", async () => {
+  const w = await acceptedCandidate(true);
+  await runIntent(w);
+  await ensureStudioTitle(w.db, ADDRESS, "A local production");
+  await ensureStudioIndexEntry(w.db, ACCOUNT, ADDRESS.productionId, new Date(clock()).toISOString());
+  await w.db.transaction(async (tx) => tx.set(studioChangeSendReadinessPath(ADDRESS), TEST_READINESS));
+  const rt = withSimulatedHoldWriterCutover(runtimeWithFixedReadiness(w.rt));
+  const allowed = async () => true;
+  await w.db.transaction(async (tx) => tx.set(studioResumeHoldPath(ADDRESS), { format: STUDIO_RESUME_HOLD_FORMAT, holdId: randomUUID(), archivedAt: new Date(clock()).toISOString(), archivedBy: owner, source: { kind: "legacy_archive_entry" }, state: "held" }));
+  const preview = await readStudioResumeView(rt, ADDRESS, owner, allowed);
+  await resumeStudioProduction(rt, ADDRESS, owner, preview, allowed);
+  const release = await readStudioResumeAct(w.db, ADDRESS, preview.holdId);
+  if (release?.format !== "studio-resume-act-v2") throw new Error("reviewed release missing");
+  await setAgentExecutor(rt, { accountId: ACCOUNT }, { person: owner, executor: "studio", expectedRevision: 0 });
+  const source = { kind: "journal" as const, ...w.accepted.token };
+  const before = await w.db.listActions(ACCOUNT, ADDRESS.productionId);
+  expect(await afterStudioAct(rt, ADDRESS, w.act, null, { release, source })).toBe("stopped");
+  await expect(afterStudioAct(rt, ADDRESS, w.act, preview.holdId, { release, source: { ...source, tokenId: randomUUID() } }))
+   .rejects.toThrow("reviewed journal token changed");
+  expect((await readStudioShotAcceptance(w.db, ADDRESS, w.candidate.candidateId))?.state).toBe("pending");
+  expect((await readStudioActJournal(w.db, ADDRESS))?.entries[w.accepted.token.key]?.tokenId).toBe(w.accepted.token.tokenId);
+  await noAuthority(w);
+  expect(await deliverStudioJournalAct(rt, ADDRESS, w.accepted.token, preview.holdId)).toBe("waiting");
+  expect((await readStudioShotAcceptance(w.db, ADDRESS, w.candidate.candidateId))?.state).toBe("pending");
+  expect((await readStudioActJournal(w.db, ADDRESS))?.entries[w.accepted.token.key]?.tokenId).toBe(w.accepted.token.tokenId);
+  expect(await w.db.listActions(ACCOUNT, ADDRESS.productionId)).toEqual(before);
+  await noAuthority(w);
  });
 
  test("reviewed Resume from a persisted pending hold names only its exact acceptance and token", async () => {
