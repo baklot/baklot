@@ -1,5 +1,4 @@
-import { studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
-import { newStudioCallBudget, readStudioCallBudget } from "../../src/hosted/studio/call-budget.ts";
+import { newStudioCallBudget, readStudioCallBudget, studioCallBudgetId, studioCallBudgetPath } from "../../src/hosted/studio/call-budget.ts";
 import { fundedCallBudget } from "./funding.ts";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -12,14 +11,15 @@ import { studioRouteFor } from "../../../core/src/provider-endpoints.ts";
 import { paidFetch } from "../../../core/src/spend-authority.ts";
 import { syntheticPng } from "../../../providers/test/wire-fakes/png.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
-import { productionBudgetPath } from "../../src/hosted/budget-state.ts";
+import { productionBudgetPath, reservationPath } from "../../src/hosted/budget-state.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
-import { hostedOperationPath, operationInputDigest, type ProviderOperation } from "../../src/hosted/operation-state.ts";
+import { hostedOperationId, hostedOperationPath, operationInputDigest, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import type { ProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
 import { deliverStudioJournalAct } from "../../src/hosted/studio/act-journal.ts";
+import { deriveStudioBoard } from "../../src/hosted/studio/board.ts";
 import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
 import type { StudioMediaActionPayload, StudioMediaRequest, StudioMediaTransport, StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { studioDigest, studioSubjectKey } from "../../src/hosted/studio/contract.ts";
@@ -213,11 +213,103 @@ async function pricedBoardRejection(w: World, withBudget = true) {
 }
 
 /** The owner act's commit writes the storyboard request, stamped for the epoch that act ran in. */
-async function requestStoryboard(db: MemoryStateDatabase, authorizedEpoch: string | null): Promise<void> {
+async function requestStoryboard(db: MemoryStateDatabase, authorizedEpoch: string | null, callId = "call_shot_plan"): Promise<void> {
   await db.transaction(async (tx) => {
-    const prepared = await prepareStudioStudyRequest(tx, address, { stageId: "storyboard", trigger: "call:call_shot_plan", authorizedEpoch, callStageId: "shot-plan" });
+    const prepared = await prepareStudioStudyRequest(tx, address, { stageId: "storyboard", trigger: `call:${callId}`, authorizedEpoch, callStageId: "shot-plan" });
     prepared.write(tx);
   });
+}
+
+/** Start with an accepted shot list, hold its first sketch unsent, and confirm the real Make again price. */
+async function pricedAcceptedStudyRetry(w: World): Promise<{ readonly actionId: string; readonly budgetId: string }> {
+  const callId = `call_${"a".repeat(32)}`;
+  const candidateId = `cand_${"b".repeat(32)}`;
+  const digest = studioDigest("accepted shot-list fixture");
+  await acceptShotPlan(w.db, callId);
+  await requestStoryboard(w.db, null, callId);
+  await deriveStudioBoard(w.rt, address, null);
+  const plan = await planStudioStudies(w.rt, address, "storyboard", { preview: true });
+  if (plan.kind !== "jobs" || plan.jobs.length < 2) throw new Error("multiple accepted sketches were not planned");
+  const studies = plan.jobs.map(({ input, workDigest }) => {
+    if (workDigest === undefined) throw new Error("accepted sketch has no work digest");
+    return { artifactId: input.result.artifactId, workDigest };
+  }).sort((a, b) => a.artifactId.localeCompare(b.artifactId));
+  const items = studies.map(({ artifactId }) => ({
+    stageId: "storyboard" as const, operationClass: "board-study" as const, subject: artifactId,
+    quantity: 1, attempts: 1, state: "priced" as const, maximumMicros: 1000,
+  }));
+  const callBudgetId = studioCallBudgetId("stage_call", callId);
+  const callBudget = await readStudioCallBudget(w.db, address, callBudgetId);
+  if (callBudget === null) throw new Error("accepted call budget missing");
+  await w.db.transaction(async (tx) => {
+    tx.set(studioCallBudgetPath(address, callBudgetId), { ...callBudget, items: [...(callBudget.items ?? []), ...items] });
+    tx.create(studioShotAcceptancePath(address, candidateId), {
+      format: "studio-shot-acceptance-v1", state: "recorded", productionId: address.productionId, candidateId, callId,
+      owner: person, authorizedEpoch: null, acceptedAt: new Date(w.clock()).toISOString(), shotRefs: [], studies,
+      studiesReady: true, offerDigest: digest, forecastDigest: digest, quoteDigest: digest, startsDigest: digest,
+      ceilingMicros: 10_000, items,
+    });
+    tx.create(studioShotAcceptanceCallPath(address, callId), { format: "studio-shot-acceptance-call-v1", productionId: address.productionId, callId, candidateId });
+  });
+  await advanceStudioStudyRequests(w.rt, address, null);
+  const [queued] = await outstandingStudioActions(w.db, address);
+  if (!queued) throw new Error("accepted sketch was not queued");
+  const missing = { ...w.media, credentials: { ...w.media.credentials, forOperation: async () => null } };
+  expect((await advanceStudioMediaJob(w.db, address, queued.id, missing)).kind).toBe("held");
+  expect((await readStudioMediaJob(w.db, address, queued.id)).outcome).toMatchObject({ outcome: "held", reason: "credential_unavailable" });
+  await advanceStudioStudyRequests(w.rt, address, null);
+  const waiting = await studioStudyAwaitingPrice(w.db, address, "storyboard");
+  if (waiting === null) throw new Error("credential hold has no Make again");
+  const price = await studioStudyHeldPrice(w.rt, address, waiting.request);
+  if (price.digest === null || price.ceilingMicros === null || price.jobs.length < 2) throw new Error(`multiple sketch prices missing: ${price.line}`);
+  expect(await confirmStudioStudyPrice(w.rt, address, { person, stageId: "storyboard", priceDigest: price.digest, expectedEpoch: null })).toBe(true);
+  const rearmed = await w.db.get<Action>(hostedActionPath(address.accountId, queued.id));
+  if (rearmed?.status !== "pending" || rearmed.spendBudgetId === undefined) throw new Error("priced sketch was not rearmed");
+  return { actionId: queued.id, budgetId: rearmed.spendBudgetId };
+}
+
+/** Both decision paths price several sketches, so one cannot consume its sibling's headroom. */
+async function pricedSketchAdmission(w: World, source: "make_again" | "send_back") {
+  let actionId: string;
+  let budgetId: string;
+  if (source === "make_again") {
+    ({ actionId, budgetId } = await pricedAcceptedStudyRetry(w));
+  } else {
+    const rejection = await pricedBoardRejection(w);
+    budgetId = rejection.budgetId;
+    await advanceStudioStudyRequests(w.rt, address, null);
+    const [queued] = await outstandingStudioActions(w.db, address);
+    if (!queued) throw new Error("priced replacement sketch was not queued");
+    actionId = queued.id;
+  }
+  const action = await w.db.get<Action>(hostedActionPath(address.accountId, actionId));
+  if (action === null) throw new Error("priced sketch action missing");
+  const payload = action.payload as unknown as StudioMediaActionPayload;
+  const budget = await readStudioCallBudget(w.db, address, budgetId);
+  const sketches = budget?.items?.filter((item) => item.stageId === "storyboard" && item.operationClass === "board-study" && item.state === "priced") ?? [];
+  const item = sketches.find((candidate) => candidate.subject === payload.result.artifactId);
+  if (budget?.ceilingMicros == null || item?.maximumMicros == null || sketches.length < 2) throw new Error("multiple priced sketches missing");
+  expect(new Set(sketches.map((candidate) => candidate.subject)).size).toBeGreaterThan(1);
+  expect(budget.ceilingMicros - budget.committedMicros).toBeGreaterThan(item.maximumMicros + 1);
+  expect(item).toMatchObject({ quantity: 1, attempts: 1 });
+  const operationId = hostedOperationId(address.productionId, payload.logicalStepId, payload.expectedOrdinal);
+  expect(await w.db.get(hostedOperationPath(address.accountId, operationId))).toBeNull();
+  expect(await w.db.get(reservationPath(address.accountId, operationId))).toBeNull();
+  expect(w.sent).toHaveLength(0);
+  return { actionId, budgetId, budget, item, operationId };
+}
+
+async function quoteSketchAt(w: World, maximumMicros: number): Promise<StudioMediaRuntime> {
+  await w.db.transaction(async (tx) => {
+    const path = operationClassSettingsPath(address.accountId);
+    const settings = await tx.get<{ schemaVersion: number; revision: number; classes: Record<string, { maxOperationMicroUsd: number }> }>(path);
+    if (settings === null) throw new Error("operation class settings missing");
+    tx.set(path, { ...settings, revision: settings.revision + 1, classes: { ...settings.classes, "board-study": { maxOperationMicroUsd: maximumMicros } } });
+  });
+  return {
+    ...w.media, transport: wireTransport(w, async () => {}),
+    quotes: { async quote({ candidate }) { return { ...candidate, accountId: address.accountId, ref: `${candidate.provider}/${candidate.model}`, maximumMicroUsd: maximumMicros, source: "provider_facts", current: true }; } },
+  };
 }
 
 /** A sweep runtime over the same store, with the media, after-work and study ports wired as the server wires them. */
@@ -838,6 +930,48 @@ describe("study holds", () => {
     expect(w.sent).toHaveLength(1);
   });
 
+
+  test.each(["make_again", "send_back"] as const)("%s refuses a sketch above its confirmed item maximum despite sibling headroom", async (source) => {
+    const w = await world(true);
+    const fixture = await pricedSketchAdmission(w, source);
+    const productionBefore = await w.db.get(productionBudgetPath(address.accountId, address.productionId));
+    const runtime = await quoteSketchAt(w, fixture.item.maximumMicros! + 1);
+    expect((await advanceStudioMediaJob(w.db, address, fixture.actionId, runtime)).kind).toBe("held");
+    expect((await readStudioMediaJob(w.db, address, fixture.actionId)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused" });
+    expect(await w.db.get(hostedOperationPath(address.accountId, fixture.operationId))).toBeNull();
+    expect(await w.db.get(reservationPath(address.accountId, fixture.operationId))).toBeNull();
+    expect(await readStudioCallBudget(w.db, address, fixture.budgetId)).toEqual(fixture.budget);
+    expect(await w.db.get(productionBudgetPath(address.accountId, address.productionId))).toEqual(productionBefore);
+    expect(w.sent).toHaveLength(0);
+  });
+
+  test.each(["make_again", "send_back"] as const)("%s admits a sketch priced exactly at its confirmed item maximum", async (source) => {
+    const w = await world(true);
+    const fixture = await pricedSketchAdmission(w, source);
+    const runtime = await quoteSketchAt(w, fixture.item.maximumMicros!);
+    expect((await advanceStudioMediaJob(w.db, address, fixture.actionId, runtime)).kind).toBe("finished");
+    expect((await readStudioMediaJob(w.db, address, fixture.actionId)).outcome?.outcome).toBe("result");
+    expect(w.sent).toHaveLength(1);
+  });
+
+  test.each([
+    ["make_again", "quantity", 2], ["make_again", "attempts", 2], ["make_again", "maximumMicros", null],
+    ["send_back", "quantity", 2], ["send_back", "attempts", 2], ["send_back", "maximumMicros", null],
+  ] as const)("%s refuses an ambiguous sketch price with %s=%s", async (source, field, value) => {
+    const w = await world(true);
+    const fixture = await pricedSketchAdmission(w, source);
+    const items = fixture.budget.items!.map((item) => item === fixture.item ? { ...item, [field]: value } : item);
+    await w.db.transaction(async (tx) => tx.set(studioCallBudgetPath(address, fixture.budgetId), { ...fixture.budget, items }));
+    const changed = await readStudioCallBudget(w.db, address, fixture.budgetId);
+    const productionBefore = await w.db.get(productionBudgetPath(address.accountId, address.productionId));
+    expect((await advanceStudioMediaJob(w.db, address, fixture.actionId, w.media)).kind).toBe("held");
+    expect((await readStudioMediaJob(w.db, address, fixture.actionId)).outcome).toMatchObject({ outcome: "held", reason: "prohibition" });
+    expect(await w.db.get(hostedOperationPath(address.accountId, fixture.operationId))).toBeNull();
+    expect(await w.db.get(reservationPath(address.accountId, fixture.operationId))).toBeNull();
+    expect(await readStudioCallBudget(w.db, address, fixture.budgetId)).toEqual(changed);
+    expect(await w.db.get(productionBudgetPath(address.accountId, address.productionId))).toEqual(productionBefore);
+    expect(w.sent).toHaveLength(0);
+  });
   test("a signed Board rejection spends its quoted work, never the earlier Shot list budget", async () => {
     const w = await world(true);
     const rejection = await pricedBoardRejection(w);

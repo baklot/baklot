@@ -532,26 +532,27 @@ async function assertConfirmedShotStudy(reader: Pick<StateTransaction, "get">, a
   if (wake.epoch !== request.authorizedEpoch || wake.budgetId !== input.budgetId || budget.stageId !== "storyboard"
    || budget.decisionKind !== "make_again" || budget.round !== request.trigger || budget.authorizedEpoch !== wake.epoch
    || job?.workDigest !== digest) throw new StudioStudyAuthorizationMoved("shot study has no confirmed price for this work");
-  return null;
- }
- if (decisionId !== null) {
+ } else if (decisionId !== null) {
   const decisionBudget = await studioDecisionBudgetId(reader, address, decisionId);
   if (decisionBudget !== input.budgetId || budget.stageId !== "storyboard" || budget.decisionKind !== "send_back"
    || !validStudioPricedBoardStudies(budget.boardStudies)
    || !budget.boardStudies.some((item) => item.artifactId === input.artifactId && item.workDigest === digest)) {
    throw new StudioStudyAuthorizationMoved("storyboard replacement was not in the confirmed rejection price");
   }
-  return null;
+ } else {
+  const quote = accepted.studies.find((item) => item.artifactId === input.artifactId);
+  if (input.budgetId !== studioCallBudgetId("stage_call", input.auth.callId) || !accepted.studiesReady || accepted.ceilingMicros === null
+   || quote === undefined || input.auth.shotStudy?.candidateId !== accepted.candidateId || input.auth.shotStudy.workDigest !== quote.workDigest
+   || digest !== quote.workDigest) throw new StudioStudyAuthorizationMoved("shot study changed since its price was confirmed");
+  if (accepted.slots === undefined) return null;
+  const slot = accepted.slots.find((item) => item.kind === "study" && item.stageId === "storyboard"
+   && item.artifactId === input.artifactId && item.workDigest === quote.workDigest);
+  if (slot === undefined) throw new StudioStudyAuthorizationMoved("shot study has no confirmed slot");
+  return slot.maximumMicros;
  }
- const quote = accepted.studies.find((item) => item.artifactId === input.artifactId);
- if (input.budgetId !== studioCallBudgetId("stage_call", input.auth.callId) || !accepted.studiesReady || accepted.ceilingMicros === null
-  || quote === undefined || input.auth.shotStudy?.candidateId !== accepted.candidateId || input.auth.shotStudy.workDigest !== quote.workDigest
-  || digest !== quote.workDigest) throw new StudioStudyAuthorizationMoved("shot study changed since its price was confirmed");
- if (accepted.slots === undefined) return null;
- const slot = accepted.slots.find((item) => item.kind === "study" && item.stageId === "storyboard"
-  && item.artifactId === input.artifactId && item.workDigest === quote.workDigest);
- if (slot === undefined) throw new StudioStudyAuthorizationMoved("shot study has no confirmed slot");
- return slot.maximumMicros;
+ if (typeof priced.maximumMicros !== "number" || !Number.isSafeInteger(priced.maximumMicros) || priced.maximumMicros < 0
+  || priced.quantity !== 1 || priced.attempts !== 1) throw new StudioStudyAuthorizationMoved("shot study has no confirmed price for this work");
+ return priced.maximumMicros;
 }
 
 function payloadOf(action: Action | null, address: StudioAddress): StudioMediaActionPayload {
