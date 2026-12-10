@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { createOwnedArtifactStore, type ArtifactWriteGuard } from "../../src/hosted/artifact-registry-v2.ts";
 import { MemoryArtifacts } from "./fixtures/produce-flow.ts";
-import { markStudioShotReadSlotsSettled } from "../../src/hosted/studio/call-budget.ts";
-import { studioShotAcceptancePath } from "../../src/hosted/studio/shot-acceptance.ts";
+import { markStudioShotReadSlotsSettled, studioCallBudgetPath, studioShotInstrumentStep } from "../../src/hosted/studio/call-budget.ts";
+import { readStudioJudgedRead } from "../../src/hosted/studio/judged-read-record.ts";
+import { studioShotAcceptancePath, studioShotAcceptedWorkIdentity } from "../../src/hosted/studio/shot-acceptance.ts";
 import { validateShotContract } from "../../../core/src/studio/documents/shot-contract.ts";
 import fixture from "../../../../contracts/studio/agent-candidate/valid-made.json";
 import { studioAgentCandidateSchema } from "../../../core/src/studio/agent-work.ts";
@@ -45,7 +46,7 @@ import { readStageCalls } from "../../src/hosted/studio/stage-calls.ts";
 import { deliverStudioJournalAct } from "../../src/hosted/studio/act-journal.ts";
 import { readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
-import { hostedActionPath } from "../../src/hosted/production-state.ts";
+import { hostedActionPath, ProductionRepository } from "../../src/hosted/production-state.ts";
 import { hostedOperationPath, type ProviderOperation } from "../../src/hosted/operation-state.ts";
 import { studioCommitFence } from "../../src/hosted/studio/controller-core.ts";
 import { INTENT_UNIT } from "../../src/hosted/studio/contract.ts";
@@ -53,6 +54,7 @@ import { STUDIO_DEPENDENCY_GRAPH } from "../../src/hosted/studio/dependency-grap
 import { expandStudioMediaOperation } from "../../src/hosted/studio/instruments/media/port.ts";
 import { studioShotAcceptanceDigest } from "../../src/hosted/studio/shot-acceptance.ts";
 import { enqueueStudioGateAction, recompileStudioPlan, replanStudioProduction } from "../../src/hosted/studio/controller.ts";
+import { runStudioGate } from "../../src/hosted/studio/loop.ts";
 import { claimAction, clock, OPTIONS } from "./fixtures/produce-flow.ts";
 
 const camera = { size: "close", angle: "eye", lensMm: 50, move: { kind: "dolly", direction: "in", speed: "slow" } };
@@ -347,6 +349,24 @@ const rt = { ...baseRuntime, media: { ...baseRuntime.media!, store: { ...baseRun
  expect((await readStageCalls(world.db, ADDRESS, "shot-plan")).some((call) => call.id === pending.callId)).toBe(false);
  expect(accepted.token.tokenId).toBeTruthy();
  expect(calls).toEqual([]);
+ // A malformed provider answer is accounted, but cannot complete a priced read slot.
+ const invalidDb = MemoryStateDatabase.fromDocuments(world.db.exportDocuments());
+ let invalidReads = 0;
+ const invalidWire = createGeminiWireFake({ answer: () => ++invalidReads === 1
+  ? { classification: "none", confidence: "invalid", explanation: "Malformed." }
+  : { classification: "none", confidence: 1, explanation: "No text." } });
+ const invalidMeasure = studioMeasurePortOf({ db: invalidDb, release, offers: () => catalog.entries, media, worker: { measure: never("worker") }, model: { port: studioModelPortOf(invalidWire.fetch), keys: async () => GEMINI_FAKE_API_KEY, catalog: () => catalog }, clock, maxClockSkewMs: 0 });
+ const invalidRuntime = { ...rt, db: invalidDb, measure: invalidMeasure };
+ await deliverStudioJournalAct(invalidRuntime, ADDRESS, accepted.token, null);
+ expect(invalidWire.generations).toHaveLength(2);
+ const invalidBudget = await readStudioCallBudget(invalidDb, ADDRESS, studioCallBudgetId("stage_call", pending.callId));
+ const invalidAdmissions = invalidBudget?.shotSlotCharges?.flatMap((charge) => charge.admissions) ?? [];
+ expect(invalidAdmissions).toHaveLength(2);
+ const invalidOps = await Promise.all(invalidAdmissions.map((admission) => invalidDb.get<ProviderOperation>(hostedOperationPath(ACCOUNT, admission.operationId))));
+ expect(invalidOps.every((op) => op?.state === "settled" && op.accounting?.basis === "metered_list_price" && op.resultDigest !== null)).toBe(true);
+ const invalidRecords = await Promise.all(invalidAdmissions.map((admission) => invalidDb.get(`${hostedOperationPath(ACCOUNT, admission.operationId)}/studioJudgedRead/current`)));
+ expect(invalidRecords.filter((record) => record !== null)).toHaveLength(1);
+ expect(await readStudioShotAcceptance(invalidDb, ADDRESS, candidate.candidateId)).toMatchObject({ state: "pending", readSlotsComplete: false });
  expect(wire.requests).toEqual([]);
  // The recovery case starts from the acceptance produced above, not a fabricated budget or acceptance.
  const retryDb = MemoryStateDatabase.fromDocuments(world.db.exportDocuments());
@@ -396,7 +416,27 @@ const rt = { ...baseRuntime, media: { ...baseRuntime.media!, store: { ...baseRun
  if (firstAdmission === undefined) throw new Error("first judged admission missing");
  expect(await retryDb.get<ProviderOperation>(hostedOperationPath(ACCOUNT, firstAdmission.operationId))).toMatchObject({ state: "not_submitted", actualMicros: 0, accounting: { basis: "proven_not_submitted" } });
  await retryDb.transaction(async (tx) => tx.set(wireRevisionPath, wireRevision));
- expect(await retryMeasure.measure(measurement)).toHaveProperty("checks");
+ const interruptedDb = MemoryStateDatabase.fromDocuments(retryDb.exportDocuments());
+ const interruptedWire = createGeminiWireFake({ answer: () => ({ classification: "none", confidence: 1, explanation: "No text." }) });
+ const interrupted: StateDatabase = {
+  get: interruptedDb.get.bind(interruptedDb), listActions: interruptedDb.listActions.bind(interruptedDb),
+  transaction: <T>(body: (tx: StateTransaction) => Promise<T>) => interruptedDb.transaction((tx) => body({
+   get: tx.get.bind(tx), set: tx.set.bind(tx), delete: tx.delete.bind(tx),
+   create(path, value) { if (path.endsWith("/studioJudgedRead/current")) throw new Error("interrupted judged record"); tx.create(path, value); },
+  })),
+ };
+ const interruptedMeasure = studioMeasurePortOf({ db: interrupted, release, offers: () => catalog.entries, media, worker: { measure: never("worker") }, model: { port: studioModelPortOf(interruptedWire.fetch), keys: async () => GEMINI_FAKE_API_KEY, catalog: () => catalog }, clock, maxClockSkewMs: 0 });
+ {
+  await expect(interruptedMeasure.measure(measurement)).rejects.toThrow("interrupted judged record");
+  const interruptedBudget = await readStudioCallBudget(interruptedDb, ADDRESS, budgetId);
+  const interruptedAdmission = interruptedBudget?.shotSlotCharges?.[0]?.admissions[1];
+  if (!interruptedAdmission) throw new Error("interrupted operation missing");
+  const interruptedOp = await interruptedDb.get<ProviderOperation>(hostedOperationPath(ACCOUNT, interruptedAdmission.operationId));
+  expect(interruptedOp).toMatchObject({ state: "result_ready", actualMicros: null, accounting: { basis: "pending" } });
+  expect(await interruptedDb.get(`${hostedOperationPath(ACCOUNT, interruptedAdmission.operationId)}/studioJudgedRead/current`)).toBeNull();
+ }
+ const firstRead = await retryMeasure.measure(measurement);
+ expect(firstRead).toHaveProperty("checks");
  const retried = await readStudioCallBudget(retryDb, ADDRESS, budgetId);
  expect(retried?.shotSlotCharges?.[0]?.admissions).toHaveLength(2);
  const admissions = retried!.shotSlotCharges![0]!.admissions;
@@ -405,9 +445,36 @@ const rt = { ...baseRuntime, media: { ...baseRuntime.media!, store: { ...baseRun
  expect(await retryDb.get<ProviderOperation>(hostedOperationPath(ACCOUNT, admissions[1]!.operationId))).toMatchObject({ state: "settled" });
  expect(retried!.committedMicros).toBeGreaterThan(firstBudget!.committedMicros);
  expect(retryWire.generations).toHaveLength(1);
- await retryMeasure.measure(measurement);
+ const replayedRead = await retryMeasure.measure(measurement);
  expect((await readStudioCallBudget(retryDb, ADDRESS, budgetId))?.shotSlotCharges?.[0]?.admissions).toHaveLength(2);
+ expect(replayedRead).toEqual(firstRead);
  expect(retryWire.generations).toHaveLength(1);
+ const missingReplayDb = MemoryStateDatabase.fromDocuments(retryDb.exportDocuments());
+ await missingReplayDb.transaction(async (tx) => tx.delete(`${hostedOperationPath(ACCOUNT, admissions[1]!.operationId)}/studioJudgedRead/current`));
+ const missingReplayMeasure = studioMeasurePortOf({ db: missingReplayDb, release, offers: () => catalog.entries, media, worker: { measure: never("worker") }, model: { port: retryProvider, keys: async () => GEMINI_FAKE_API_KEY, catalog: () => catalog }, clock, maxClockSkewMs: 0 });
+ const missingReplay = await missingReplayMeasure.measure(measurement);
+ {
+  expect(missingReplay).toMatchObject({ unavailable: expect.stringContaining("inconclusive") });
+  expect(retryWire.generations).toHaveLength(1);
+ }
+ // A new worker must consume the saved first verdict and send only the second slot.
+ const retryRepository = new ProductionRepository(retryDb, ACCOUNT, { clock, maxClockSkewMs: 0 });
+ await retryRepository.release(ADDRESS.productionId, queued.production.revision, lease);
+ const resumedLease = await claimAction(retryDb, queued.action.id, queued.production.revision);
+ const finished = await runStudioGate(retryDb, ADDRESS, resumedLease, queued.production.revision, { ...rt, measure: retryMeasure, shotAcceptance: origin, expectedEpoch: null });
+ expect(finished.action.result).toMatchObject({ result: "pass" });
+ expect(JSON.stringify(finished.action.result)).toContain(admissions[1]!.operationId);
+ expect(retryWire.generations).toHaveLength(2);
+ expect((await readStudioShotAcceptance(retryDb, ADDRESS, candidate.candidateId))?.readSlotsComplete).toBe(true);
+ const retryRuntime = { ...rt, db: retryDb, measure: retryMeasure, media: { ...rt.media, store: { ...rt.media.store,
+  put: async (target: { readonly accountId: string; readonly productionId: string; readonly unitId: string; readonly operation: string }, bytes: Uint8Array, mediaType: string, guard?: ArtifactWriteGuard) => {
+   const stored = await createOwnedArtifactStore({ accountId: target.accountId, source: { productionId: target.productionId, unitId: target.unitId, operation: target.operation }, state: retryDb, store: artifactMemory, ...(guard === undefined ? {} : { guard }) }).put(bytes, mediaType);
+   return { digest: stored.digest, bytes: stored.bytes, mediaType: stored.mediaType, durationSeconds: null };
+  },
+ } } };
+ expect(await deliverStudioJournalAct(retryRuntime, ADDRESS, accepted.token, null)).toBe("delivered");
+ expect((await readStudioShotAcceptance(retryDb, ADDRESS, candidate.candidateId))?.state).toBe("recorded");
+ expect(retryWire.generations).toHaveLength(2);
  acceptedBudgetId = studioCallBudgetId("stage_call", pending.callId);
 const delivered = await deliverStudioJournalAct(rt, ADDRESS, accepted.token, null);
 expect(delivered).toBe("delivered");
@@ -435,19 +502,36 @@ const op1 = admitted[0]!;
 const op2 = admitted[1]!;
 const parentOf = (op: ProviderOperation): string => { if (op.parentActionId === undefined) throw new Error("operation has no action"); return op.parentActionId; };
 const action1 = await world.db.get<Record<string, unknown>>(hostedActionPath(ACCOUNT, parentOf(op1)));
+const recordPath = (op: ProviderOperation) => `${hostedOperationPath(ACCOUNT, op.id)}/studioJudgedRead/current`;
+const record1 = await world.db.get<Record<string, unknown>>(recordPath(op1));
+const record2 = await world.db.get<Record<string, unknown>>(recordPath(op2));
+if (record1 === null || record2 === null) throw new Error("settled reads must retain their judged records");
 if (action1 === null) throw new Error("first read action disappeared");
+const foreignActionId = `${parentOf(op1)}-foreign`;
+const firstCharge = charged?.shotSlotCharges?.find((charge) => charge.admissions.some((admission) => admission.operationId === op1.id));
+const firstSlot = pending.slots?.find((slot) => slot.kind === "gate_instrument" && studioShotAcceptedWorkIdentity(slot) === firstCharge?.slotId);
+if (!charged || !firstCharge || !firstSlot || firstSlot.kind !== "gate_instrument") throw new Error("first accepted read slot missing");
+const foreignStep = studioShotInstrumentStep(foreignActionId, firstSlot);
+const foreignOp = { ...op1, parentActionId: foreignActionId, logicalStepId: foreignStep };
+const foreignBudget = { ...charged, shotSlotCharges: charged.shotSlotCharges?.map((charge) => charge.slotId !== firstCharge.slotId ? charge : {
+ ...charge, admissions: charge.admissions.map((admission) => admission.operationId !== op1.id ? admission : { ...admission, step: foreignStep }),
+}) };
 const reset = async (fixture: { readonly op1: ProviderOperation; readonly op2: ProviderOperation; readonly action1: Record<string, unknown> }) => {
  await world.db.transaction(async (tx) => {
   tx.set(acceptancePath, { ...recorded, state: "pending", readSlotsComplete: false });
   tx.set(hostedOperationPath(ACCOUNT, fixture.op1.id), fixture.op1);
   tx.set(hostedOperationPath(ACCOUNT, fixture.op2.id), fixture.op2);
+  tx.set(studioCallBudgetPath(ADDRESS, charged.budgetId), charged);
+  tx.delete(hostedActionPath(ACCOUNT, foreignActionId));
   tx.set(hostedActionPath(ACCOUNT, parentOf(fixture.op1)), fixture.action1);
+  tx.set(recordPath(op1), record1);
+  tx.set(recordPath(op2), record2);
  });
 };
 const settle = (op: ProviderOperation) => world.db.transaction(async (tx) => { const write = await markStudioShotReadSlotsSettled(tx, ADDRESS, op); write(); });
 const marker = async () => (await readStudioShotAcceptance(world.db, ADDRESS, candidate.candidateId))?.readSlotsComplete;
 const actionPayload = action1.payload as Record<string, unknown>;
-const otherShot = { ...action1, payload: { ...actionPayload, shotAcceptance: { ...(actionPayload.shotAcceptance as Record<string, unknown>), candidateId: `cand_${"f".repeat(32)}` } } };
+const otherShot = { ...action1, id: foreignActionId, payload: { ...actionPayload, shotAcceptance: { ...(actionPayload.shotAcceptance as Record<string, unknown>), candidateId: `cand_${"f".repeat(32)}` } } };
 // Positive control: with both reads intact, settling the last read sets the marker.
 await reset({ op1, op2, action1 }); await settle(op2); expect(await marker()).toBe(true);
 // One read missing: the first read has not settled.
@@ -455,7 +539,29 @@ await reset({ op1: { ...op1, state: "result_ready" }, op2, action1 }); await set
 // One read failed: the first read was never submitted.
 await reset({ op1: { ...op1, state: "not_submitted" }, op2, action1 }); await settle(op2); expect(await marker()).toBe(false);
 // Stale or other-shot read: the first read's action is bound to another candidate.
-await reset({ op1, op2, action1: otherShot }); await settle(op2); expect(await marker()).toBe(false);
+await reset({ op1, op2, action1 });
+await world.db.transaction(async (tx) => {
+ tx.set(hostedActionPath(ACCOUNT, foreignActionId), otherShot);
+ tx.set(hostedOperationPath(ACCOUNT, op1.id), foreignOp);
+ tx.set(recordPath(op1), { ...record1, actionId: foreignActionId, logicalStepId: foreignStep });
+ tx.set(studioCallBudgetPath(ADDRESS, charged.budgetId), foreignBudget);
+});
+await settle(op2); expect(await marker()).toBe(false);
+ await reset({ op1, op2, action1 });
+ await world.db.transaction(async (tx) => tx.delete(recordPath(op1)));
+ await settle(op2); expect(await marker()).toBe(false);
+ await reset({ op1, op2, action1 });
+ const firstChecks = record1.checks;
+ if (!Array.isArray(firstChecks)) throw new Error("first judged checks missing");
+ await world.db.transaction(async (tx) => tx.set(recordPath(op1), { ...record1, usable: false,
+  checks: firstChecks.map((check: Record<string, unknown>) => ({ ...check, result: "held", reasons: ["inconclusive"] })) }));
+ expect(await readStudioJudgedRead(world.db, ADDRESS, op1, firstSlot)).toMatchObject({ usable: false });
+ await settle(op2); expect(await marker()).toBe(false);
+ await reset({ op1: { ...op1, accounting: { schema: 1, basis: "owner_write_off" }, actualMicros: op1.maximumMicros }, op2, action1 });
+ await settle(op2); expect(await marker()).toBe(false);
+ await reset({ op1, op2, action1 });
+ await world.db.transaction(async (tx) => tx.set(recordPath(op1), { ...record1, actionId: "foreign-action" }));
+ await settle(op2); expect(await marker()).toBe(false);
 // Owner write-off first: the first read settled without a result, so the second read's settle must not count it.
 await reset({ op1: { ...op1, state: "settled", resultDigest: null, costEvidenceDigest: studioDigest("owner write-off"), actualMicros: op1.maximumMicros }, op2, action1 }); await settle(op2); expect(await marker()).toBe(false);
 // Replay: settling the same reads again after the marker is set changes nothing.

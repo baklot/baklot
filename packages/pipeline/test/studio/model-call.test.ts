@@ -13,7 +13,7 @@ import { bindLoopbackFetch } from "../../../core/test/loopback-fetch.ts";
 import { createGeminiWireFake, GEMINI_FAKE_API_KEY } from "../../../providers/test/wire-fakes/gemini.ts";
 import { createOpenAIWireFake, OPENAI_FAKE_API_KEY } from "../../../providers/test/wire-fakes/openai.ts";
 import { hostedArtifactProductionGrantPath } from "../../src/hosted/artifact-grants.ts";
-import { BudgetRepository, productionBudgetPath, type Budget } from "../../src/hosted/budget-state.ts";
+import { BudgetRepository, productionBudgetPath, reservationPath, type Budget, type Reservation } from "../../src/hosted/budget-state.ts";
 import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
@@ -2068,6 +2068,88 @@ test("a changed accepted gate after permit consumption cannot reach the model wi
     binding, planRevision: 1, planDigest: studioDigest("plan"), shotAcceptance: origin } });
  });
  const step = studioShotInstrumentStep(action.id, slot);
+ // A settled slot replays its validated verdict and cannot be sent again if its record disappears.
+ const replayDb = MemoryStateDatabase.fromDocuments(h.db.exportDocuments());
+ const replayWire = createGeminiWireFake({ answer: () => ANSWER });
+ const replayPort = studioModelPortOf(replayWire.fetch);
+ const replayOptions = { ...h.options, logicalStepId: step, gateInstrument: evidence, callerGuard: async () => {},
+  judgedRead: (_answer: Json, source: { readonly operationId: string; readonly provider: string; readonly model: string }) => ({
+   usable: true, checks: [{ check: "composition", result: "pass" as const, reasons: [],
+    measured: { command: [], input: [], sha256: studioDigest("subject"), values: { operation: source.operationId },
+     ran: new Date(NOW_MS).toISOString(), tool: "model read", toolVersion: source.model,
+     read: { model: { provider: source.provider, model: source.model }, instructionsDigest: studioDigest("instructions") } } }],
+  }),
+ };
+ const conflictDb = MemoryStateDatabase.fromDocuments(h.db.exportDocuments());
+ const conflictWire = createGeminiWireFake({ answer: () => ANSWER });
+ const conflictPort = studioModelPortOf(conflictWire.fetch);
+ const conflictId = hostedOperationId(h.address.productionId, step, 0);
+ const conflictPath = `${hostedOperationPath(h.address.accountId, conflictId)}/studioJudgedRead/current`;
+ await conflictDb.transaction(async (tx) => tx.create(conflictPath, { format: "not-a-judged-read" }));
+ await expect(callStudioModel(conflictDb, h.address, h.claim, request, conflictPort, replayOptions)).rejects.toThrow("judged read record changed");
+ expect(await conflictDb.get<ProviderOperation>(hostedOperationPath(h.address.accountId, conflictId))).toMatchObject({ state: "result_ready", actualMicros: null, accounting: { basis: "pending" } });
+ expect(await conflictDb.get(conflictPath)).toEqual({ format: "not-a-judged-read" });
+ for (const judgedRead of [
+  () => { throw new Error("mapper failure"); },
+  () => ({ usable: true, checks: [] }),
+ ]) {
+  const failedDb = MemoryStateDatabase.fromDocuments(h.db.exportDocuments());
+  const failedWire = createGeminiWireFake({ answer: () => ANSWER });
+  const failedPort = studioModelPortOf(failedWire.fetch);
+  const failedOptions = { ...replayOptions, judgedRead };
+  await expect(callStudioModel(failedDb, h.address, h.claim, request, failedPort, failedOptions)).rejects.toMatchObject({ code: "invalid_answer" });
+  const failedOp = await firstOperation({ db: failedDb, address: h.address });
+  expect(failedOp).toMatchObject({ state: "settled", accounting: { basis: "metered_list_price" } });
+  expect(await failedDb.get(`${hostedOperationPath(h.address.accountId, failedOp.id)}/studioJudgedRead/current`)).toBeNull();
+  await expect(callStudioModel(failedDb, h.address, h.claim, request, failedPort, failedOptions)).rejects.toMatchObject({ code: "invalid_answer" });
+  expect(failedWire.generations).toHaveLength(1);
+ }
+ const first = await callStudioModel(replayDb, h.address, h.claim, request, replayPort, replayOptions);
+ const savedPath = `${hostedOperationPath(h.address.accountId, first.operationId)}/studioJudgedRead/current`;
+ expect(await replayDb.get(savedPath)).toMatchObject({ operationId: first.operationId, actionId: action.id, usable: true });
+ expect(await replayDb.get<ProviderOperation>(hostedOperationPath(h.address.accountId, first.operationId))).toMatchObject({ state: "settled", accounting: { basis: "metered_list_price" } });
+ const replay = await callStudioModel(replayDb, h.address, h.claim, request, replayPort, replayOptions);
+ expect(replay).toMatchObject({ answer: null, operationId: first.operationId, judged: first.judged, settledMicros: first.settledMicros });
+ expect(replayWire.generations).toHaveLength(1);
+ const originalRecord = await replayDb.get<Record<string, unknown>>(savedPath);
+ if (originalRecord === null) throw new Error("judged record missing");
+ for (const change of [
+  { accountId: "foreign-account" }, { productionId: "foreign-production" }, { actionId: "foreign-action" },
+  { operationId: "foreign-operation" }, { slotId: studioDigest("foreign slot") }, { logicalStepId: "foreign-step" },
+  { dispatchNonce: "foreign-nonce" }, { resultDigest: studioDigest("foreign result") },
+  { checks: [] }, { checks: [{ ...(originalRecord.checks as Record<string, unknown>[])[0], result: "unknown" }] },
+ ]) {
+  const tampered = MemoryStateDatabase.fromDocuments(replayDb.exportDocuments());
+  await tampered.transaction(async (tx) => tx.set(savedPath, { ...originalRecord, ...change }));
+  await expect(callStudioModel(tampered, h.address, h.claim, request, replayPort, replayOptions)).rejects.toMatchObject({ code: "invalid_answer", operationId: first.operationId });
+  expect(replayWire.generations).toHaveLength(1);
+ }
+ const heldDb = MemoryStateDatabase.fromDocuments(replayDb.exportDocuments());
+ const heldChecks = (originalRecord.checks as Record<string, unknown>[]).map((check) => ({ ...check, result: "held", reasons: ["inconclusive"] }));
+ await heldDb.transaction(async (tx) => tx.set(savedPath, { ...originalRecord, usable: false, checks: heldChecks }));
+ expect(await callStudioModel(heldDb, h.address, h.claim, request, replayPort, replayOptions)).toMatchObject({ judged: { usable: false, checks: heldChecks } });
+ expect(replayWire.generations).toHaveLength(1);
+ const inconsistentDb = MemoryStateDatabase.fromDocuments(replayDb.exportDocuments());
+ await inconsistentDb.transaction(async (tx) => tx.delete(reservationPath(h.address.accountId, first.operationId)));
+ await expect(callStudioModel(inconsistentDb, h.address, h.claim, request, replayPort, replayOptions)).rejects.toMatchObject({ code: "invalid_answer" });
+ expect(replayWire.generations).toHaveLength(1);
+ const writtenOffDb = MemoryStateDatabase.fromDocuments(replayDb.exportDocuments());
+ const operationPath = hostedOperationPath(h.address.accountId, first.operationId);
+ const reservePath = reservationPath(h.address.accountId, first.operationId);
+ const writtenOp = await writtenOffDb.get<ProviderOperation>(operationPath);
+ const writtenReservation = await writtenOffDb.get<Reservation>(reservePath);
+ if (writtenOp === null || writtenReservation === null) throw new Error("settled operation missing");
+ const writeoffEvidence = studioDigest("owner write-off");
+ const writeoffAccounting = { schema: 1 as const, basis: "owner_write_off" as const };
+ await writtenOffDb.transaction(async (tx) => {
+  tx.set(operationPath, { ...writtenOp, costEvidenceDigest: writeoffEvidence, actualMicros: writtenOp.maximumMicros, accounting: writeoffAccounting });
+  tx.set(reservePath, { ...writtenReservation, settlementEvidence: writeoffEvidence, actualMicros: writtenOp.maximumMicros, accounting: writeoffAccounting });
+ });
+ await expect(callStudioModel(writtenOffDb, h.address, h.claim, request, replayPort, replayOptions)).rejects.toMatchObject({ code: "invalid_answer" });
+ expect(replayWire.generations).toHaveLength(1);
+ await replayDb.transaction(async (tx) => tx.delete(savedPath));
+ await expect(callStudioModel(replayDb, h.address, h.claim, request, replayPort, replayOptions)).rejects.toMatchObject({ code: "invalid_answer", operationId: first.operationId });
+ expect(replayWire.generations).toHaveLength(1);
  for (const wrong of [
   { ...evidence, identityDigest: studioDigest("another subject") },
   { ...evidence, requestDigest: studioDigest("another request") },

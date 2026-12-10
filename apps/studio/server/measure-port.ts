@@ -17,6 +17,7 @@ import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, ty
 import { studioPointerRemoved } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentRegistry } from "../../../packages/pipeline/src/hosted/studio/instruments/index.ts";
 import { studioJudgedReadDigest, studioJudgedReadValid, studioJudgedVerdicts } from "../../../packages/pipeline/src/hosted/studio/instruments/media/judged.ts";
+import { studioJudgedChecksUsable } from "../../../packages/pipeline/src/hosted/studio/judged-read-record.ts";
 import { boundStudioJudgedRequest, buildStudioJudgedRequest, type StudioJudgedQuote, type StudioJudgedQuoteInput, type StudioMeasured, type StudioMeasureFile, type StudioMeasurePort, type StudioMeasureRequest, type StudioMediaSubject } from "../../../packages/pipeline/src/hosted/studio/instruments/media/port.ts";
 import { MEASURE_MEDIA_TYPES, type MeasureFile } from "../../../packages/pipeline/src/hosted/studio/instruments/media/wire.ts";
 import type { StudioMediaStore, StudioStoredMedia } from "../../../packages/pipeline/src/hosted/studio/media-ports.ts";
@@ -329,10 +330,38 @@ export function studioMeasurePortOf(options: StudioMeasurePortOptions): StudioMe
     if ((await tx.get(path)) === null) tx.create(path, emptyActionOperationIndex(address.productionId, claim.lease.actionId));
    });
    const policy = await readStudioPolicy(options.db, address);
+   const judgedRead: NonNullable<StudioModelCallOptions["judgedRead"]> = (answer, source) => {
+    const measured = {
+     command: [] as string[], input: [...subject.files.map((file) => file.label), ...subject.documents], sha256: inputDigestOf(cited.map(({ file }) => file)),
+     values: { model: `${source.provider}/${source.model}`, operation: source.operationId }, ran: new Date(options.clock()).toISOString(), tool: "model read", toolVersion: source.model,
+     read: { model: { provider: source.provider, model: source.model }, instructionsDigest: judge.instructionsDigest },
+    };
+    const held = (reason: string) => request.checks.map((check) => ({ check, result: "held" as const, reasons: [reason], measured }));
+    let checks;
+    if (read.classified !== undefined) {
+     const classified = read.classified.classify(answer, subject.input, request.checks);
+     checks = "unavailable" in classified
+      ? held(`inconclusive: ${classified.unavailable}`)
+      : classified.map((verdict) => ({ check: verdict.check, result: verdict.result, reasons: [...verdict.reasons], measured: { ...measured, values: { ...measured.values, ...verdict.values } } }));
+    } else {
+     const verdicts = studioJudgedVerdicts(answer, request.checks, read);
+     checks = verdicts === null
+      ? held("inconclusive: the read did not give a complete answer")
+      : verdicts.map((verdict) => ({ check: verdict.check, result: verdict.result, reasons: [...verdict.reasons], measured }));
+    }
+    if (match !== null) {
+     const identities = new Set(checks.map((check) => check.check));
+     if (checks.length !== request.checks.length || identities.size !== request.checks.length || request.checks.some((check) => !identities.has(check))) {
+      checks = held("inconclusive: the read did not give a complete answer");
+     }
+    }
+    return { usable: studioJudgedChecksUsable(checks, request.checks), checks };
+   };
    const result = await callStudioModel(options.db, address, claim, call, options.model.port, {
     logicalStepId, gateInstrument: authority, keys: options.model.keys, commercial: policy.nonCommercial !== true,
     consent: await prepareStudioConsentFence({ db: options.db }, address, consentScope(subject)),
     ...(options.model.catalog === undefined ? {} : { catalog: options.model.catalog }),
+    ...(match === null ? {} : { judgedRead }),
     clock: options.clock, maxClockSkewMs: skew, callerGuard: verify,
     readInput: async (target, _claim, input) => {
      const stored = await options.media.stat(target, input.digest);
@@ -342,24 +371,7 @@ export function studioMeasurePortOf(options: StudioMeasurePortOptions): StudioMe
      return bytes;
     },
    });
-   const ran = new Date(options.clock()).toISOString();
-   const measured = {
-    command: [] as readonly string[], input: [...subject.files.map((file) => file.label), ...subject.documents], sha256: inputDigestOf(cited.map(({ file }) => file)),
-    values: { model: `${result.provider}/${result.model}`, operation: result.operationId }, ran, tool: "model read", toolVersion: result.model,
-    read: { model: { provider: result.provider, model: result.model }, instructionsDigest: judge.instructionsDigest },
-   };
-   if (read.classified !== undefined) {
-    const classified = read.classified.classify(result.answer, subject.input, request.checks);
-    return "unavailable" in classified
-     ? { checks: request.checks.map((check) => ({ check, result: "held" as const, reasons: [`inconclusive: ${classified.unavailable}`], measured })) }
-     : { checks: classified.map((verdict) => ({ check: verdict.check, result: verdict.result, reasons: [...verdict.reasons], measured: { ...measured, values: { ...measured.values, ...verdict.values } } })) };
-   }
-   const verdicts = studioJudgedVerdicts(result.answer, request.checks, read);
-   return {
-    checks: verdicts === null
-     ? request.checks.map((check) => ({ check, result: "held" as const, reasons: ["inconclusive: the read did not give a complete answer"], measured }))
-     : verdicts.map((verdict) => ({ check: verdict.check, result: verdict.result, reasons: [...verdict.reasons], measured })),
-   };
+   return { checks: (result.judged ?? judgedRead(result.answer, result)).checks };
   } catch (error) {
    return heldRead(error);
   }

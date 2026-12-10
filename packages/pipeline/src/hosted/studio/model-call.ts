@@ -18,6 +18,8 @@ import type { OperationLedgerLayer } from "../operation-ledger.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
 import { canonicalStateJson } from "../state-values.ts";
 import { assertStudioGateInstrumentAuthority, assertStudioGateInstrumentDebit, markStudioShotReadSlotsSettled, studioShotInstrumentStep, StudioCallBudgetExceeded, StudioEditorialBudgetUnconfirmed, type StudioGateInstrumentAuthority } from "./call-budget.ts";
+import { readStudioJudgedRead, studioJudgedReadMatches, studioJudgedReadPath, type StudioJudgedReadRecord, type StudioJudgedReadVerdicts } from "./judged-read-record.ts";
+import { studioShotAcceptedWorkIdentity } from "./shot-acceptance.ts";
 import { admitStudioRequest, capIn, loadStudioAdmissionFacts, studioReadmissionRemaining, StudioAdmissionHeld, StudioCatalogChanged, type StudioReadmissionBound, type StudioStateFence } from "./admission.ts";
 import { selectStudioModelCandidates } from "./model-routing.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
@@ -58,6 +60,7 @@ export interface StudioModelCallRequest {
 export interface StudioModelCallResult {
  readonly answer: Json;
  readonly operationId: string;
+ readonly judged?: StudioJudgedReadVerdicts;
  readonly provider: string;
  readonly model: string;
  readonly settledMicros: number;
@@ -92,6 +95,8 @@ export interface StudioModelCallOptions {
  readonly gateInstrument?: StudioGateInstrumentAuthority;
  /** The consent fence the send is made under: prepared outside any transaction over the lineage the call reads, and checked by the dispatch transaction. */
  readonly consent: StudioConsentFence;
+ /** Derive the gate's verdict before settlement so the paid read can be resumed without another send. */
+ readonly judgedRead?: (answer: Json, source: { readonly operationId: string; readonly provider: string; readonly model: string }) => StudioJudgedReadVerdicts;
  /**
   * The most this action may spend across all its attempts, as approved before the first send. Each attempt is admitted against what the
   * earlier attempts left of it, and the cap read at dispatch is held to the same remainder, so a cap raised after the approval cannot lift it.
@@ -288,18 +293,19 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
    await assertStudioWorkActive(db, address, claim.lease.workEpoch ?? null);
   }
  };
- const assertInstrument = async (reader: Pick<StateTransaction, "get">, operation?: ProviderOperation): Promise<void> => {
-  if (request.operationClass !== "gate-instrument") return;
+ const assertInstrument = async (reader: Pick<StateTransaction, "get">, operation?: ProviderOperation) => {
+  if (request.operationClass !== "gate-instrument") return null;
   if (options.gateInstrument !== undefined && (options.gateInstrument.requestDigest !== studioDigest(request) || options.gateInstrument.stationId !== request.stationId)) {
    throw new StateConflict("the judged model request changed");
   }
   const match = await assertStudioGateInstrumentAuthority(reader, address, actionId, claim.lease, options.gateInstrument);
-  if (match === null) return;
+  if (match === null) return null;
   if (options.callerGuard === undefined) throw new StateConflict("the judged instrument guard is unavailable");
   if (options.logicalStepId !== studioShotInstrumentStep(actionId, match.slot)) throw new StateConflict("the judged model step changed");
   if (operation !== undefined) await assertStudioGateInstrumentDebit(reader, address, match, operation);
+  return match;
  };
- await db.transaction((tx) => assertInstrument(tx));
+ const instrumentMatch = await db.transaction((tx) => assertInstrument(tx));
  await authorize();
  const operationPath = hostedOperationPath(address.accountId, await currentHostedOperationId(db, address.accountId, address.productionId, options.logicalStepId));
  const recovery = new OperationRepository(db, address.accountId, { maxClockSkewMs: skew, clock, authority: recoveryAuthority });
@@ -337,6 +343,19 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
   if (previous.productionId !== address.productionId || previous.parentActionId !== actionId || previous.logicalStepId !== options.logicalStepId ||
    previous.inputBindingDigest !== operationInputDigest({ provider: previous.provider, model: previous.model, request } as unknown as Json)) {
    throw new StateConflict("the model step request changed after its first admission");
+  }
+  if (instrumentMatch !== null && options.judgedRead !== undefined && previous.state === "settled") {
+   const saved = await db.transaction(async (tx) => {
+    const current = await tx.get<ProviderOperation>(operationPath);
+    if (current === null || current.id !== previous!.id || current.state !== "settled") throw new StateConflict("the model step moved");
+    await guard(tx, current);
+    if (options.callerGuard) await options.callerGuard(tx);
+    const match = await assertInstrument(tx, current);
+    return match === null ? null : readStudioJudgedRead(tx, address, current, match.slot);
+   });
+   if (saved === null) throw new StudioModelCallRefused("invalid_answer", previous.id, "the settled read has no usable recorded answer");
+   return { answer: null, judged: { usable: saved.usable, checks: saved.checks }, operationId: previous.id,
+    provider: previous.provider, model: previous.model, settledMicros: previous.accounting?.basis === "metered_list_price" ? previous.accounting.provisionalMicros : previous.actualMicros ?? 0, provisional: true };
   }
   if (previous.state === "reserved" || (previous.state === "dispatching" && previous.dispatchConsumed === false)) {
    try {
@@ -560,7 +579,27 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
     return { basis: "metered_list_price", micros: evidence.ledgerMicros, evidenceDigest: digest };
    },
   };
-  const operations = new OperationRepository(db, address.accountId, { maxClockSkewMs: skew, clock, authority, onSettled: (tx, settled) => markStudioShotReadSlotsSettled(tx, address, settled) });
+  let pendingJudged: { readonly record: StudioJudgedReadRecord; readonly micros: number; readonly evidenceDigest: string } | null = null;
+  const operations = new OperationRepository(db, address.accountId, { maxClockSkewMs: skew, clock, authority, onSettled: async (tx, settled) => {
+   const pending = pendingJudged;
+   const view: ProviderOperation = pending === null ? settled : { ...settled, resultDigest: pending.record.resultDigest,
+    costEvidenceDigest: pending.evidenceDigest, actualMicros: null, accounting: { schema: 1, basis: "metered_list_price", provisionalMicros: pending.micros } };
+   let create = false;
+   if (pending !== null) {
+    const existing = await tx.get<unknown>(studioJudgedReadPath(address, settled.id));
+    if (existing !== null) {
+     let identical = false;
+     try { identical = canonicalStateJson(existing) === canonicalStateJson(pending.record); } catch { /* Malformed records are conflicts too. */ }
+     if (!identical) throw new StateConflict("judged read record changed");
+    }
+    create = existing === null;
+   }
+   const mark = await markStudioShotReadSlotsSettled(tx, address, view, pending?.record);
+   return () => {
+    if (create && pending !== null) tx.create(studioJudgedReadPath(address, settled.id), pending.record);
+    mark();
+   };
+  } });
   const begun = await operations.beginOperation({ productionId: address.productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, logicalStepId: options.logicalStepId, inputBindingDigest: prepared.requestDigest }).catch((error: unknown) => {
    if (error instanceof StudioCallBudgetExceeded || error instanceof StudioEditorialBudgetUnconfirmed) throw new StudioAdmissionHeld("spend_refused", error.message);
    if (error instanceof StateConflict && error.message === "resume release cap exceeded") throw new StudioAdmissionHeld("spend_refused", "the reviewed Resume spending ceiling has no room for this request");
@@ -716,17 +755,38 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
    if (existing !== null && operationInputDigest(existing as unknown as Json) !== operationInputDigest(evidence as unknown as Json)) throw new StateConflict("usage evidence conflict");
    if (existing === null) tx.create(path, evidence as unknown as Json);
   });
-  await operations.recordResultAndAccount(permit, digest, evidence.evidenceDigest, { guard });
   let answer: unknown;
   try { answer = outcome.answer === null ? undefined : JSON.parse(outcome.answer); } catch { answer = undefined; }
-  if (answer === undefined) throw new StudioModelCallRefused("invalid_answer", operation.id, "the answer did not match the requested schema", { kind: "parse" });
-  if (!validate(answer)) {
+  let invalid: StudioModelCallRefused | null = null;
+  if (answer === undefined) invalid = new StudioModelCallRefused("invalid_answer", operation.id, "the answer did not match the requested schema", { kind: "parse" });
+  else if (!validate(answer)) {
    const first = validate.errors?.[0];
    const keyword = first && /^[A-Za-z][A-Za-z0-9_$]{0,63}$/.test(first.keyword) ? first.keyword : "schema";
    const schemaPath = first && /^#[A-Za-z0-9_~./%-]{0,240}$/.test(first.schemaPath) ? first.schemaPath : "#";
-   throw new StudioModelCallRefused("invalid_answer", operation.id, "the answer did not match the requested schema", { kind: "schema", keyword, schemaPath });
+   invalid = new StudioModelCallRefused("invalid_answer", operation.id, "the answer did not match the requested schema", { kind: "schema", keyword, schemaPath });
   }
-  return { answer: answer as Json, operationId: operation.id, provider: prepared.chosen.provider, model: prepared.chosen.model, settledMicros: evidence.ledgerMicros, provisional: true };
+  let judged: StudioJudgedReadVerdicts | undefined;
+  if (invalid === null && options.judgedRead !== undefined) {
+   try {
+    judged = options.judgedRead(answer as Json, { operationId: operation.id, provider: prepared.chosen.provider, model: prepared.chosen.model });
+    if (instrumentMatch !== null) {
+     const record: StudioJudgedReadRecord = { format: "studio-judged-read-v1", accountId: address.accountId, productionId: address.productionId,
+      actionId, operationId: operation.id, slotId: studioShotAcceptedWorkIdentity(instrumentMatch.slot), logicalStepId: options.logicalStepId,
+      dispatchNonce: permit.nonce, resultDigest: digest, ...judged };
+     const view: ProviderOperation = { ...operation, state: "settled", dispatchConsumed: true, dispatchNonce: permit.nonce, resultDigest: digest,
+      actualMicros: null, costEvidenceDigest: evidence.evidenceDigest,
+      accounting: { schema: 1, basis: "metered_list_price", provisionalMicros: evidence.ledgerMicros } };
+     if (studioJudgedReadMatches(record, address, view, instrumentMatch.slot) === null) throw new Error("invalid judged read");
+     pendingJudged = { record, micros: evidence.ledgerMicros, evidenceDigest: evidence.evidenceDigest };
+    }
+   } catch {
+    judged = undefined;
+    invalid = new StudioModelCallRefused("invalid_answer", operation.id, "the read did not give a complete answer");
+   }
+  }
+  await operations.recordResultAndAccount(permit, digest, evidence.evidenceDigest, { guard });
+  if (invalid !== null) throw invalid;
+  return { answer: answer as Json, ...(judged === undefined ? {} : { judged }), operationId: operation.id, provider: prepared.chosen.provider, model: prepared.chosen.model, settledMicros: evidence.ledgerMicros, provisional: true };
  } finally {
   const cleanup = await Promise.allSettled(uploaded.map(async (file) => {
    await file.options.authorize();
