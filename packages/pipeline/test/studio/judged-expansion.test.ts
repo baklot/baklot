@@ -18,6 +18,10 @@ const subject = (revision: number): StudioMediaSubject => ({
 });
 const expand: StudioMediaExpansion = (value, input) => [{ operation: "fixture-read", subject: value, checks: input.checks, judge: input.judge, meter: "gate-instrument" }];
 const entry = { expand, operation: async () => { throw new Error("legacy callback must not execute"); } };
+const groupExpand: StudioMediaExpansion = (value, input) => input.checks.map((check) => ({
+ operation: check, subject: value, checks: [check], judge: input.judge, meter: "gate-instrument",
+}));
+const group = { expand: groupExpand, operation: entry.operation };
 const facts: InterpretationFacts = {
  provider: "openai", model: "fixture-model", apiFamily: "responses",
  rates: { currency: "USD", per: "1M tokens", inputMicros: 1_000_000, cachedInputMicros: null, cacheWriteMicros: null, outputMicros: 2_000_000, validUntil: null, longContextAboveInputTokens: null },
@@ -53,6 +57,102 @@ test("the executor consumes the quoted request expansion and binds exact subject
  const altered = buildStudioJudgedRequest({ instrument: "fixture", station: "shot-plan", measure: plans[0]!, read,
   judgedChecks: ["text", "logo"], refs: [{ ...two.files[0]!.ref!, digest, mediaType: "image/png", durationSeconds: null }] });
  expect(altered.ok).toBe(false);
+});
+
+test("a failed judged read waits for every started sibling before rejecting", async () => {
+ const failure = new Error("first judged read failed");
+ const { promise: sibling, resolve: finishSibling } = Promise.withResolvers<void>();
+ const started: string[] = [];
+ let settled = false;
+ const outcome = executeStudioMediaOperation(group, subject(1), {
+  checks: ["text", "logo"], judge,
+  measure: { async measure(request) {
+   started.push(request.operation);
+   if (request.operation === "text") throw failure;
+   await sibling;
+   return { checks: [] };
+  } },
+ }).then(
+  () => { settled = true; return { status: "fulfilled" as const }; },
+  (reason: unknown) => { settled = true; return { status: "rejected" as const, reason }; },
+ );
+ try {
+  const turn = Promise.withResolvers<void>();
+  setImmediate(turn.resolve);
+  await turn.promise;
+  expect(started).toEqual(["text", "logo"]);
+  expect(settled).toBe(false);
+ } finally {
+  finishSibling();
+ }
+ expect(await outcome).toEqual({ status: "rejected", reason: failure });
+});
+
+test("a synchronous read failure waits for a previously started sibling", async () => {
+ const failure = new Error("read threw synchronously");
+ const slow = Promise.withResolvers<void>();
+ let settled = false;
+ const outcome = executeStudioMediaOperation(group, subject(1), {
+  checks: ["text", "logo"], judge,
+  measure: { measure(request) {
+   if (request.operation === "logo") throw failure;
+   return slow.promise.then(() => ({ checks: [] }));
+  } },
+ }).then(
+  () => { settled = true; return null; },
+  (reason: unknown) => { settled = true; return reason; },
+ );
+ try {
+  const turn = Promise.withResolvers<void>();
+  setImmediate(turn.resolve);
+  await turn.promise;
+  expect(settled).toBe(false);
+ } finally {
+  slow.resolve();
+ }
+ expect(await outcome).toBe(failure);
+});
+
+test("a judged group reports the first rejection by settlement time", async () => {
+ const firstFailure = new Error("second request rejected first");
+ const laterFailure = new Error("first request rejected later");
+ const slow = Promise.withResolvers<void>();
+ const outcome = executeStudioMediaOperation(group, subject(1), {
+  checks: ["text", "logo"], judge,
+  measure: { async measure(request) {
+   if (request.operation === "logo") throw firstFailure;
+   await slow.promise;
+   throw laterFailure;
+  } },
+ }).then(() => null, (reason: unknown) => reason);
+ const turn = Promise.withResolvers<void>();
+ setImmediate(turn.resolve);
+ await turn.promise;
+ slow.resolve();
+ expect(await outcome).toBe(firstFailure);
+});
+
+test("a judged group combines checks in request order and preserves unavailable results", async () => {
+ const measured = { command: [], input: [], sha256: digest, values: {}, ran: "2026-12-01T00:00:00Z", tool: "fixture", toolVersion: "1", read: null };
+ const checks = [
+  { check: "text", result: "pass" as const, reasons: [], measured },
+  { check: "logo", result: "fail" as const, reasons: ["visible"], measured },
+ ];
+ const slow = Promise.withResolvers<void>();
+ const outcome = executeStudioMediaOperation(group, subject(1), {
+  checks: ["text", "logo"], judge,
+  measure: { async measure(request) {
+   if (request.operation === "text") await slow.promise;
+   return { checks: [checks[request.operation === "text" ? 0 : 1]!] };
+  } },
+ });
+ slow.resolve();
+ expect(await outcome).toEqual({ checks });
+ const unavailable = await executeStudioMediaOperation(group, subject(1), {
+  checks: ["text", "logo"], judge,
+  measure: { async measure(request) { return { unavailable: `${request.operation} unavailable` }; } },
+ });
+ expect(unavailable).toEqual({ unavailable: "text unavailable" });
 });
 
 test("legacy callbacks do not acquire a speculative expansion", () => {

@@ -196,10 +196,20 @@ export async function executeStudioMediaOperation(
 ): Promise<StudioMeasured> {
  const requests = expandStudioMediaOperation(entry, subject, { checks: run.checks, judge: run.judge });
  if (requests === null) return entry.operation(subject, run);
- const results = await Promise.all(requests.map((request) => run.measure.measure({ ...request, ...(run.scope === undefined ? {} : { scope: run.scope }) })));
- const unavailable = results.find((result): result is { readonly unavailable: string } => "unavailable" in result);
- if (unavailable !== undefined) return unavailable;
- return { checks: results.flatMap((result) => "checks" in result ? result.checks : []) };
+ let failed = false;
+ let firstRejection: unknown;
+ const results = await Promise.allSettled(requests.map(async (request) => {
+  try {
+   return await run.measure.measure({ ...request, ...(run.scope === undefined ? {} : { scope: run.scope }) });
+  } catch (reason) {
+   if (!failed) { failed = true; firstRejection = reason; }
+   throw reason;
+  }
+ }));
+ if (failed) throw firstRejection;
+ const unavailable = results.find((result) => result.status === "fulfilled" && "unavailable" in result.value);
+ if (unavailable?.status === "fulfilled") return unavailable.value;
+ return { checks: results.flatMap((result) => result.status === "fulfilled" && "checks" in result.value ? result.value.checks : []) };
 }
 
 export type StudioBuiltJudgedRequest =
