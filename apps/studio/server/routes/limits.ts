@@ -53,7 +53,7 @@ export function limitsRoutes(sessionOf: PasskeySessionOf): StudioRouteModule {
    path: "/account/limits/options",
    handle: async (ctx) => {
     const session = await ownerSession(ctx, sessionOf, true);
-    const prepared = await limitsRefusals(() => prepareLimits(ctx.deps, personOf(session.accountId), ctx.readJson(), sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))));
+    const prepared = await limitsRefusals(() => prepareLimits(ctx.deps, personOf(session.accountId), ctx.readJson(), session.ownerBinding ?? sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))));
     ctx.json(200, { challengeId: prepared.challengeId, webAuthnChallenge: limitsWebAuthnChallenge(prepared), expiresAt: prepared.challenge.expiresAt });
    },
   },
@@ -62,7 +62,7 @@ export function limitsRoutes(sessionOf: PasskeySessionOf): StudioRouteModule {
    path: "/account/limits",
    handle: async (ctx) => {
     const session = await ownerSession(ctx, sessionOf, true);
-    const record = await limitsRefusals(() => recordLimits(ctx.deps, relyingPartyOf(ctx.deps.config), personOf(session.accountId), ctx.readJson(), sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))));
+    const record = await limitsRefusals(() => recordLimits(ctx.deps, relyingPartyOf(ctx.deps.config), personOf(session.accountId), ctx.readJson(), session.ownerBinding ?? sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config))));
     ctx.json(200, { kind: record.kind, at: record.at, after: record.after });
    },
   },

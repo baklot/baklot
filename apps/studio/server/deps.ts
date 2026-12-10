@@ -40,6 +40,8 @@ export interface StudioServerDeps {
   readonly db: StateDatabase;
   /** The canonical name of that store (studioDatabaseIdentity). The hold attestation is bound to it. Absent in a bare test deps. */
   readonly databaseIdentity?: string;
+  /** The verified Firestore database UID for auth artifacts, distinct from the hold's project/name identity. */
+  readonly databaseUid?: string;
   /** In-memory test simulation only; never evidence of a deployed writer cutover. */
   readonly testOnlySimulatedHoldWriterCutover?: NonNullable<StudioRuntime["testOnlySimulatedHoldWriterCutover"]>;
   /** The operator's Ed25519 public key (SPKI PEM) a hold attestation must be signed with. Without it no attestation is accepted. */

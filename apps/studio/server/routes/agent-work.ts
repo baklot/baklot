@@ -1,6 +1,6 @@
 import { studioAgentExecutorChoiceSchema, type StudioAgentExecutorChoice } from "../../../../packages/core/src/studio/agent-executor.ts";
 import { creativeStationSchema, type CreativeStation } from "../../../../packages/core/src/studio/common.ts";
-import { StateConflict } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { StateConflict, type StateTransaction } from "../../../../packages/pipeline/src/hosted/production-state.ts";
 import { requestAgentWorkDispatch } from "../../../../packages/pipeline/src/hosted/studio/agent-dispatch.ts";
 import { readAgentExecutor, setAgentExecutor } from "../../../../packages/pipeline/src/hosted/studio/agent-executor.ts";
 import { readAgentWorkIndex, readStageAgentState } from "../../../../packages/pipeline/src/hosted/studio/agent-records.ts";
@@ -18,7 +18,7 @@ import { studioProductionOf, StudioViewRefused, type StudioViewRefusalCode } fro
 import { HttpError, type StudioContext, type StudioRoute, type StudioRouteModule } from "../http.ts";
 import { listAgentGrants } from "../oauth.ts";
 import { hasStudioPasskey } from "../passkeys.ts";
-import { requireSignedInWrite } from "../session.ts";
+import { readOwnerSessionFrom, requireSignedInWrite } from "../session.ts";
 
 const EXECUTOR_PATH = "/account/agents/executor";
 const MAKE_AGAIN_PATH = "/api/studio/productions/:id/stages/:stageId/work/again";
@@ -65,7 +65,10 @@ export function agentWorkRoutes(rt: StudioRuntime): StudioRouteModule {
         const session = await requireSignedInWrite(ctx);
         const body = executorBodyOf(ctx);
         const person: StudioPerson = { kind: "person", accountId: session.accountId };
-        const saved = await executorChanged(() => setAgentExecutor(rt, { accountId: session.accountId }, { person, ...body }));
+        const authorize = async (tx: StateTransaction) => {
+          if (!await readOwnerSessionFrom(ctx.deps, tx, session)) throw new HttpError(403, "not_an_owner");
+        };
+        const saved = await executorChanged(() => setAgentExecutor(rt, { accountId: session.accountId }, { person, ...body, authorize }));
         await Promise.all(saved.candidates.map(({ productionId, epoch }) => requestAgentWorkDispatch(rt, { accountId: session.accountId, productionId }, epoch, saved.revision)));
         ctx.json(200, { revision: saved.revision });
       },

@@ -9,7 +9,7 @@ import {
 import type { StudioAgentExecutorChoice } from "../../../../core/src/studio/agent-executor.ts";
 import { creativeStationSchema, type CreativeStation } from "../../../../core/src/studio/common.ts";
 import { encodeFirestoreDocument } from "../firestore-codec.ts";
-import { hostedAccountKey, hostedProductionPath, type Production } from "../production-state.ts";
+import { hostedAccountKey, hostedProductionPath, type Production, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
 import { studioDigest, type StudioRuntime } from "./contract.ts";
 import type { StudioAddress, StudioReader } from "./controller-core.ts";
@@ -101,7 +101,7 @@ export function agentWorkOpenHasRoom(open: StudioAgentWorkOpen, item: StudioAgen
 }
 
 /** Close a terminal or deleted production's work in bounded, resumable transactions. */
-export async function closeProductionAgentWork(rt: StudioRuntime, address: StudioAddress, options: { readonly maxBatches?: number; readonly expectedEpoch?: string | null } = {}): Promise<{ readonly closed: number; readonly remaining: number; readonly active: boolean }> {
+export async function closeProductionAgentWork(rt: StudioRuntime, address: StudioAddress, options: { readonly maxBatches?: number; readonly expectedEpoch?: string | null; readonly authority?: (tx: StateTransaction) => Promise<void> } = {}): Promise<{ readonly closed: number; readonly remaining: number; readonly active: boolean }> {
   if (options.maxBatches !== undefined && (!Number.isSafeInteger(options.maxBatches) || options.maxBatches < 1)) throw new StateValueIntegrityError("invalid cleanup batch limit");
   const initialFence = await readStudioWorkFence(rt.db, address);
   const epoch = options.expectedEpoch === undefined ? initialFence.epoch : options.expectedEpoch;
@@ -109,6 +109,7 @@ export async function closeProductionAgentWork(rt: StudioRuntime, address: Studi
   let closed = 0;
   for (let batch = 0; options.maxBatches === undefined || batch < options.maxBatches; batch++) {
     const result = await rt.db.transaction(async (tx) => {
+      if (options.authority !== undefined) await options.authority(tx);
       const [production, index, open, fence] = await Promise.all([
         tx.get<Production>(hostedProductionPath(address.accountId, address.productionId)),
         readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), readStudioWorkFence(tx, address),

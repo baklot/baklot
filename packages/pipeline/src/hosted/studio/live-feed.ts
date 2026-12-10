@@ -5,6 +5,7 @@ import {
   type StudioLiveEvent, type StudioLiveHead, type StudioLiveKind, type StudioLivePositions, type StudioLiveWireEvent, type StudioPresence,
 } from "../../../../core/src/studio/live.ts";
 import { hostedProductionPath, type StateDatabase, type StateTransaction } from "../production-state.ts";
+import { inheritStrictAdmission } from "./admission-reader.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import type { CreativeStation as StageId } from "../../../../core/src/studio/common.ts";
 import { STUDIO_LIVE_WRAPPED, studioLiveInner } from "./live-inner.ts";
@@ -127,6 +128,7 @@ export const STUDIO_LIVE_FAMILIES: Readonly<Record<string, StudioLiveFamily>> = 
   ...family("owner", "work", "The shot-list acceptance holds the owner's confirmed quote and pending work, which member views do not expose.", ["shotAcceptances"]),
   ...family("none", "work", "The feed's own record of what changed.", ["live"]),
   ...family("none", "work", "An index of open agent work, written in the same transaction as the work records it lists, which name their stages.", ["agentWorkIndex"]),
+  ...family("none", "work", "History entries and their event indexes are created with the controller head, whose write tells every stage.", ["history", "historyEventIds"]),
   ...family("none", "work", "The act journal and the scheduling records no page reads; `studioWork/resumeHold`, which a page shows as paused, is everyone's.", ["studioWork"]),
   ...family("none", "work", "A recovery marker retains a stale result digest; the completed action updates the production.", ["stalePictureResults"]),
   ...family("none", "work", "A call-to-acceptance index is written with the stage call and owner acceptance, which notify their audiences.", ["shotAcceptanceCalls"]),
@@ -134,7 +136,7 @@ export const STUDIO_LIVE_FAMILIES: Readonly<Record<string, StudioLiveFamily>> = 
   ...family("owner", "team", "Invitations are the owner's to send and to read; a member's page shows none.", ["invitations", "invitationIndex"]),
   ...family("owner", "work", "Final checks can report a production refusal whose details are intended for the owner.", ["editorialStatus"]),
   ...family("owner", "work", "Delivery work reports mastering and package progress and failures to the owner.", ["deliveryWork"]),
-  ...family("owner", "work", "Delivery destinations, links and export history are owner-scoped records.", ["history", "delivery", "deliveryLinks", "destinations"]),
+  ...family("owner", "work", "Delivery destinations, links and exports are owner-scoped records.", ["delivery", "deliveryLinks", "destinations"]),
   ...family("owner", "work", MEMBERLESS, [
     "accounting", "assetFees", "assetMakes", "libraryFiles", "changeRequests", "changeAnswers", "changeSends", "proposals",
     "sharedProposals", "sharedProposalDecisions", "sharedProposalIndex", "sharedRecompiles", "assetNotes", "assetNoteAnswers",
@@ -486,7 +488,7 @@ export function withStudioLiveFeed(db: StateDatabase, options: StudioLiveClock):
       const attempt = async (tx: StateTransaction): Promise<T> => {
         // The store may run the body again; only the attempt that commits is kept.
         touched = new Map();
-        return body(recording(tx, touched));
+        return body(inheritStrictAdmission(tx, recording(tx, touched)));
       };
       Object.defineProperty(attempt, "name", { value: body.name, configurable: true });
       const result = await db.transaction(attempt);
@@ -501,5 +503,5 @@ export function withStudioLiveFeed(db: StateDatabase, options: StudioLiveClock):
     },
   };
   STUDIO_LIVE_WRAPPED.add(wrapped);
-  return wrapped;
+  return inheritStrictAdmission(db, wrapped);
 }

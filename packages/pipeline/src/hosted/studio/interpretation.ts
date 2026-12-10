@@ -179,6 +179,7 @@ interface InterpretInput {
  readonly ceilingMicros?: number;
  readonly sendClaimId?: string;
  readonly workEpoch?: string | null;
+ readonly authorize?: (tx: StateTransaction) => Promise<void>;
 }
 
 type BoundInterpretInput = InterpretInput & { readonly workEpoch: string | null };
@@ -338,6 +339,7 @@ async function countOf(
  await authorize();
  const call = resolved.text.prepare(model, wire);
  const guard = async (tx: StateTransaction) => {
+  if (input.authorize !== undefined) await input.authorize(tx);
   await verifySendClaim(tx, input);
   await verifyQuotedTarget(tx, input);
   const [production, pointer, currentCredential] = await Promise.all([
@@ -519,6 +521,7 @@ async function verifyQuotedTarget(tx: Pick<StateTransaction, "get">, input: Inte
 function authorityOf(resolved: Resolved, ctx: Ctx, priced: Priced): OperationAuthority {
  const { accountId } = ctx.address;
  async function verify(tx: StateTransaction): Promise<void> {
+  if (ctx.frame.input.authorize !== undefined) await ctx.frame.input.authorize(tx);
   await verifySendClaim(tx, ctx.frame.input);
   await verifyQuotedTarget(tx, ctx.frame.input);
   const record = await tx.get<{ schema: number; state: string; revision: number }>(`providerCredentials/${hostedCredentialDocumentId(accountId, priced.model.provider)}`);
@@ -847,6 +850,7 @@ async function interpretChange(resolved: Resolved, incoming: InterpretInput, mod
 
  const expectedRevision = production.revision;
  const authorizeUnchanged = async (): Promise<void> => {
+  if (input.authorize !== undefined) await db.transaction(input.authorize);
   await verifySendClaim(db, input);
   await verifyQuotedTarget(db, input);
   const now = await studioProduction(db, address);
@@ -880,6 +884,7 @@ async function interpretChange(resolved: Resolved, incoming: InterpretInput, mod
   expectedRevision,
   expectedWorkEpoch: input.workEpoch,
   guard: async (tx) => {
+   if (input.authorize !== undefined) await input.authorize(tx);
    await verifySendClaim(tx, input);
    await markStudioOpenWork(tx, address, resolved.clock());
   },
@@ -910,6 +915,7 @@ async function interpretChange(resolved: Resolved, incoming: InterpretInput, mod
  }
  // The action's operation index exists before its first admission, as the generation path creates it (operation-state.ts).
  await db.transaction(async (tx) => {
+  if (input.authorize !== undefined) await input.authorize(tx);
   await verifySendClaim(tx, input);
   const action = await tx.get<Action>(hostedActionPath(accountId, actionId));
   assertStudioLease(action, lease, productionId, resolved.clock(), resolved.maxClockSkewMs);

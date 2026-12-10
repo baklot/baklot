@@ -988,8 +988,9 @@ export interface StudioInterpretationInput {
   readonly sendClaimId?: string;
   /** Epoch captured when the request started; explicit null is a never-held production. */
   readonly workEpoch?: string | null;
+  /** Request-only browser authority, checked before admitting a new external send. */
+  readonly authorize?: (tx: StateTransaction) => Promise<void>;
 }
-
 
 /** An interpretation returns a typed proposal or a hold. A hold may follow a paid attempt of the same request and carries its operation ids. The front door validates `proposal`. */
 export type StudioInterpretation =
@@ -1072,6 +1073,8 @@ export interface StudioRuntime {
   workDispatcher?: StudioWorkDispatcher | undefined;
   /** The read-only readiness the agent availability lines read. Required: the process supplies the port it uses, and nothing falls back. */
   agentReadiness: StudioAgentReadinessPort;
+  /** Strict listeners resolve this through the same admission check as agent bearer access. */
+  connectedWorkAgent?: (accountId: string) => Promise<string | null>;
   agentReviewSource?: StudioAgentReviewSourcePort;
   media?: StudioMediaRuntime;
   measure?: StudioMeasurePort;

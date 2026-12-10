@@ -2,7 +2,7 @@ import type { IncomingHttpHeaders } from "node:http";
 import type { AuthInfo } from "@modelcontextprotocol/sdk/server/auth/types.js";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
-import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
+import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { MCP_BODY_LIMIT, type StudioContext, type StudioRouteModule } from "./http.ts";
 import type { StudioAgentPrincipal, StudioAgentWorkPort } from "./agent-work-port.ts";
@@ -10,7 +10,7 @@ import { MCP_WORK_TOOLS } from "./mcp-work-tools.ts";
 import { MCP_SHARED_TOOLS } from "./mcp-shared.ts";
 import { MCP_CHECKS_TOOLS } from "./checks-mcp.ts";
 import type { StudioChecksRuntime } from "./checks-store.ts";
-import { AGENT_SCOPE, assertAgentAccessCurrent, verifyAccessToken, type AgentAccess, type AgentProofGate } from "./oauth.ts";
+import { AGENT_SCOPE, AgentAccessLost, assertAgentAccessCurrent, verifyAccessToken, type AgentAccess, type AgentProofGate } from "./oauth.ts";
 
 const PROTOCOL_SERVER = { name: "backlot-studio", version: "1.0.0" } as const;
 
@@ -105,7 +105,16 @@ function agentServer(port: StudioAgentWorkPort, runtime: StudioRuntime, agent: A
       return MCP_CHECKS_TOOLS.call(runtime.db, checks.store.sources, sharedAgent, name, args ?? {});
     }
     if (MCP_SHARED_TOOLS.tools.some((tool) => tool.name === name)) return MCP_SHARED_TOOLS.call(runtime, sharedAgent, name, args ?? {});
-    const called = await MCP_WORK_TOOLS.call(port, principal, name, args ?? {});
+    let called: CallToolResult;
+    try {
+      // These checks protect dispatch and its response. Individual work writes still need their own transactional fence.
+      await runtime.db.transaction(sharedAgent.fence);
+      called = await MCP_WORK_TOOLS.call(port, principal, name, args ?? {}, sharedAgent.fence);
+      await runtime.db.transaction(sharedAgent.fence);
+    } catch (error) {
+      if (!(error instanceof AgentAccessLost)) throw error;
+      return { isError: true, content: [{ type: "text", text: JSON.stringify({ error: "invalid_token" }) }] };
+    }
     // The work list also names the open work on shared assets: the person's own requests to the assistant for a version, a note or a send back.
     if (name !== "studio_work_list" || called.isError === true) return called;
     const text = called.content[0];

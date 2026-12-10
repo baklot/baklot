@@ -1,11 +1,16 @@
 import { randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { studioInvitationAdmitsFrom } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
+import { requiresStrictAdmission } from "../../../packages/pipeline/src/hosted/studio/admission-reader.ts";
+import type { StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { studioOwnerTermFrom, studioPersonGeneration } from "../../../packages/pipeline/src/hosted/studio/person-admission-state.ts";
+import { authDatabaseUidMatches } from "./auth-database-uid.ts";
 import type { StudioMail, StudioServerDeps } from "./deps.ts";
 import { createResendSender, ResendRefusal } from "./mail.ts";
 import { accountPath, digestOf, mintAccountId, normalizeEmail, proofAddress, proofIdentityReserved, readIdentity, type StudioAccountRecord, writeIdentity } from "./identity.ts";
 import { openSession, personAdmitted, sessionExpiryFor } from "./session.ts";
 import { registrationKeyOf } from "./oauth.ts";
 import { signInMail } from "./sign-in-mail.ts";
+import { enqueueSignIn } from "./sign-in-outbox.ts";
 
 /** cld's rules, email-auth.ts:1-40 (L69). */
 export const CODE_TTL_MS = 10 * 60 * 1000;
@@ -15,7 +20,7 @@ export const MAX_SENDS_PER_ADDRESS_PER_HOUR = 5;
 export const MAX_SENDS_PER_CLIENT = 10;
 export const MAX_VERIFY_PER_CLIENT = 15;
 export const CLIENT_WINDOW_MS = 15 * 60 * 1000;
-const HOUR_MS = 60 * 60 * 1000;
+export const HOUR_MS = 60 * 60 * 1000;
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const CODE = /^[0-9]{8}$/;
 const DUMMY_SALT = "0".repeat(32);
@@ -26,12 +31,35 @@ export interface StudioEmailCodeRecord {
   readonly hash: string;
   readonly expiresAt: number;
   readonly attempts: number;
+  readonly databaseUid?: string;
+  readonly admission?: StudioCodeAdmission;
   readonly consumedAt?: number;
+}
+
+export type StudioCodeAdmission =
+  | { readonly kind: "person"; readonly accountId: string; readonly generation: number }
+  | { readonly kind: "unclaimed_owner"; readonly ownerTerm: number };
+
+/** The admission that authorizes issuance, read in the same transaction as the code. */
+export async function codeAdmissionFrom(deps: StudioServerDeps, tx: Pick<StateTransaction, "get">, email: string): Promise<StudioCodeAdmission | null> {
+  const accountId = await readIdentity(tx, email);
+  const account = accountId === null ? null : await tx.get<StudioAccountRecord>(accountPath(accountId));
+  if (!await personAdmitted(deps, tx, { email, accountId, account })) return null;
+  if (accountId !== null) return { kind: "person", accountId, generation: studioPersonGeneration(account) };
+  const ownerTerm = await studioOwnerTermFrom(tx, email);
+  return ownerTerm === null ? null : { kind: "unclaimed_owner", ownerTerm };
+}
+
+export function sameCodeAdmission(stored: StudioCodeAdmission | undefined, current: StudioCodeAdmission | null): boolean {
+  if (stored === undefined || current === null || stored === null || typeof stored !== "object") return false;
+  if (stored.kind === "person" && current.kind === "person") return stored.accountId === current.accountId && stored.generation === current.generation;
+  return stored.kind === "unclaimed_owner" && current.kind === "unclaimed_owner" && stored.ownerTerm === current.ownerTerm;
 }
 
 export type CodeRequestOutcome =
   | { readonly kind: "sent" }
   | { readonly kind: "invalid_email" }
+  | { readonly kind: "unavailable" }
   | { readonly kind: "rate_limited"; readonly retryAfterSeconds: number };
 
 /**
@@ -194,12 +222,15 @@ function logLine(event: string, fields: Readonly<Record<string, string>>): void 
 async function issueCode(deps: StudioServerDeps, mail: StudioMail, email: string, now: number, invited: boolean): Promise<void> {
   const code = generateCode();
   const salt = randomBytes(16).toString("hex");
-  const record: StudioEmailCodeRecord = { salt, hash: codeHash(salt, email, code), expiresAt: now + CODE_TTL_MS, attempts: 0 };
+  const record: StudioEmailCodeRecord = { salt, hash: codeHash(salt, email, code), expiresAt: now + CODE_TTL_MS, attempts: 0,
+    ...(deps.databaseUid === undefined ? {} : { databaseUid: deps.databaseUid }) };
   const issued = await deps.db.transaction(async (tx) => {
     // SR1-PROOF-HUMAN-LOGIN: an identity that names a marked account is reserved whether or not the switch is on, so no code
     // is issued for it after the switch is turned off. The caller answers as it does for every address that gets no code.
     if (await proofIdentityReserved(tx, email)) return false;
-    if (invited && !(await studioInvitationAdmitsFrom(tx, email))) return false;
+    if (deps.databaseUid !== undefined || requiresStrictAdmission(tx)) {
+      if (await studioOwnerTermFrom(tx, email) === null && !(await studioInvitationAdmitsFrom(tx, email))) return false;
+    } else if (invited && !(await studioInvitationAdmitsFrom(tx, email))) return false;
     tx.set<StudioEmailCodeRecord>(codePath(email), record);
     return true;
   });
@@ -218,6 +249,7 @@ export async function requestSignInCode(deps: StudioServerDeps, rawEmail: string
   const email = normalizeEmail(rawEmail);
   if (!EMAIL.test(email)) return { kind: "invalid_email" };
   const now = deps.clock.now();
+  if (deps.databaseUid !== undefined) return enqueueSignIn(deps, email, client, now);
   const limits = limitsFor(deps);
   const clientWait = takeWindow(limits.sendsByClient, clientKey(client), MAX_SENDS_PER_CLIENT, CLIENT_WINDOW_MS, now);
   if (clientWait !== null) return { kind: "rate_limited", retryAfterSeconds: clientWait };
@@ -265,13 +297,13 @@ export async function verifySignInCode(deps: StudioServerDeps, rawEmail: string,
   }
   return deps.db.transaction(async (tx): Promise<VerifyOutcome> => {
     const record = await tx.get<StudioEmailCodeRecord>(codePath(email));
-    const existing = await readIdentity(tx, email);
-    const account = existing === null ? null : await tx.get<StudioAccountRecord>(accountPath(existing));
+    const attemptNow = deps.clock.now();
 
-    const usable = record !== null && record.consumedAt === undefined && record.attempts < MAX_ATTEMPTS && now < record.expiresAt;
+    const usable = record !== null && record.consumedAt === undefined && record.attempts < MAX_ATTEMPTS && attemptNow < record.expiresAt
+      && authDatabaseUidMatches(deps.databaseUid, record.databaseUid);
     if (record === null || !usable) {
       // One record write, as a wrong code makes, so a missing record and a listed one take the same store path (SR1-SERVER-006).
-      const next = record ?? decoyRecord(now);
+      const next = record ?? decoyRecord(attemptNow);
       tx.set<StudioEmailCodeRecord>(codePath(email), { ...next, attempts: next.attempts + 1 });
       dummyCompare(email, code);
       return { kind: "refused" };
@@ -280,6 +312,8 @@ export async function verifySignInCode(deps: StudioServerDeps, rawEmail: string,
       tx.set<StudioEmailCodeRecord>(codePath(email), { ...record, attempts: record.attempts + 1 });
       return { kind: "refused" };
     }
+    const existing = await readIdentity(tx, email);
+    const account = existing === null ? null : await tx.get<StudioAccountRecord>(accountPath(existing));
     // SR1-PROOF-HUMAN-LOGIN and admission: the one predicate a session and a passkey sign-in apply (session.ts personAdmitted): the
     // proof identity and address are reserved, the identity round trip holds, and the address is on the owner list or has a live
     // invitation for this account. A right code that fails it opens no session, however early it was issued.
@@ -287,10 +321,22 @@ export async function verifySignInCode(deps: StudioServerDeps, rawEmail: string,
       tx.set<StudioEmailCodeRecord>(codePath(email), { ...record, attempts: record.attempts + 1 });
       return { kind: "refused" };
     }
-    tx.set<StudioEmailCodeRecord>(codePath(email), { ...record, consumedAt: now });
+    const strict = deps.databaseUid !== undefined || requiresStrictAdmission(tx);
+    const admissionGeneration = strict ? (existing === null ? 1 : studioPersonGeneration(account)) : undefined;
+    if (strict) {
+      const current: StudioCodeAdmission | null = existing === null
+        ? await studioOwnerTermFrom(tx, email).then((ownerTerm) => ownerTerm === null ? null : { kind: "unclaimed_owner", ownerTerm })
+        : { kind: "person", accountId: existing, generation: admissionGeneration! };
+      if (!sameCodeAdmission(record.admission, current)) return { kind: "refused" };
+    }
+    const commitNow = deps.clock.now();
+    if (commitNow >= record.expiresAt) return { kind: "refused" };
+    tx.set<StudioEmailCodeRecord>(codePath(email), { ...record, consumedAt: commitNow });
     const accountId = existing ?? mintAccountId();
-    if (existing === null) writeIdentity(tx, email, accountId, now);
-    const token = openSession(tx, { accountId, email, origin: "email_code", now, fresh: true });
-    return { kind: "signed_in", accountId, token, expiresAt: sessionExpiryFor("email_code", now) };
+    if (existing === null) writeIdentity(tx, email, accountId, commitNow, 0, undefined, strict);
+    const token = openSession(tx, { accountId, email, origin: "email_code", now: commitNow, fresh: true,
+      ...(deps.databaseUid === undefined ? {} : { databaseUid: deps.databaseUid }),
+      ...(admissionGeneration === undefined ? {} : { admissionGeneration }) });
+    return { kind: "signed_in", accountId, token, expiresAt: sessionExpiryFor("email_code", commitNow) };
   });
 }

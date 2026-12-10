@@ -18,6 +18,7 @@ import type { StateDatabase } from "../../../packages/pipeline/src/hosted/produc
 import { studioDatabaseIdentity } from "../../../packages/pipeline/src/hosted/studio/hold-writer-cutover.ts";
 import { loadStudioStageRegistry } from "../../../packages/pipeline/src/hosted/studio/stage-registry.ts";
 import { createStudioApp } from "./app.ts";
+import { STUDIO_AUTH_ACTIVATION_PATH, validateAuthActivation } from "./auth-database-uid.ts";
 import type { StudioAppComposition } from "./composition.ts";
 import { readDeployedConfig } from "./config.ts";
 import type { StudioClock, StudioMail, StudioProviderIo, StudioSecretReader, StudioServerDeps, VendorFetch } from "./deps.ts";
@@ -36,6 +37,8 @@ const VAULT_MASTER_BYTES = 32;
 export interface DeployedInjection {
   /** Opens the one store every studio record lives in (L68). */
   readonly openDatabase: (projectId: string, databaseId: string) => StateDatabase;
+  /** Reads the actual Firestore database UID, not its reusable project/name. */
+  readonly readDatabaseUid?: (projectId: string, databaseId: string) => Promise<string>;
   readonly secrets: StudioSecretReader;
   readonly clock?: StudioClock;
   /** The fetch vendor clients and the Resend sender use. Deployed it is the platform fetch. */
@@ -73,6 +76,12 @@ export async function startDeployedStudio(env: Readonly<Record<string, string | 
   loadStudioStageRegistry();
   // The client bundle is checked before any secret is read or store is opened. STUDIO_BUNDLE_DIR names it in the image.
   const bundle = await loadStudioBundle(env.STUDIO_BUNDLE_DIR ?? STUDIO_DIST_DIR);
+  if (environment.databaseUid !== undefined) {
+    if (injected.readDatabaseUid === undefined
+      || await injected.readDatabaseUid(environment.gcpProject, environment.firestoreDatabase) !== environment.databaseUid) {
+      throw new Error("STUDIO_FIRESTORE_DATABASE_UID does not match the configured Firestore database");
+    }
+  }
   const vaultMaster = await injected.secrets.access(environment.vaultMasterSecret);
   if (vaultMaster.byteLength !== VAULT_MASTER_BYTES) throw new Error("the STUDIO_VAULT_MASTER_SECRET payload must be 32 bytes");
   let mail: StudioMail | undefined;
@@ -81,10 +90,13 @@ export async function startDeployedStudio(env: Readonly<Record<string, string | 
     if (apiKey === "") throw new Error("the STUDIO_RESEND_KEY_SECRET payload is empty");
     mail = { from: environment.mail.from, apiKey };
   }
+  const database = injected.openDatabase(environment.gcpProject, environment.firestoreDatabase);
+  validateAuthActivation(await database.get<unknown>(STUDIO_AUTH_ACTIVATION_PATH), environment.databaseUid);
   const baseDeps: StudioServerDeps = {
     config: environment.config,
-    db: injected.openDatabase(environment.gcpProject, environment.firestoreDatabase),
+    db: database,
     databaseIdentity: studioDatabaseIdentity(environment.gcpProject, environment.firestoreDatabase),
+    ...(environment.databaseUid === undefined ? {} : { databaseUid: environment.databaseUid }),
     ...(environment.holdAttestationPublicKey === undefined ? {} : { holdAttestationPublicKey: environment.holdAttestationPublicKey }),
     ...(environment.holdWriterInventory === undefined ? {} : { holdWriterInventory: environment.holdWriterInventory }),
     ...(environment.holdAttestationSecretName === undefined ? {} : { holdAttestationSecretName: environment.holdAttestationSecretName }),
@@ -177,6 +189,18 @@ function openFirestoreDatabase(projectId: string, databaseId: string): StateData
   return new FirestoreStateDatabase(new Firestore({ projectId, databaseId }));
 }
 
+/** The Admin API identifies the actual database even when its name is reused after a restore. */
+function firestoreDatabaseUidReader(): NonNullable<DeployedInjection["readDatabaseUid"]> {
+  const auth = new GoogleAuth({ scopes: ["https://www.googleapis.com/auth/datastore"] });
+  return async (projectId, databaseId) => {
+    const client = await auth.getClient();
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}`;
+    const response = await client.request<{ readonly uid?: unknown }>({ url });
+    if (typeof response.data.uid !== "string") throw new Error("Firestore did not return a database UID");
+    return response.data.uid;
+  };
+}
+
 /** Reads one bounded page without scanning later account documents. */
 export async function readStudioAccountsPage(firestore: Pick<Firestore, "collection">, after: string | null, limit: number): Promise<readonly string[]> {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200 ||
@@ -211,7 +235,8 @@ function secretManagerReader(): StudioSecretReader {
 
 /** The deployed entry: the GCP clients, then the listener on 0.0.0.0 (L101). */
 export async function main(env: Readonly<Record<string, string | undefined>> = process.env): Promise<void> {
-  const studio = await startDeployedStudio(env, { openDatabase: openFirestoreDatabase, secrets: secretManagerReader(), studioAccountsPage: studioAccountsReader() });
+  const studio = await startDeployedStudio(env, { openDatabase: openFirestoreDatabase, readDatabaseUid: firestoreDatabaseUidReader(),
+    secrets: secretManagerReader(), studioAccountsPage: studioAccountsReader() });
   if (studio.deps.mail === undefined) console.log("studio mail off: STUDIO_MAIL_FROM is not set");
   console.log(`studio listening on ${studio.address}:${studio.port} at revision ${studio.deps.config.sourceRevision}`);
 }

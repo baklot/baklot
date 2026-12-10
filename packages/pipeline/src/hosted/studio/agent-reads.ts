@@ -166,10 +166,12 @@ export async function completeAgentRead(rt: StudioRuntime, address: StudioAddres
       actor,
       ...(!unknownMedia && standings.length > 0 && standings.every((standing) => "decides" in standing && standing.decides) ? {} : { decides: false as const }),
     };
-    await finishStudioGateAction(fencedAgentResultDatabase(rt.db, address, input.lease.workEpoch ?? null), address, { lease: gate.lease, expectedRevision: production.revision, outcome }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), maxClockSkewMs: rt.maxClockSkewMs, within, preservePlanOnFinish: retained });
+    await finishStudioGateAction(fencedAgentResultDatabase(rt.db, address, input.lease.workEpoch ?? null, input.authority), address, { lease: gate.lease, expectedRevision: production.revision, outcome }, { ...(rt.clock === undefined ? {} : { clock: rt.clock }), maxClockSkewMs: rt.maxClockSkewMs, within, preservePlanOnFinish: retained });
   }
   if (journalToken === undefined) throw new StateConflict("agent completion journal missing");
-  try { await deliverStudioJournalAct(rt, address, journalToken, input.lease.workEpoch ?? null); }
+  if (input.authority !== undefined) await rt.db.transaction(input.authority);
+  const continuation = input.authority === undefined ? rt : { ...rt, db: fencedAgentResultDatabase(rt.db, address, input.lease.workEpoch ?? null, input.authority) };
+  try { await deliverStudioJournalAct(continuation, address, journalToken, input.lease.workEpoch ?? null); }
   catch (error) { console.error("Agent read continuation failed", error instanceof Error ? error.name : typeof error); }
   return read;
 }
@@ -182,9 +184,10 @@ export async function completeStudioAgentOutput(
   output: StudioAgentOutput,
   leases: { readonly runner?: StudioAgentRunnerLease; readonly work: StudioAgentWorkLease },
   ports?: StudioAgentWorkPorts,
+  authority?: (tx: StateTransaction) => Promise<void>,
 ): Promise<void> {
   if (output.workId !== claimed.workId) throw new StateConflict("output names different work");
-  const input: StudioAgentCompletionInput = { output, lease: leases.work, ...(leases.runner === undefined ? {} : { runner: leases.runner }), ...(ports === undefined ? {} : { ports }) };
+  const input: StudioAgentCompletionInput = { output, lease: leases.work, ...(leases.runner === undefined ? {} : { runner: leases.runner }), ...(ports === undefined ? {} : { ports }), ...(authority === undefined ? {} : { authority }) };
   if (output.kind === "read") await completeAgentRead(rt, address, input);
   else await completeAgentCandidate(rt, address, input);
 }

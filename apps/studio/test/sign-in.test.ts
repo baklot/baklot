@@ -12,6 +12,7 @@ import {
   messagesTo,
   OTHER_LISTED,
   PROOF,
+  ReadHookDb,
   requestCode,
   sessionSetCookie,
   startHarness,
@@ -91,6 +92,28 @@ describe("sign-in codes", () => {
     const expired = await verifyCode(h, LISTED, code);
     expect(expired.status).toBe(listedWrong.status);
     expect(expired.body).toBe(listedWrong.body);
+  });
+
+  test("a wrong code does not read identity or admission; the correct code still signs in", async () => {
+    const db = new ReadHookDb();
+    const h = await harness({ accounts: [LISTED], db });
+    await requestCode(h, LISTED);
+    const code = latestCode(h);
+    const reads: string[] = [];
+    db.afterRead = (path) => { reads.push(path); };
+    const wrong = code === "00000000" ? "11111111" : "00000000";
+    const refused = await verifyCode(h, LISTED, wrong);
+    expect(refused.status).toBe(400);
+    expect(sessionSetCookie(refused)).toBeUndefined();
+    expect(reads.some((path) => path.startsWith("studioIdentities/") || path.startsWith("studioAccounts/")
+      || path.startsWith("studioInvitees/") || path.startsWith("studioAdmission/"))).toBe(false);
+    expect(h.store.writes().some((write) => write.path.startsWith("studioSessions/"))).toBe(false);
+
+    reads.length = 0;
+    const accepted = await verifyCode(h, LISTED, code);
+    expect(accepted.status).toBe(200);
+    expect(sessionSetCookie(accepted)).toBeDefined();
+    expect(reads.some((path) => path.startsWith("studioIdentities/"))).toBe(true);
   });
 
   test("three wrong codes burn the code, so the right one is refused after them", async () => {

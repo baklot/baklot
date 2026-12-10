@@ -408,11 +408,12 @@ export class ProductionRepository {
  }
 
  /** A claim ID is unique to one dispatch attempt and can be retried safely. */
- async claim(productionId: string, actionId: string, expectedRevision: number, owner: string, claimId: string, leaseMs: number, expectedWorkEpoch?: string | null): Promise<Lease | null> {
+ async claim(productionId: string, actionId: string, expectedRevision: number, owner: string, claimId: string, leaseMs: number, expectedWorkEpoch?: string | null, authority?: (tx: StateTransaction) => Promise<void>): Promise<Lease | null> {
   nonempty(owner, "owner"); nonempty(claimId, "claim id");
   if (!Number.isSafeInteger(leaseMs) || leaseMs <= this.skew * 2) throw new Error("invalid lease duration");
   const pp = productionPath(this.accountKey, productionId), ap = actionPath(this.accountKey, actionId);
   return this.db.transaction(async (tx) => {
+   if (authority !== undefined) await authority(tx);
    const production = await tx.get<Production>(pp);
    const action = await tx.get<Action>(ap);
    revision(production, expectedRevision);
@@ -460,9 +461,10 @@ export class ProductionRepository {
 
  /** Paid work may already have reached its provider. Suspending it preserves
   * the liability and requires reconciliation; it never returns to pending. */
- async release(productionId: string, expectedRevision: number, lease: Lease): Promise<Action> {
+ async release(productionId: string, expectedRevision: number, lease: Lease, authority?: (tx: StateTransaction) => Promise<void>): Promise<Action> {
   const pp = productionPath(this.accountKey, productionId), ap = actionPath(this.accountKey, lease.actionId);
   return this.db.transaction(async (tx) => {
+   if (authority !== undefined) await authority(tx);
    const production = await tx.get<Production>(pp);
    const action = await tx.get<Action>(ap);
    revision(production, expectedRevision);

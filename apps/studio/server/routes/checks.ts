@@ -67,7 +67,7 @@ export function checksRoutes(sessionOf: PasskeySessionOf = ctx => browserSession
   if (checks === undefined) throw new HttpError(404, "not_found");
   const actor: StudioPerson = { kind: "person", accountId: session.accountId };
   if (!await ctx.deps.db.transaction(tx => checks.store.sources.allowed(actor, tx))) throw new HttpError(404, "not_found");
-  return { checks, actor };
+  return { checks, actor, session };
  }
  async function viewOptions(ctx: StudioContext) {
   const { checks, actor } = await access(ctx, false);
@@ -164,13 +164,13 @@ export function checksRoutes(sessionOf: PasskeySessionOf = ctx => browserSession
    ctx.json(200, { callId: call.callId });
   }) },
   { method: "POST", path: "/api/studio/checks/budget/options", bearerRefusalStatus: 401, handle: ctx => refusals(async () => {
-   const { actor } = await access(ctx, true);
-   const prepared = await prepareChecksBudget(ctx.deps, actor, ctx.readJson(), sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config)));
+   const { actor, session } = await access(ctx, true);
+   const prepared = await prepareChecksBudget(ctx.deps, actor, ctx.readJson(), session.ownerBinding ?? sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config)));
    ctx.json(200, { challengeId: prepared.challengeId, webAuthnChallenge: checksBudgetWebAuthnChallenge(prepared), expiresAt: prepared.challenge.expiresAt });
   }) },
   { method: "POST", path: "/api/studio/checks/budget", bearerRefusalStatus: 401, handle: ctx => refusals(async () => {
-   const { actor } = await access(ctx, true);
-   const record = await recordChecksBudget(ctx.deps, relyingPartyOf(ctx.deps.config), actor, ctx.readJson(), sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config)));
+   const { actor, session } = await access(ctx, true);
+   const record = await recordChecksBudget(ctx.deps, relyingPartyOf(ctx.deps.config), actor, ctx.readJson(), session.ownerBinding ?? sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config)));
    ctx.json(200, { kind: record.kind, at: record.at, after: record.after });
   }) },
  ];

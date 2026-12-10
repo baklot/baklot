@@ -11,8 +11,6 @@ import { validateCurrentDeliveryManifest } from "../../../../../core/src/studio/
 import { validateCaptions } from "../../../../../core/src/studio/documents/captions.ts";
 import { validateBrief } from "../../../../../core/src/studio/documents/brief.ts";
 import { deserializeOtio, serializeOtio } from "../../../../../assembly/src/otio/convert.ts";
-import { verifyTimelineArchive } from "../../../../../assembly/src/otio/archive.ts";
-import { createProgramTimelineArchive } from "../../../../../assembly/src/program/archive.ts";
 import { hostedActionPath, hostedProductionPath, ProductionRepository, StateConflict, type Action, type Json, type Production, type StateTransaction } from "../../production-state.ts";
 import { readStudioArtifact, writeStudioArtifact, type StudioArtifactRead } from "../artifact-store.ts";
 import { loadHistory } from "../../state-history.ts";
@@ -40,6 +38,12 @@ import { cutModelOfVersion } from "../editorial/cut-model.ts";
 import { buildStudioHandoffTimeline } from "./handoff.ts";
 import { studioHandoffFilename } from "./sidecars.ts";
 import { readLatestStudioDeliveryWork, studioDeliveryFencedDatabase, StudioDeliveryClaimLost, StudioDeliveryFailure, StudioDeliverySuperseded, type StudioDeliveryLease } from "./work.ts";
+
+/** Loads the archive verifier only when a handoff must be checked. */
+async function verifyHandoffArchive(path: string) {
+  const { verifyTimelineArchive } = await import("../../../../../assembly/src/otio/archive.ts");
+  return verifyTimelineArchive(path);
+}
 
 const ref = (a: StudioArtifactSnapshot): ArtifactRef => ({ artifactId: a.artifactId, revision: a.revision, digest: a.digest });
 const stages = ["cut", "continuity", "sound-edit", "cut-review", "picture", "mix", "titles-captions", "qc"] as const satisfies readonly CreativeStation[];
@@ -132,7 +136,7 @@ export async function studioPackageStart(rt: StudioRuntime, address: StudioAddre
   return { inputDigest: inputs.digest };
 }
 
-export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAddress, record: DeliveryWork, lease: StudioDeliveryLease, ports: PackageLockPorts & { readonly verifyArchive?: typeof verifyTimelineArchive } = {}): Promise<PackageOutputs> {
+export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAddress, record: DeliveryWork, lease: StudioDeliveryLease, ports: PackageLockPorts & { readonly verifyArchive?: typeof verifyHandoffArchive } = {}): Promise<PackageOutputs> {
   const input = await packageInputs(rt, address);
   if (!input || input.digest !== record.inputDigest) throw new StudioDeliverySuperseded();
   await lease.assertHeld();
@@ -180,7 +184,7 @@ export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAdd
       }
       const [archive, content] = saved;
       if (!archive || archive.bytes !== published.handoff.byteCount || !content) throw new StudioDeliveryFailure("store_failed", "the published handoff is unavailable");
-      const verified = await (ports.verifyArchive ?? verifyTimelineArchive)(archive.path);
+      const verified = await (ports.verifyArchive ?? verifyHandoffArchive)(archive.path);
       if (!verified.valid || verified.archiveDigest !== published.handoff.digest || verified.contentDigest !== published.handoff.contentDigest || verified.mediaCount !== 1) {
         throw new StudioDeliveryFailure("handoff_invalid", verified.errors.join("; ") || "the published handoff is invalid");
       }
@@ -254,11 +258,15 @@ export async function runStudioPackageWork(rt: StudioRuntime, address: StudioAdd
       const name = studioHandoffFilename(brief.value.title, (current?.revision.revision ?? 0) + 1);
       dir = await mkdtemp(join(tmpdir(), "studio-handoff-"));
       const path = join(dir, name);
-      try { await createProgramTimelineArchive({ timeline: text, timelineDigest: contentDigest, media: [{ digest: source.digest, path: source.path }], output: path }); }
+      try {
+        // Archive creation stays off the delivery module's startup path.
+        const { createProgramTimelineArchive } = await import("../../../../../assembly/src/program/archive.ts");
+        await createProgramTimelineArchive({ timeline: text, timelineDigest: contentDigest, media: [{ digest: source.digest, path: source.path }], output: path });
+      }
       catch (error) { throw new StudioDeliveryFailure("handoff_invalid", error instanceof Error ? error.message : String(error)); }
       const size = (await stat(path)).size;
       if (size > 2 * 1024 * 1024 * 1024) throw new StudioDeliveryFailure("handoff_too_large", "the handoff exceeds 2 GiB");
-      const verified = await (ports.verifyArchive ?? verifyTimelineArchive)(path);
+      const verified = await (ports.verifyArchive ?? verifyHandoffArchive)(path);
       if (!verified.valid || verified.mediaCount !== 1) throw new StudioDeliveryFailure("handoff_invalid", verified.errors.join("; ") || "the archive must contain one media file");
       await lease.assertHeld();
       let archive: StoredArtifact;

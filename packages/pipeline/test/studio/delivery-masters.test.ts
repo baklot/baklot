@@ -88,6 +88,11 @@ describe("master output guards", () => {
   test("rejects wrong output loudness", () => { rejected({ ...outcome, output: { ...outcome.output, loudness: { ...outcome.output.loudness, integratedLufs: -20 } } }, "loudness"); });
   test("rejects a frame count change", () => { rejected({ ...outcome, output: { ...outcome.output, facts: { ...output, frames: 99 } } }, "frames_differ"); });
   test("rejects a master whose playable sound is shorter than the program's", () => { rejected({ ...outcome, output: { ...outcome.output, facts: { ...output, sampleCount: 100000 } } }, "frames_differ"); });
+  test("rejects a single missing or extra playable sound sample", () => {
+    for (const sampleCount of [source.sampleCount - 1, source.sampleCount + 1]) {
+      rejected({ ...outcome, output: { ...outcome.output, facts: { ...output, sampleCount } } }, "frames_differ");
+    }
+  });
   test("rejects a master or a program whose playable sound was not measured", () => {
     rejected({ ...outcome, output: { ...outcome.output, facts: { ...output, sampleCount: null } } }, "source_unreadable");
     rejected({ ...outcome, probe: { ...source, sampleCount: null } }, "source_unreadable");
@@ -100,6 +105,10 @@ describe("master output guards", () => {
     expect(masterSoundLengthDifference({ sampleCount: null, sampleRate: 48000 }, { sampleCount: 1, sampleRate: 48000, container: "wav" })).toBeNull();
   });
   test("rejects a different output format", () => { rejected({ ...outcome, output: { ...outcome.output, facts: { ...output, container: "wav" } } }, "format_differs"); });
+  test("rejects a master with the other channel count", () => {
+    rejected({ ...outcome, output: { ...outcome.output, facts: { ...output, channels: 1 } } }, "format_differs");
+    rejected(outcome, "format_differs", { ...spec, audio: { ...spec.audio, channels: 1 } });
+  });
   test("rejects a gain the worker did not compute from the measured loudness", () => { rejected({ ...outcome, gainDb: 1 }, "loudness"); });
 });
 

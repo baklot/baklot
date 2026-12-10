@@ -10,10 +10,13 @@ import type { ArtifactStore } from "../../../packages/core/src/ports.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import type { StudioRuntime } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { studioLiveInner, withStudioLiveFeed } from "../../../packages/pipeline/src/hosted/studio/live-feed.ts";
+import { strictAdmissionDatabase } from "../../../packages/pipeline/src/hosted/studio/admission-reader.ts";
+import { studioRecordingsThrough } from "../../../packages/pipeline/src/hosted/studio/audio/recording-gate.ts";
 import { attachLocalAtlasProof, localAtlasProofPolicy, type StudioServerDeps } from "./deps.ts";
 import { studioRouteHoldOf } from "./route-holds.ts";
 import { STUDIO_MAX_CLOCK_SKEW_MS } from "./clock.ts";
 import { attachLocalReleaseScope, localReleaseScopeOf } from "./local-release.ts";
+import { listEffectiveAgentGrants } from "./oauth.ts";
 import type { StudioAppComposition } from "./composition.ts";
 import { CONTENT_SECURITY_POLICY, compileRoutes, createContext, dispatchRequest, logRequestFailure, matchRoute, sendJson, type CompiledRoute, type StudioRouteModule } from "./http.ts";
 import { authRoutes } from "./routes/auth.ts";
@@ -119,6 +122,10 @@ export function studioRuntimeOf(deps: StudioServerDeps): StudioRuntime {
   };
   const runtime: StudioRuntime = {
     ...studioWorkerRuntimeOf(deps),
+    ...(deps.databaseUid === undefined ? {} : {
+      connectedWorkAgent: async (accountId: string) =>
+        (await listEffectiveAgentGrants(deps, accountId)).find((grant) => grant.effectiveStatus === "connected" && grant.scope === "studio:work")?.clientName ?? null,
+    }),
     ...(studioLiveInner(deps.db) instanceof MemoryStateDatabase && deps.testOnlySimulatedHoldWriterCutover !== undefined
       ? { testOnlySimulatedHoldWriterCutover: deps.testOnlySimulatedHoldWriterCutover } : {}),
     ...(deps.databaseIdentity === undefined ? {} : {
@@ -162,7 +169,8 @@ export type StudioRequestListener = ((req: IncomingMessage, res: ServerResponse)
  */
 export function createStudioRequestListener(deps: StudioServerDeps, extraModules: readonly StudioRouteModule[] = [], shellModules: readonly StudioRouteModule[] = []): StudioRequestListener {
   // Every write the server makes to a production leaves an entry in its live feed (L-K 4.2).
-  const live = withStudioLiveFeed(deps.db, { clock: () => deps.clock.now() });
+  const authorityDb = deps.databaseUid === undefined ? deps.db : studioRecordingsThrough(strictAdmissionDatabase(deps.db), deps.db);
+  const live = withStudioLiveFeed(authorityDb, { clock: () => deps.clock.now() });
   const served: StudioServerDeps = { ...deps, db: live };
   const releaseScope = localReleaseScopeOf(deps);
   if (releaseScope !== undefined) attachLocalReleaseScope(served, releaseScope);

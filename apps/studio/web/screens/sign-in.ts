@@ -129,6 +129,7 @@ export function door(...children: Child[]): HTMLElement {
 function requestRefusal(error: unknown): string {
   if (error instanceof ApiError) {
     if (error.code === "invalid_email") return "Enter an email address, such as name@example.com.";
+    if (error.code === "sign_in_unavailable") return "Sign-in is temporarily unavailable. Try again.";
     if (error.code === "rate_limited") return `Too many requests. Try again in ${waitText(retryAfter(error))}.`;
   }
   return "The studio could not be reached. Try again.";

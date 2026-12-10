@@ -3,7 +3,9 @@ import { normalizedEmailSchema, opaqueAccountIdSchema, productionIdSchema } from
 import { invitationSchema, type StudioInvitation, type StudioInvitedRole } from "../../../../core/src/studio/invitation.ts";
 import { validateStudioPolicySnapshot, type StudioPolicySnapshot } from "../../../../core/src/studio/policy.ts";
 import { hostedProductionPath, StateConflict, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
-import { canonicalStateJson } from "../state-values.ts";
+import { bufferedTransaction, canonicalStateJson } from "../state-values.ts";
+import { requiresStrictAdmission, strictAdmissionDatabase } from "./admission-reader.ts";
+import { nextStudioOwnerRoster, nextStudioPersonGeneration, parseStudioOwnerRoster, STUDIO_OWNER_ROSTER_PATH, studioOwnerTermFrom, studioPersonGeneration, studioPersonIdentityPath, type StudioOwnerRoster } from "./person-admission-state.ts";
 import {
   StudioAccessRefused, studioAccessFrom, studioInvitationPath, studioInvitationWithdrawalPath,
   studioMemberEntries, studioMemberIndexPath, type StudioMemberEntry
@@ -308,6 +310,72 @@ function subjectHistory(snapshot: InvitationSnapshot, email: string): string {
     .map((invitation) => [invitation.id, invitation.withdrawn]));
 }
 
+/** Compare admission in the same transaction as an invitation mutation, including ambiguous production matches. */
+function prepareInvitationAdmission(email: string, accountId: string) {
+  return async (reader: StateTransaction): Promise<(staged: StateTransaction) => Promise<void>> => {
+    const account = await reader.get<Record<string, unknown>>(`studioAccounts/${accountId}`);
+    if (account === null || account.format !== "studio-account-v1" || account.email !== email || account.proof !== undefined) {
+      throw new StudioInvitationRefused("not_found");
+    }
+    const generation = studioPersonGeneration(account);
+    const admitted = async (source: StateTransaction) =>
+      await studioOwnerTermFrom(source, email) !== null || await studioInvitationAdmitsFrom(source, email, accountId);
+    const before = await admitted(reader);
+    return async (staged) => {
+      const next = nextStudioPersonGeneration(generation, before, await admitted(staged));
+      if (next !== generation) staged.set(`studioAccounts/${accountId}`, { ...account, admissionGeneration: next });
+    };
+  };
+}
+
+/** Archive and Restore may change admission for every live invitee, including by introducing an ambiguous match. */
+export async function prepareStudioProductionAdmissions(reader: StateTransaction, address: StudioAddress): Promise<((staged: StateTransaction) => Promise<void>) & { readonly maxWrites: number }> {
+  const subjects = new Map<string, string>();
+  for (const invitation of await readStudioInvitationRecords(reader, address)) {
+    if (invitation.withdrawn) continue;
+    const previous = subjects.get(invitation.accountId);
+    if (previous !== undefined && previous !== invitation.email) throw new StudioInvitationRefused("not_found");
+    subjects.set(invitation.accountId, invitation.email);
+  }
+  const finishers: Array<(staged: StateTransaction) => Promise<void>> = [];
+  for (const [accountId, email] of subjects) finishers.push(await prepareInvitationAdmission(email, accountId)(reader));
+  return Object.assign(async (staged: StateTransaction) => {
+    for (const finish of finishers) await finish(staged);
+  }, { maxWrites: finishers.length });
+}
+
+/** The reviewed owner list and every resulting loss of person admission commit together. */
+export async function changeStudioOwnerRoster(db: StateDatabase, input: { readonly expectedRevision: number; readonly owners: readonly string[] }): Promise<StudioOwnerRoster> {
+  return strictAdmissionDatabase(db).transaction(async (raw) => {
+    const staged = bufferedTransaction(raw);
+    const tx = staged.tx;
+    const before = parseStudioOwnerRoster(await tx.get(STUDIO_OWNER_ROSTER_PATH));
+    if (before.revision !== input.expectedRevision) throw new StateConflict("studio owner roster changed");
+    const next = nextStudioOwnerRoster(before, input.owners);
+    if (next.revision === before.revision) return before;
+    const active = new Set(next.owners.filter((owner) => owner.active).map((owner) => owner.email));
+    tx.set(STUDIO_OWNER_ROSTER_PATH, next);
+    for (const owner of before.owners) {
+      if (!owner.active || active.has(owner.email)) continue;
+      const identity = await tx.get<Record<string, unknown>>(studioPersonIdentityPath(owner.email));
+      if (identity === null) continue;
+      if (identity.format !== "studio-identity-v1" || identity.email !== owner.email || !opaqueAccountIdSchema.safeParse(identity.accountId).success) {
+        throw new StudioInvitationRefused("not_found");
+      }
+      const accountId = identity.accountId as string;
+      const account = await tx.get<Record<string, unknown>>(`studioAccounts/${accountId}`);
+      if (account === null || account.format !== "studio-account-v1" || account.email !== owner.email) throw new StudioInvitationRefused("not_found");
+      if (account.proof !== undefined) continue;
+      const generation = studioPersonGeneration(account);
+      if (!await studioInvitationAdmitsFrom(tx, owner.email, accountId)) {
+        tx.set(`studioAccounts/${accountId}`, { ...account, admissionGeneration: nextStudioPersonGeneration(generation, true, false) });
+      }
+    }
+    staged.flush(raw);
+    return next;
+  });
+}
+
 function invitationClock(rt: Pick<StudioRuntime, "clock">): { readonly now: number; readonly at: string } {
   const now = (rt.clock ?? Date.now)();
   if (!Number.isSafeInteger(now) || now < 0 || !Number.isFinite(new Date(now).getTime())) throw new Error("invalid server clock");
@@ -318,7 +386,8 @@ function invitationClock(rt: Pick<StudioRuntime, "clock">): { readonly now: numb
 export async function inviteToStudioProduction(rt: Pick<StudioRuntime, "db" | "clock">, address: StudioAddress,
   input: {
     readonly owner: StudioPerson; readonly email: string; readonly role: StudioInvitedRole;
-    readonly mintAccount: (email: string) => Promise<string>
+    readonly mintAccount: (email: string) => Promise<string>;
+    readonly authorize?: (tx: StateTransaction) => Promise<void>;
   }): Promise<StudioInvitation> {
   const email = typeof input.email === "string" ? input.email.trim().toLowerCase() : "";
   if (!normalizedEmailSchema.safeParse(email).success) throw new StudioInvitationRefused("invalid_email");
@@ -342,7 +411,9 @@ export async function inviteToStudioProduction(rt: Pick<StudioRuntime, "db" | "c
   const reads = [...snapshot.values.keys(), invitationPath, studioInvitationWithdrawalPath(address, plan.invitation.id)];
   try {
     const result = await amendStudioMemberships(rt.db, {
+      ...(input.authorize === undefined ? {} : { authorize: input.authorize }),
       address, expectedVersion: snapshot.policy.version, actor: input.owner, memberships: plan.memberships, reads,
+      ...(requiresStrictAdmission(rt.db) ? { prepareAdmission: prepareInvitationAdmission(email, accountId) } : {}),
       writes: (tx, current) => {
         assertSnapshotUnchanged(snapshot.values, current);
         const again = invitationSnapshot(current, address, email, accountId);
@@ -378,7 +449,7 @@ export async function inviteToStudioProduction(rt: Pick<StudioRuntime, "db" | "c
 
 /** The withdrawal and the exact grant it issued are revoked in the same membership transaction. */
 export async function withdrawStudioInvitation(rt: Pick<StudioRuntime, "db" | "clock">, address: StudioAddress,
-  input: { readonly by: StudioPerson; readonly invitationId: string }): Promise<void> {
+  input: { readonly by: StudioPerson; readonly invitationId: string; readonly authorize?: (tx: StateTransaction) => Promise<void> }): Promise<void> {
   let path: string;
   try { path = studioInvitationPath(address, input.invitationId); } catch { throw new StudioInvitationRefused("not_found"); }
   const raw = await rt.db.get<unknown>(path);
@@ -396,7 +467,9 @@ export async function withdrawStudioInvitation(rt: Pick<StudioRuntime, "db" | "c
   try {
     const result = await amendStudioMemberships(rt.db, {
       address, expectedVersion: snapshot.policy.version, actor: input.by, memberships: plan.memberships,
+      ...(input.authorize === undefined ? {} : { authorize: input.authorize }),
       reads: [...snapshot.values.keys()],
+      ...(requiresStrictAdmission(rt.db) ? { prepareAdmission: prepareInvitationAdmission(parsed.data.email, parsed.data.accountId) } : {}),
       writes: (tx, current) => {
         assertSnapshotUnchanged(snapshot.values, current);
         const again = invitationSnapshot(current, address, parsed.data.email, parsed.data.accountId);

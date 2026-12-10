@@ -17,7 +17,7 @@ import {
   SIGN_IN_PATH,
   tokenRequest,
 } from "../oauth.ts";
-import { browserSessionOf, requireSignedInWrite, type BrowserSession, type LiveSession } from "../session.ts";
+import { browserSessionOf, requireSignedInWrite, sessionCookieName, sessionTokenOf, type BrowserSession, type LiveSession } from "../session.ts";
 import { digestOf } from "../identity.ts";
 import { refuseBearer } from "./browser-act.ts";
 import { clientOf } from "./auth.ts";
@@ -103,7 +103,9 @@ export const oauthRoutes: StudioRouteModule = [
           redirect(ctx, `${origin}${SIGN_IN_PATH}?next=${encodeURIComponent(ctx.url.pathname + ctx.url.search)}`);
           return;
         }
-        const requestId = await openAuthorizationRequest(ctx.deps, target, params, session.accountId);
+        const token = session.operatorIssued ? sessionTokenOf(ctx.headers, sessionCookieName(ctx.deps.config)) : undefined;
+        if (session.operatorIssued && token === undefined) throw new HttpError(401, "unauthenticated");
+        const requestId = await openAuthorizationRequest(ctx.deps, target, params, session.accountId, token === undefined ? undefined : digestOf(token));
         redirect(ctx, `${origin}${CONSENT_PATH}?request=${encodeURIComponent(requestId)}`);
       });
     },
@@ -126,7 +128,7 @@ export const oauthRoutes: StudioRouteModule = [
         // S-02: connecting an agent hands out access that outlives this session, so it needs a fresh sign-in. Nothing was read or written yet. Denying needs none.
         if (decision === "allow" && !session.fresh && !session.operatorIssued) throw new HttpError(403, "fresh_sign_in_required");
         // SR1-PROOF-OAUTH: consent given from an operator session binds the code, and the grant it becomes, to that session.
-        const location = await decideConsent(ctx.deps, ctx.params["requestId"] ?? "", session.accountId, decision, session.operatorIssued ? digestOf(session.token) : undefined);
+        const location = await decideConsent(ctx.deps, ctx.params["requestId"] ?? "", session.accountId, decision, session.operatorIssued ? digestOf(session.token) : undefined, session);
         ctx.json(200, { redirect: location });
       });
     },

@@ -60,6 +60,7 @@ export interface StudioAgentGrant {
  readonly createdAt: number;
  /** When the grant was revoked, as epoch milliseconds, or null while it is connected. */
  readonly revokedAt: number | null;
+ readonly effectiveStatus?: "connected" | "reconnect_required" | "revoked";
 }
 
 /** What a view that shows an intent gate reads beyond the store: the gate release the bindings read and the account's grants. */
@@ -79,7 +80,7 @@ export interface StudioAgentView {
  /** The grant date in the reader's time zone. */
  readonly granted: string;
  readonly scope: "studio:work" | "studio:assess";
- readonly status: "connected" | "revoked";
+ readonly status: "connected" | "reconnect_required" | "revoked";
  /** The revoke control's request, or null when the grant is already revoked. */
  readonly revoke: { readonly method: "POST"; readonly path: string } | null;
 }
@@ -335,7 +336,7 @@ export function studioAgentsViewOf(grants: readonly StudioAgentGrant[], input: S
     grantedAt,
     granted: studioDayMonth(grantedAt, input.timeZone),
     scope: grant.scope,
-    status: connected ? "connected" : "revoked",
+    status: grant.effectiveStatus ?? (connected ? "connected" : "revoked"),
     revoke: connected ? { method: "POST", path: `/account/agents/${encodeURIComponent(grant.grantId)}/revoke` } : null,
    };
   }),

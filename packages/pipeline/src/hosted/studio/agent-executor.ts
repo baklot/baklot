@@ -4,7 +4,7 @@ import {
 } from "../../../../core/src/studio/agent-executor.ts";
 import { studioAgentWorkIndexSchema, studioAgentWorkOpenSchema, studioAgentWorkRecordSchema, type StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 import { principalSchema } from "../../../../core/src/studio/common.ts";
-import { hostedProductionPath, StateConflict, type Production } from "../production-state.ts";
+import { hostedProductionPath, StateConflict, type Production, type StateTransaction } from "../production-state.ts";
 import { assertStateMutationBudget, StateValueIntegrityError } from "../state-values.ts";
 import type { StudioPerson, StudioRuntime } from "./contract.ts";
 import type { StudioAddress, StudioReader } from "./controller-core.ts";
@@ -131,6 +131,7 @@ export async function setAgentExecutor(rt: StudioRuntime, address: Pick<StudioAd
   readonly person: StudioPerson;
   readonly executor: StudioAgentExecutorChoice;
   readonly expectedRevision: number;
+  readonly authorize?: (tx: StateTransaction) => Promise<void>;
 }): Promise<{ readonly revision: number; readonly candidates: readonly { readonly productionId: string; readonly epoch: string | null }[] }> {
   const { accountId } = address;
   const person = principalSchema.safeParse(input.person);
@@ -152,6 +153,7 @@ export async function setAgentExecutor(rt: StudioRuntime, address: Pick<StudioAd
       const fence = fences[i];
       return fence?.state === "active" ? [{ productionId, epoch: fence.epoch }] : [];
     });
+    if (input.authorize !== undefined) await input.authorize(tx);
     if (next !== null) {
       assertStateMutationBudget([next]);
       tx.set(agentExecutorPath(accountId), next);

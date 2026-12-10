@@ -44,6 +44,12 @@ export function cloudRunEditorialJobs(input: {
     },
   };
 }
+/** Observes a local render's entire job, including its continuation, without changing launch admission. */
+export type LocalEditorialJobObserver = (
+  target: Parameters<StudioEditorialRuntime["jobs"]["start"]>[0],
+  completion: Promise<void>,
+) => void;
+
 
 /**
  * Runs the render in this process on the local stack through `runStudioEditorialJob`, the entry the deployed job runs, with the
@@ -52,14 +58,14 @@ export function cloudRunEditorialJobs(input: {
  * deployed. The start does not wait for the render. `afterFinished` is the wake: it runs once the render has finished, so the stage that asked
  * for it can record the result (the animatic does).
  */
-export function localEditorialJobs(depsOf: () => StudioServerDeps, afterFinished?: (target: { readonly accountId: string; readonly productionId: string; readonly renderId: string }) => Promise<void>): StudioEditorialRuntime["jobs"] {
+export function localEditorialJobs(depsOf: () => StudioServerDeps, afterFinished?: (target: { readonly accountId: string; readonly productionId: string; readonly renderId: string }) => Promise<void>, observe?: LocalEditorialJobObserver): StudioEditorialRuntime["jobs"] {
   return {
     async start(target) {
       // A stack that is closing takes no new render: what is running is waited for, and nothing starts behind it.
       if (!localJobsOpen(depsOf())) return false;
       // One scope holds every run and the wake: a deployed run is a new process with no scope, while here each run would otherwise
       // inherit the scope of the request that started it, which has closed by the time a second run starts.
-      trackLocalJob(depsOf(), withArtifactScope({ untilMs: Date.now() + EDITORIAL_JOB_TIMEOUT_SECONDS * 1000 * (1 + EDITORIAL_JOB_MAX_RETRIES) }, async () => {
+      const completion = withArtifactScope({ untilMs: Date.now() + EDITORIAL_JOB_TIMEOUT_SECONDS * 1000 * (1 + EDITORIAL_JOB_MAX_RETRIES) }, async () => {
         for (let attempt = 0; attempt <= EDITORIAL_JOB_MAX_RETRIES; attempt++) {
           const deps = depsOf();
           const code = await runStudioEditorialJob(
@@ -72,7 +78,10 @@ export function localEditorialJobs(depsOf: () => StudioServerDeps, afterFinished
             return;
           }
         }
-      }).catch((error: unknown) => { console.error("Editorial render failed", error); }));
+        throw new Error(`Editorial render ${target.renderId} exhausted its attempts`);
+      });
+      observe?.(target, completion);
+      trackLocalJob(depsOf(), completion.catch((error: unknown) => { console.error("Editorial render failed", error); }));
       return true;
     },
   };

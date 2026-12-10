@@ -22,7 +22,7 @@ export function signInMail(code: string): { subject: string; text: string; html:
   if (code.length !== 8 || !/^[0-9]{8}$/.test(code)) throw new Error("Sign-in code must contain eight digits");
   return {
     subject: SIGN_IN_SUBJECT,
-    text: `Your Baklot Studio sign-in code is: ${code}\n\nThis code expires in 10 minutes. If you did not ask for it, you can ignore this email.\n`,
+    text: `Your Baklot Studio sign-in code is: ${code}\n\nThis code expires 10 minutes after it is issued. If you did not ask for it, you can ignore this email.\n`,
     html: `<!doctype html>
 <html lang="en" xmlns="http://www.w3.org/1999/xhtml" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office">
 <head>
@@ -92,7 +92,7 @@ img { border: 0; outline: none; text-decoration: none; -ms-interpolation-mode: b
 </td>
 </tr>
 <tr>
-<td class="bk-pad bk-ink-2" style="padding:24px 28px 0;font-family:'Atkinson Hyperlegible Next',-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:16px;line-height:25px;color:#3b3d42;">This code expires in 10 minutes. If you did not ask for it, you can ignore this email.</td>
+<td class="bk-pad bk-ink-2" style="padding:24px 28px 0;font-family:'Atkinson Hyperlegible Next',-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:16px;line-height:25px;color:#3b3d42;">This code expires 10 minutes after it is issued. If you did not ask for it, you can ignore this email.</td>
 </tr>
 </table>
 <!--[if mso]></td></tr></table><![endif]-->

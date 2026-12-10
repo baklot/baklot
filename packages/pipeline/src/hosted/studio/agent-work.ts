@@ -2249,14 +2249,14 @@ export async function advanceAgentGateWork(rt: StudioRuntime, address: StudioAdd
   };
 }
 
-export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, input: { readonly workId: string; readonly owner: string; readonly runner?: AgentRunnerLease; readonly taskFor: StudioAgentTaskLookup; readonly expectedWorkEpoch?: string | null }): Promise<StudioAgentWorkRecord | null> {
+export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, input: { readonly workId: string; readonly owner: string; readonly runner?: AgentRunnerLease; readonly taskFor: StudioAgentTaskLookup; readonly expectedWorkEpoch?: string | null; readonly authority?: (tx: StateTransaction) => Promise<void> }): Promise<StudioAgentWorkRecord | null> {
   const initialFence = await readStudioWorkFence(rt.db, address);
   if (initialFence.state !== "active" || (input.expectedWorkEpoch !== undefined && input.expectedWorkEpoch !== initialFence.epoch) || (input.runner !== undefined && (input.runner.workEpoch ?? null) !== initialFence.epoch)) return null;
   const before = await readAgentWork(rt.db, address, input.workId);
   if (before === null) return null;
   const production = await rt.db.get<Production>(hostedProductionPath(address.accountId, address.productionId));
   if (production === null || production.status === "cancelled" || production.status === "completed") {
-    await closeProductionAgentWork(rt, address, { expectedEpoch: initialFence.epoch });
+    await closeProductionAgentWork(rt, address, { expectedEpoch: initialFence.epoch, ...(input.authority === undefined ? {} : { authority: input.authority }) });
     return null;
   }
   // A malformed revision pointer fails the claim before its inputs are read, as it did before inputs were checked.
@@ -2273,6 +2273,7 @@ export async function claimAgentWork(rt: StudioRuntime, address: StudioAddress, 
     }
   }
   return rt.db.transaction(async (tx) => {
+    if (input.authority !== undefined) await input.authority(tx);
     const fence = await readStudioWorkFence(tx, address);
     if (fence.state !== "active" || fence.epoch !== initialFence.epoch) return null;
     const now = nowOf(rt);
@@ -2386,6 +2387,7 @@ export interface AgentWorkTransition {
   readonly workId: string;
   readonly lease: AgentWorkLease;
   readonly runner?: AgentRunnerLease;
+  readonly authority?: (tx: StateTransaction) => Promise<void>;
 }
 
 /** Recheck the current persisted claim and its authorization before completion. */
@@ -2444,6 +2446,7 @@ export async function finishAgentWork(rt: StudioRuntime, address: StudioAddress,
 }
 export async function holdAgentWork(rt: StudioRuntime, address: StudioAddress, input: AgentWorkTransition & { readonly reason: StatusReasonCode; readonly detail: string; readonly media?: StudioAgentHoldMedia; readonly unusable?: boolean }): Promise<StudioAgentWorkRecord> {
   return rt.db.transaction(async (tx) => {
+    if (input.authority !== undefined) await input.authority(tx);
     await assertStudioWorkActive(tx, address, input.lease.workEpoch ?? null);
     if (input.runner !== undefined && (input.runner.workEpoch ?? null) !== (input.lease.workEpoch ?? null)) throw new StateConflict("stale or expired runner lease");
     const now = nowOf(rt); const [work, index, open] = await Promise.all([readAgentWork(tx, address, input.workId), readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), activeProduction(tx, address)]);
@@ -2462,9 +2465,10 @@ export async function holdAgentWork(rt: StudioRuntime, address: StudioAddress, i
 /** Count only a semantic failure made against the still-current served claim and inputs. */
 export async function recordConnectedAgentFailure(
   rt: StudioRuntime, address: StudioAddress,
-  input: { readonly workId: string; readonly lease: AgentWorkLease; readonly challengeId: string; readonly fence: StudioAgentInputFence; readonly detail: string },
+  input: { readonly workId: string; readonly lease: AgentWorkLease; readonly challengeId: string; readonly fence: StudioAgentInputFence; readonly detail: string; readonly authority?: (tx: StateTransaction) => Promise<void> },
 ): Promise<{ readonly failures: 1 | 2; readonly work: StudioAgentWorkRecord }> {
   return rt.db.transaction(async (tx) => {
+    if (input.authority !== undefined) await input.authority(tx);
     if (input.fence.workId !== input.workId) throw new StateConflict("stale_challenge");
     await assertAgentWorkFenceInTransaction(tx, rt, address, input.fence, input.lease);
     const [work, index, open] = await Promise.all([readAgentWork(tx, address, input.workId), readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId)]);
@@ -2490,6 +2494,7 @@ export async function recordConnectedAgentFailure(
 }
 export async function supersedeAgentWork(rt: StudioRuntime, address: StudioAddress, input: AgentWorkTransition): Promise<StudioAgentWorkRecord> {
   return rt.db.transaction(async (tx) => {
+    if (input.authority !== undefined) await input.authority(tx);
     await assertStudioWorkActive(tx, address, input.lease.workEpoch ?? null);
     if (input.runner !== undefined && (input.runner.workEpoch ?? null) !== (input.lease.workEpoch ?? null)) throw new StateConflict("stale or expired runner lease");
     const now = nowOf(rt); const [work, index, open] = await Promise.all([readAgentWork(tx, address, input.workId), readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId)]);
@@ -2683,6 +2688,7 @@ export async function confirmStudioEditorialHeldMake(rt: StudioRuntime, address:
 /** Persist the served manifest under the current work claim. */
 export async function recordAgentWorkSend(rt: StudioRuntime, address: StudioAddress, input: AgentWorkTransition & { readonly instructionsDigest: string; readonly context: StudioAgentContext; readonly fence?: StudioAgentInputFence }): Promise<StudioAgentWorkRecord> {
   return rt.db.transaction(async (tx) => {
+    if (input.authority !== undefined) await input.authority(tx);
     await assertStudioWorkActive(tx, address, input.lease.workEpoch ?? null);
     if (input.runner !== undefined && (input.runner.workEpoch ?? null) !== (input.lease.workEpoch ?? null)) throw new StateConflict("stale or expired runner lease");
     if (input.context.items.some((item) => item.kind === "media" || item.kind === "media-audio" || item.kind === "words" || item.kind === "no-speech" || item.kind === "no-sound" || /^strip-(?:[1-9]|1[0-9]|2[0-4])$/.test(item.kind)) && input.fence?.reviewMedia === undefined) throw new StateConflict("binding_moved");
@@ -2726,6 +2732,7 @@ export async function recordAgentWorkOperation(rt: StudioRuntime, address: Studi
 /** Release without retiring work: the account's open entry remains available to the next claimant. */
 export async function releaseAgentWorkClaim(rt: StudioRuntime, address: StudioAddress, input: AgentWorkTransition): Promise<StudioAgentWorkRecord> {
   return rt.db.transaction(async (tx) => {
+    if (input.authority !== undefined) await input.authority(tx);
     await assertStudioWorkActive(tx, address, input.lease.workEpoch ?? null);
     if (input.runner !== undefined && (input.runner.workEpoch ?? null) !== (input.lease.workEpoch ?? null)) throw new StateConflict("stale or expired runner lease");
     const now = nowOf(rt);
