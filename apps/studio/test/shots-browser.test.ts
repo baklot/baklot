@@ -419,6 +419,9 @@ test("owner follows the accepted shot strip to its existing calls; direct links 
     expect(await page.locator("#phase-take").getByText("The take waits for its still to be approved.").isVisible()).toBe(true);
     for (const width of [1440, 390]) {
       await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+      // The fold reads matchMedia once, when the screen renders. Start each width from a blank document so that render happens at this width.
+      await page.goto("about:blank");
+      await page.waitForFunction((w) => window.innerWidth === w, width);
       await visit(page, stack, `${shell}/shots/${SHOT}#phase-floor-plan`, "shot");
       expect(await page.locator(".contract-fold").getAttribute("open") !== null).toBe(width === 1440);
       await measured(page, "shot", width);
