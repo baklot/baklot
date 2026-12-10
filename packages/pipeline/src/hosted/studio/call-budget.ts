@@ -8,7 +8,8 @@ import { studioShotAcceptanceDigest } from "./shot-acceptance.ts";
 import type { StudioAgentWorkRecord } from "../../../../core/src/studio/agent-work.ts";
 import { studioStageNeedsConfirmedPrice } from "./price-gate.ts";
 import { hostedOperationPath } from "../operation-paths.ts";
-import { hostedActionPath, hostedProductionPath, StateConflict, type Action } from "../production-state.ts";
+import type { ProviderOperation } from "../operation-state.ts";
+import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type StateTransaction } from "../production-state.ts";
 import { readAgentExecutor, type AgentExecutorChoice } from "./agent-executor.ts";
 import { readAgentWork } from "./agent-records.ts";
 import { studioReviewDecisionPath } from "./contract.ts";
@@ -21,7 +22,7 @@ import { studioAgentTaskForMedium } from "../../../../core/src/studio/agent-task
 import { validateStudioPointer, validateStudioRevision, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
 import { studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, type StudioGateActionPayload, type StudioMediaActionPayload } from "./contract.ts";
 import { loadStudioAgentTasks } from "./agent-instructions.ts";
-import { readStudioShotAcceptance, readStudioShotAcceptanceReadFence, studioShotAcceptedWorkIdentity, type StudioShotAcceptedWorkSlot, type StudioGateInstrumentSlot, type StudioShotAcceptance } from "./shot-acceptance.ts";
+import { readStudioShotAcceptance, readStudioShotAcceptanceReadFence, studioShotAcceptancePath, studioShotAcceptedWorkIdentity, type StudioShotAcceptedWorkSlot, type StudioGateInstrumentSlot, type StudioShotAcceptance } from "./shot-acceptance.ts";
 import { studioAgentWorkId } from "./agent-work-id.ts";
 import { STUDIO_AGENT_WORK_ACTION_FORMAT, STUDIO_AGENT_WORK_ACTION_KIND, STUDIO_GATE_ACTION_FORMAT, STUDIO_GATE_ACTION_KIND, STUDIO_MEDIA_ACTION_FORMAT, STUDIO_MEDIA_ACTION_KIND } from "./kind.ts";
 
@@ -417,6 +418,43 @@ export async function assertStudioGateInstrumentDebit(reader: StudioReader, addr
   || charge.admissions.filter((entry) => entry.operationId === operation.id && entry.step === operation.logicalStepId).length !== 1) {
   throw new StateConflict("the judged request debit is unavailable");
  }
+}
+
+/**
+ * Prepares the read-completion marker for the transaction that settles one of a shot's judged instrument reads. It reads only,
+ * and returns the write, which the settle runs after its last read. The marker is set only when every gate-instrument slot has
+ * exactly one settled read bound to this shot. A missing, failed, duplicate, stale or mismatched read leaves it unset. The marker
+ * is progress, so the acceptance digest excludes it; the slots and their reads stay bound.
+ */
+export async function markStudioShotReadSlotsSettled(tx: Pick<StateTransaction, "get" | "set">, address: { readonly accountId: string; readonly productionId: string }, settled: ProviderOperation): Promise<() => void> {
+ const unchanged = (): void => {};
+ if (settled.state !== "settled" || settled.operationClass !== "gate-instrument" || settled.productionId !== address.productionId || settled.parentActionId === undefined) return unchanged;
+ const bound = (await tx.get<Action>(hostedActionPath(address.accountId, settled.parentActionId)))?.payload as unknown as StudioGateActionPayload | undefined;
+ const candidateId = bound?.authority === "instrument" && bound.cost === "judged" ? bound.shotAcceptance?.candidateId : undefined;
+ if (candidateId === undefined) return unchanged;
+ const acceptance = await readStudioShotAcceptance(tx, address, candidateId);
+ if (acceptance === null || acceptance.state !== "pending" || acceptance.readSlotsComplete === true) return unchanged;
+ const slots = (acceptance.slots ?? []).filter((slot): slot is StudioGateInstrumentSlot => slot.kind === "gate_instrument");
+ if (slots.length === 0) return unchanged;
+ const budget = await readStudioCallBudget(tx, address, studioCallBudgetId("stage_call", acceptance.callId));
+ if (budget === null) return unchanged;
+ for (const slot of slots) {
+  const usage = budget.shotSlotCharges?.find((entry) => entry.slotId === studioShotAcceptedWorkIdentity(slot));
+  if (usage === undefined) return unchanged;
+  let reads = 0;
+  for (const admission of usage.admissions) {
+   const operation = admission.operationId === settled.id ? settled : await tx.get<ProviderOperation>(hostedOperationPath(address.accountId, admission.operationId));
+   if (operation === null || operation.id !== admission.operationId || operation.productionId !== address.productionId || operation.state !== "settled"
+    || operation.operationClass !== "gate-instrument" || operation.stationId !== slot.stageId || operation.maximumMicros > slot.maxAdmissionMicros
+    || operation.parentActionId === undefined || operation.logicalStepId !== admission.step || admission.step !== studioShotInstrumentStep(operation.parentActionId, slot)) continue;
+   const read = (await tx.get<Action>(hostedActionPath(address.accountId, operation.parentActionId)))?.payload as unknown as StudioGateActionPayload | undefined;
+   if (read?.authority !== "instrument" || read.cost !== "judged" || read.shotAcceptance?.candidateId !== candidateId || read.unitId !== slot.unitId
+    || read.unitKind !== slot.unitKind || read.gate !== slot.gate || studioDigest(read.binding) !== slot.bindingDigest) continue;
+   reads += 1;
+  }
+  if (reads !== 1) return unchanged;
+ }
+ return () => { tx.set(studioShotAcceptancePath(address, candidateId), { ...acceptance, readSlotsComplete: true } as unknown as Json); };
 }
 
 type ShotChargeAction = Pick<Action, "spendBudgetId" | "studioWorkId"> & Partial<Pick<Action, "id" | "productionId" | "kind" | "payload">>;

@@ -17,7 +17,7 @@ import { prepareOperationIndexTransition, verifyPreparedActionOperationMembershi
 import type { OperationLedgerLayer } from "../operation-ledger.ts";
 import { loadProviderCatalog, type ProviderCatalog } from "../provider-catalog.ts";
 import { canonicalStateJson } from "../state-values.ts";
-import { assertStudioGateInstrumentAuthority, assertStudioGateInstrumentDebit, studioShotInstrumentStep, StudioCallBudgetExceeded, StudioEditorialBudgetUnconfirmed, type StudioGateInstrumentAuthority } from "./call-budget.ts";
+import { assertStudioGateInstrumentAuthority, assertStudioGateInstrumentDebit, markStudioShotReadSlotsSettled, studioShotInstrumentStep, StudioCallBudgetExceeded, StudioEditorialBudgetUnconfirmed, type StudioGateInstrumentAuthority } from "./call-budget.ts";
 import { admitStudioRequest, capIn, loadStudioAdmissionFacts, studioReadmissionRemaining, StudioAdmissionHeld, StudioCatalogChanged, type StudioReadmissionBound, type StudioStateFence } from "./admission.ts";
 import { selectStudioModelCandidates } from "./model-routing.ts";
 import { studioArtifactFence } from "./artifact-store.ts";
@@ -560,7 +560,7 @@ async function runStudioModelCall(db: StateDatabase, address: StudioAddress, cla
     return { basis: "metered_list_price", micros: evidence.ledgerMicros, evidenceDigest: digest };
    },
   };
-  const operations = new OperationRepository(db, address.accountId, { maxClockSkewMs: skew, clock, authority });
+  const operations = new OperationRepository(db, address.accountId, { maxClockSkewMs: skew, clock, authority, onSettled: (tx, settled) => markStudioShotReadSlotsSettled(tx, address, settled) });
   const begun = await operations.beginOperation({ productionId: address.productionId, expectedRevision: claim.expectedRevision, lease: claim.lease, logicalStepId: options.logicalStepId, inputBindingDigest: prepared.requestDigest }).catch((error: unknown) => {
    if (error instanceof StudioCallBudgetExceeded || error instanceof StudioEditorialBudgetUnconfirmed) throw new StudioAdmissionHeld("spend_refused", error.message);
    if (error instanceof StateConflict && error.message === "resume release cap exceeded") throw new StudioAdmissionHeld("spend_refused", "the reviewed Resume spending ceiling has no room for this request");

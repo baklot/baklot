@@ -164,7 +164,7 @@ export interface OperationAuthority {
  /** Verify final provider billing evidence or authoritative non-submission evidence. */
  cost(tx: StateTransaction, operation: ProviderOperation, evidenceDigest: string, kind: "result" | "not_submitted"): Promise<VerifiedAccountingObservation>;
 }
-export interface OperationOptions { maxClockSkewMs: number; clock?: () => number; authority: OperationAuthority }
+export interface OperationOptions { maxClockSkewMs: number; clock?: () => number; authority: OperationAuthority; onSettled?: (tx: StateTransaction, settled: ProviderOperation) => Promise<() => void> }
 export interface BeginOperationRequest { productionId: string; expectedRevision: number; lease: Lease; logicalStepId: string; inputBindingDigest: string }
 export interface DispatchPermit { operationId: string; nonce: string }
 /** Optional fences of a cancellation (studio). With neither set the cancellation is unchanged. */
@@ -708,6 +708,8 @@ export class OperationRepository {
     const transition = await prepareOperationIndexTransition(tx, this.accountId, operation, "settled");
     transitionCommit = transition;
    }
+   const settledView: ProviderOperation = { ...operation, state: "settled" };
+   const commitSettled = this.options.onSettled ? await this.options.onSettled(tx, settledView) : undefined;
    const reservation = await this.budget.accountInTransaction(tx, operation.id, observation, operation);
    if (
     operation.state === "settled" &&
@@ -715,17 +717,20 @@ export class OperationRepository {
     operation.actualMicros === reservation.actualMicros &&
     JSON.stringify(operation.accounting) === JSON.stringify(reservation.accounting)
    ) {
+    commitSettled?.();
     return;
    }
-   tx.set(hostedOperationPath(this.accountId, operation.id), {
+   const settled = {
     ...operation,
     resultDigest,
     costEvidenceDigest: reservation.settlementEvidence,
     actualMicros: reservation.actualMicros,
     state: "settled",
     ...(reservation.accounting ? { accounting: reservation.accounting } : {}),
-   } satisfies ProviderOperation);
+   } satisfies ProviderOperation;
+   tx.set(hostedOperationPath(this.accountId, operation.id), settled);
    transitionCommit?.();
+   commitSettled?.();
   });
  }
  /** A never-authorized operation is known not to have been submitted. Racing dispatch and cancellation conflict on the
