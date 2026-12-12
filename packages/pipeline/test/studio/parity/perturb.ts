@@ -125,6 +125,9 @@ export function planMutations(fixture: ParityFixture, groups?: readonly string[]
     if (artifact.content === null) {
       if (include("media")) {
         mutations.push({ kind: "media", artifact: artifact.artifactId, pointer: "/digest", setAt: "/digest", value: flipDigest(artifact.digest), description: "digest last hex digit flipped" });
+        if (artifact.type === "board-study") {
+          mutations.push({ kind: "media", artifact: artifact.artifactId, pointer: "/revision", setAt: "/revision", value: artifact.revision + 1, description: "study replaced with identical bytes" });
+        }
       }
       continue;
     }
@@ -161,7 +164,11 @@ export function applyMutation(fixture: ParityFixture, mutation: Mutation): { art
   if (mutation.kind === "release") return { artifacts: [...fixture.artifacts], policy: fixture.policy, release: setPointer(fixture.release, mutation.setAt, mutation.value) };
   const artifacts = fixture.artifacts.map((artifact) => {
     if (artifact.artifactId !== mutation.artifact) return artifact;
-    if (mutation.kind === "media") return { ...artifact, digest: String(mutation.value) };
+    if (mutation.kind === "media") {
+      if (mutation.setAt === "/digest") return { ...artifact, digest: String(mutation.value) };
+      if (mutation.setAt === "/revision" && typeof mutation.value === "number") return { ...artifact, revision: mutation.value };
+      throw new Error(`parity: invalid media mutation at ${mutation.artifact}:${mutation.setAt}`);
+    }
     const content = setPointer(artifact.content, mutation.setAt, mutation.value);
     return { ...artifact, content, digest: studioDigest(content) };
   });

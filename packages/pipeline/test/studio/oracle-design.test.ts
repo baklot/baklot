@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import graph from "../../../../contracts/studio-dependency-graph.json";
 import compileMap from "../../../../contracts/studio/plan-compile-map.json";
 import { declareArtifact, declareGate, selectorsDeclaring, type OracleGraph, type OracleInput } from "./parity/oracle.ts";
+import { applyMutation, f3ParityFixture, planMutations } from "./parity/perturb.ts";
+import { shotElements } from "./parity/shot-elements.ts";
 
 const shot = "shot-contract/one";
 const study = "board-study/one";
@@ -22,7 +24,7 @@ const cases = [
 ] as const;
 
 describe("compiled shot contract declarations", () => {
-  const input: OracleInput = { graph: graph as OracleGraph, compileMap, artifacts, policy: {}, release: {} };
+  const input: OracleInput = { graph: graph as OracleGraph, compileMap, shotElements, artifacts, policy: {}, release: {} };
   const reason = "/design/elements/0/reason";
 
   for (const [name, declaration] of [
@@ -30,10 +32,12 @@ describe("compiled shot contract declarations", () => {
     ["board", declareArtifact(input, "board")],
     ["intent/board", declareGate({
       ...input,
-      graph: { ...input.graph, evidence: [{
-        unitKind: "intent", gate: "board", instrument: "board-check", authority: "agent",
-        media: [], inputs: [{ selector: "shot-contract", edge: "binds" }],
-      }] },
+      graph: {
+        ...input.graph, evidence: [{
+          unitKind: "intent", gate: "board", instrument: "board-check", authority: "agent",
+          media: [], inputs: [{ selector: "shot-contract", edge: "binds" }],
+        }]
+      },
     }, "intent", "board")],
   ] as const) {
     test(`${name} excludes design stripped from compiled shot contracts`, () => {
@@ -47,6 +51,24 @@ describe("compiled shot contract declarations", () => {
     expect(selectorsDeclaring(declaration, shot, "/design/elements/0/params/size", undefined)).toEqual([
       "shot-contract#design-for-board-study(shot-contract/one)",
     ]);
+  });
+
+  test("picture readers use only the element bindings supplied with the fixture", () => {
+    const takeOnly: OracleInput = {
+      ...input,
+      shotElements: [{ id: "camera", data: { kind: "params" }, binds: [{ reader: "take", fields: ["/size"] }] }],
+    };
+    const prefix = "/design/elements/0";
+    const board = declareArtifact(takeOnly, study);
+    expect(selectorsDeclaring(board, shot, `${prefix}/element`, undefined)).toEqual([]);
+    const take = declareArtifact(takeOnly, "take/one/1");
+    for (const field of ["element", "params/size"]) {
+      expect(selectorsDeclaring(take, shot, `${prefix}/${field}`, undefined)).toEqual(["shot-contract#design-for-take(shot-contract/one)"]);
+    }
+    for (const field of ["params/angle", "reason"]) {
+      expect(selectorsDeclaring(take, shot, `${prefix}/${field}`, undefined)).toEqual([]);
+    }
+    expect(() => declareArtifact({ ...input, shotElements: [] }, study)).toThrow("unknown shot element camera");
   });
 
   test("an absent design and an element with no picture bindings add no design inputs", () => {
@@ -65,12 +87,25 @@ describe("compiled shot contract declarations", () => {
 });
 
 describe("shot design projection declarations", () => {
+  test("replacing one board study with identical bytes advances only its revision", () => {
+    const fixture = f3ParityFixture();
+    const studies = fixture.artifacts.filter((artifact) => artifact.type === "board-study");
+    const revisions = planMutations(fixture, ["media"]).mutations.filter((mutation) => mutation.pointer === "/revision");
+    expect(studies.length).toBeGreaterThan(0);
+    expect(revisions.map((mutation) => mutation.artifact)).toEqual(studies.map((artifact) => artifact.artifactId));
+    const first = studies[0]!;
+    const changed = applyMutation(fixture, revisions[0]!);
+    expect(changed.artifacts).toEqual(fixture.artifacts.map((artifact) =>
+      artifact === first ? { ...first, revision: first.revision + 1 } : artifact));
+  });
+
   for (const item of cases) {
     test(`${item.projection} declares only the named shot`, () => {
       const node = graph.artifactTypes[item.type];
       const input: OracleInput = {
         graph: { ...graph, artifactTypes: { ...graph.artifactTypes, [item.type]: { ...node, inputs: node.inputs.filter((edge) => edge.selector.startsWith(`${item.projection}(`)) } } } as OracleGraph,
         compileMap,
+        shotElements,
         artifacts,
         policy: {},
         release: {},

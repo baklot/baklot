@@ -2,11 +2,10 @@
  * The declared-input oracle for the studio dependency graph (Phase C1 slice S9, extended in Phase C3 and C4).
  *
  * Independence: this file has no imports. It does not import graph.ts, dependency-graph.ts, contract.ts or
- * plan-compile.ts, and it reads no engine output. Its inputs are the parsed contents of
- * contracts/studio-dependency-graph.json joined to the house pack's instrument evidence, and contracts/studio/plan-compile-map.json
- * (the parity harness reads both from disk) and the fixture state a parity run supplies. This module only interprets those inputs.
+ * plan-compile.ts, and it reads no engine output. The harness supplies the composed dependency graph,
+ * the plan compile map, the raw shot element contracts and the fixture state. This module only interprets those inputs.
  *
- * Two rules are in neither JSON file, and the oracle keeps them itself:
+ * The oracle keeps two rules that the contracts do not specify:
  *   - the pointer each projection reads from its source document (PROJECTION_POINTERS). The graph names a projection
  *     and its source, not the pointer. A parity test checks that the inheritance derived from these pointers equals the
  *     engine's SHOT_CONTRACT_INHERITS, so a wrong pointer surfaces as a failed test rather than a silent row.
@@ -25,8 +24,6 @@
  * release digests, so the release's controls and implementation digests are not declared for a human decision. The
  * release slots a qualifier reads come only from its resolving gate's instrument evidence (DISPATCH section 7, S9).
  */
-
-import { loadStudioShotElementRegistry } from "../../../src/hosted/studio/shot-element-registry.ts";
 
 export type GraphInput = { readonly selector: string; readonly edge: string };
 
@@ -57,9 +54,16 @@ export type OracleCompileMap = {
 /** One artifact of the state. `content` is null for media. */
 export type OracleArtifact = { readonly artifactId: string; readonly type: string; readonly content: unknown };
 
+export type OracleShotElement = {
+  readonly id: string;
+  readonly data: { readonly kind: "params" | "none" } | { readonly kind: "contract"; readonly pointers: readonly string[] };
+  readonly binds: readonly { readonly reader: string; readonly fields: readonly string[] }[];
+};
+
 export type OracleInput = {
   readonly graph: OracleGraph;
   readonly compileMap: OracleCompileMap;
+  readonly shotElements: readonly OracleShotElement[];
   readonly artifacts: readonly OracleArtifact[];
   readonly policy: unknown;
   readonly release: unknown;
@@ -554,15 +558,14 @@ function compiledArtifactEntries(artifact: OracleArtifact): Entry[] {
 }
 
 /** Declare the element IDs and data fields consumed by this picture reader, not editorial reasons. */
-function pictureDesignEntries(artifact: OracleArtifact, reader: "board-study" | "shot-still" | "take"): Entry[] {
+function pictureDesignEntries(input: OracleInput, artifact: OracleArtifact, reader: "board-study" | "shot-still" | "take"): Entry[] {
   const entries: Entry[] = [];
-  const registry = loadStudioShotElementRegistry();
   const elements = arrayOf(field(field(artifact.content, "design"), "elements"));
   elements.forEach((choice, index) => {
     const id = field(choice, "element");
     if (typeof id !== "string") return;
-    const definition = registry.byId[id];
-    if (definition === undefined) return;
+    const definition = input.shotElements.find((element) => element.id === id);
+    if (definition === undefined) throw new Error(`oracle: ${artifact.artifactId} names unknown shot element ${id}`);
     const bindings = definition.binds.filter((binding) => binding.reader === reader);
     if (bindings.length === 0) return;
     const prefix = `/design/elements/${index}`;
@@ -577,6 +580,8 @@ function pictureDesignEntries(artifact: OracleArtifact, reader: "board-study" | 
           entries.push({ artifact: artifact.artifactId, pointer });
         }
       }
+    } else if (definition.data.kind !== "none") {
+      throw new Error(`oracle: unknown data kind for shot element ${id}`);
     }
   });
   return entries;
@@ -599,7 +604,7 @@ function projectionEntries(ctx: Ctx, key: string, args: string | undefined, para
     if (key === "board-study#revision") return [{ artifact: artifact.artifactId, pointer: "/revision" }];
     const reader = key === "shot-contract#design-for-board-study" ? "board-study"
       : key === "shot-contract#design-for-shot-still" ? "shot-still" : "take";
-    return pictureDesignEntries(artifact, reader);
+    return pictureDesignEntries(input, artifact, reader);
   }
   if (key === "passage#previous" || key === "passage#takes") {
     const argument = bindText(args ?? "", params);
