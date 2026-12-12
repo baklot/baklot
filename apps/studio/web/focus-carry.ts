@@ -17,7 +17,8 @@
  */
 
 const FOCUSABLE = "a[href], button, input:not([type=hidden]), select, textarea, summary, [tabindex]";
-const LANDMARK: Readonly<Record<string, true>> = { SECTION: true, ASIDE: true, NAV: true, HEADER: true, FORM: true, DETAILS: true, FIELDSET: true };
+// Skip <details>: giving it tabindex="-1" for fallback focus takes its summary and links out of Chromium's Tab order.
+const LANDMARK: Readonly<Record<string, true>> = { SECTION: true, ASIDE: true, NAV: true, HEADER: true, FORM: true, FIELDSET: true };
 
 /** Where focus went after a draw. `same`: the same control. `region` and `heading`: the control was not carried, and `why` says why. */
 export type CarryOutcome =
