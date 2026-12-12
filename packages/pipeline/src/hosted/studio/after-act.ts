@@ -2,7 +2,7 @@ import type { CreativeStation } from "../../../../core/src/studio/common.ts";
 import { validateReviewSource } from "../../../../core/src/studio/review-media.ts";
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { studioRecordingsThrough } from "./audio/recording-gate.ts";
-import { studioDigest, type StudioGenerationAuthority, type StudioRuntime } from "./contract.ts";
+import { studioArtifactPointerPath, studioDigest, type StudioGenerationAuthority, type StudioRuntime } from "./contract.ts";
 import { fenceStudioWorkDatabase, type StudioAddress } from "./controller-core.ts";
 import { StudioRendererWaiting } from "./renderer-wait.ts";
 import { requestAgentWorkDispatch } from "./agent-dispatch.ts";
@@ -88,7 +88,7 @@ export function fenceStudioReplayDatabase(db: StateDatabase, address: StudioAddr
 
 
 export const STUDIO_AFTER_ACT_ORDER = ["intent", "study", "agent", "production", "editorial", "delivery"] as const;
-type StudioAdvancer = (rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope) => Promise<void>;
+type StudioAdvancer = (rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope, boardAtIntent?: number | null) => Promise<void>;
 
 async function advanceIntent(rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<void> {
   let shotAcceptance: StudioResumeShotAcceptance | undefined;
@@ -100,8 +100,10 @@ async function advanceIntent(rt: StudioRuntime, address: StudioAddress, act: Stu
       const { readStudioActJournal } = await import("./act-journal-store.ts");
       const entry = (await readStudioActJournal(rt.db, address))?.entries[studioDigest(act)];
       if (entry === undefined || (entry.authorizedEpoch ?? null) !== accepted.authorizedEpoch) throw new StudioProductionWaiting();
-      shotAcceptance = { candidateId: accepted.candidateId, callId: accepted.callId, acceptanceDigest: studioShotAcceptanceDigest(accepted),
-        journal: { key: entry.key, tokenId: entry.tokenId } };
+      shotAcceptance = {
+        candidateId: accepted.candidateId, callId: accepted.callId, acceptanceDigest: studioShotAcceptanceDigest(accepted),
+        journal: { key: entry.key, tokenId: entry.tokenId }
+      };
       if (accepted.authorizedEpoch !== expectedEpoch && (scope?.source.kind !== "journal"
         || scope.source.key !== entry.key || scope.source.tokenId !== entry.tokenId
         || !studioResumeShotAcceptanceMatches(scope.release, expectedEpoch, shotAcceptance))) throw new StudioProductionWaiting();
@@ -263,10 +265,10 @@ export async function advanceStudioStageReads(rt: StudioRuntime, address: Studio
 }
 
 /** Start the direct study requests of this epoch, or advance a released pass. Dynamic on purpose: a static import of the engine would put generation on the front-door closure, an exception to the static-import rule. */
-async function advanceStudies(rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope): Promise<void> {
+async function advanceStudies(rt: StudioRuntime, address: StudioAddress, act: StudioAct, expectedEpoch: string | null, scope?: StudioReplayScope, boardAtIntent?: number | null): Promise<void> {
   if (rt.media === undefined) return;
   const { advanceStudioStudyPass } = await import("./study-work.ts");
-  const pass = await advanceStudioStudyPass(rt, address, expectedEpoch, scope);
+  const pass = await advanceStudioStudyPass(rt, address, expectedEpoch, scope, boardAtIntent);
   if (pass.boardChanged) await advanceIntent(rt, address, act, expectedEpoch, scope);
   // The animatic follows the greenlight and each source or copy that finishes. A reviewed pass starts nothing new. Dynamic like the engine above: the maker reaches generation.
   if (scope === undefined) await (await import("./animatic-continuation.ts")).advanceStudioAnimaticAfterAct(rt, address, expectedEpoch);
@@ -349,8 +351,8 @@ async function advanceDeliveryStep(rt: StudioRuntime, address: StudioAddress, ac
   const { advanceStudioDeliveryWork } = await import("./delivery/work.ts");
   const delivery = act.kind === "stage_call" ? { kind: "stage_call" as const, stageId: act.stageId, id: act.callId }
     : act.kind === "decision" ? { kind: "decision" as const, stageId: act.stageId, ids: act.decisionIds }
-    : act.kind === "version" ? { kind: "version" as const, artifactId: act.artifactId, revision: act.revision }
-    : { kind: "state" as const, cause: act.kind };
+      : act.kind === "version" ? { kind: "version" as const, artifactId: act.artifactId, revision: act.revision }
+        : { kind: "state" as const, cause: act.kind };
   await advanceStudioDeliveryWork(rt, address, delivery, { expectedEpoch });
 }
 /** Advance intent before agent work, so gate actions exist before the agent step. */
@@ -440,12 +442,18 @@ export async function afterStudioAct(rt: StudioRuntime, address: StudioAddress, 
     const candidateVersion = act.kind === "version" && ["cut", "sound-edit", "picture", "mix", "titles-captions"].includes(act.stageId)
       && (await readStudioArtifact(rt.db, { ...address, artifactId: act.artifactId, revision: act.revision }))?.revision.origin === "agent_proposal";
     let held = false;
+    let boardAtIntent: number | null | undefined;
     for (const step of STUDIO_AFTER_ACT_STEPS) {
       if (candidateVersion && step.name !== "editorial") continue;
       if (act.kind === "make_ready" && step.name !== "agent" && step.name !== "editorial") continue;
       if (step.name === "agent" && (act.kind === "proposal_accepted" || act.kind === "plan_assessed" || act.kind === "action_finished" || act.kind === "retry")) continue;
       await assertStudioWorkActive(rt.db, address, epoch);
       if (scope !== undefined) await assertStudioReplayScope(rt.db, address, epoch, scope);
+      if (step.name === "intent" && scope === undefined && rt.media !== undefined) {
+        // A concurrent delivery may publish the board and then lose the race to complete the request.
+        const path = studioArtifactPointerPath(address.accountId, address.productionId, "board");
+        boardAtIntent = (await rt.db.get<{ revision: number }>(path))?.revision ?? null;
+      }
       if (step.name === "study") {
         await finalizeStudioShotAcceptance(rt, address, act, epoch, scope);
         if (scope?.source.kind === "journal" && act.kind === "version" && act.stageId === "shot-plan") {
@@ -458,7 +466,7 @@ export async function afterStudioAct(rt: StudioRuntime, address: StudioAddress, 
           })) return "delivered";
         }
       }
-      try { await step.run(rt, address, act, epoch, scope); }
+      try { await step.run(rt, address, act, epoch, scope, boardAtIntent); }
       catch (error) {
         if ((scope !== undefined || epoch !== null) && error instanceof StudioFollowOnHeld) { held = true; continue; }
         if (act.kind !== "action_finished" || !(error instanceof StudioRendererWaiting)) throw error;
