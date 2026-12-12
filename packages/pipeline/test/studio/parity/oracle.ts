@@ -459,7 +459,10 @@ function declareSelectorInto(ctx: Ctx, text: string, params: Readonly<Record<str
     return;
   }
   if (base === "production-plan") {
-    put(ctx.acc, name, ctx.input.artifacts.filter((artifact) => ctx.compiled.has(artifact.type)).flatMap(compiledArtifactEntries));
+    // The finished plan carries a digest of each complete authored document in contractDocuments.
+    // Direct shot selectors below instead read the compiled shot, which omits design.
+    put(ctx.acc, name, ctx.input.artifacts.filter((artifact) => ctx.compiled.has(artifact.type))
+      .map((artifact) => ({ artifact: artifact.artifactId, pointer: "" })));
     return;
   }
   const type = base.split("/")[0] ?? base;

@@ -15,6 +15,7 @@ const artifacts = [
   { artifactId: "shot-still/one/1", type: "shot-still", content: null },
   { artifactId: "take/one/1", type: "take", content: null },
   { artifactId: "board", type: "board", content: null },
+  { artifactId: "animatic", type: "animatic", content: null },
 ];
 const cases = [
   { type: "board-study", id: study, projection: "shot-contract#design-for-board-study", artifact: shot, pointer: "/design/elements/0/params/size" },
@@ -44,6 +45,15 @@ describe("compiled shot contract declarations", () => {
       expect(selectorsDeclaring(declaration, shot, "/design/elements/0/params/size", undefined)).toEqual([]);
     });
   }
+
+  test("the animatic consumes the finished plan, including the authored shot digest", () => {
+    const animatic = declareArtifact(input, "animatic");
+    const planInputs = declareArtifact(input, "production-plan");
+    for (const pointer of [reason, "/design/elements/0/params/size"]) {
+      expect(selectorsDeclaring(animatic, shot, pointer, undefined)).toEqual(["production-plan"]);
+      expect(selectorsDeclaring(planInputs, shot, pointer, undefined)).toEqual([]);
+    }
+  });
 
   test("board-study excludes editorial reason but includes camera data", () => {
     const declaration = declareArtifact(input, study);
