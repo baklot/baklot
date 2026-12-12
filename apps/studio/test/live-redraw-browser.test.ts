@@ -147,6 +147,26 @@ describe("focus across a live redraw", () => {
     expect(await page.evaluate(() => Array.from(document.querySelectorAll("details")).map((element) => element.open))).toEqual([false, true]);
   }, TIMEOUT_MS);
 
+  for (const expanded of [false, true]) {
+    test(`Tab still reaches a ${expanded ? "disclosure and its link" : "closed disclosure"} after a redraw on its summary`, async () => {
+      const rail = `<nav aria-label="Phases">
+        <details><summary>Finishing</summary></details>
+        <details aria-label="Mastering"><summary>Mastering</summary><a href="#release">Release</a></details>
+        <a href="#library">Library</a>
+      </nav>`;
+      const page = await open(`<main>${rail}</main>`);
+      await page.focus("summary >> nth=1");
+      if (expanded) await page.keyboard.press("Enter");
+      expect(await redraw(page, rail)).toBe("region:unmatched");
+
+      await page.focus("summary >> nth=0");
+      await page.keyboard.press("Tab");
+      expect(await focused(page)).toBe("summary:Mastering");
+      await page.keyboard.press("Tab");
+      expect(await focused(page)).toBe(expanded ? "a:Release" : "a:Library");
+    }, TIMEOUT_MS);
+  }
+
   test("the Phases drawer that was open is open again, with focus back on the link inside it (finding 5)", async () => {
     const shell = (open: boolean): string => `<nav id="rail" class="${open ? "open" : ""}" aria-label="Phases"><a href="/studio/p/brief">Brief</a><a href="/studio/p/storyboard">Storyboard</a></nav>`;
     const page = await open(`<header><button class="phase-toggle" aria-expanded="true">Phases</button></header><main>${shell(true)}</main>`);
