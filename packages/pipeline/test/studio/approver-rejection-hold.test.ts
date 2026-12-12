@@ -36,7 +36,8 @@ import { sweepStudioWork, type StudioWorkRuntime } from "../../src/hosted/studio
 import { studioStageCall } from "../../src/hosted/studio/front-door.ts";
 import { STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { readStudioStageCallView, type StudioStageViewOptions } from "../../src/hosted/studio/stage-view.ts";
-import { resumeStudioStudyRequest } from "../../src/hosted/studio/study-work.ts";
+import { advanceStudioStudyPass, resumeStudioStudyRequest } from "../../src/hosted/studio/study-work.ts";
+import { deriveStudioBoard } from "../../src/hosted/studio/board.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { withSimulatedHoldWriterCutover } from "./fixtures/hold-cutover-simulation.ts";
 import { runtimeOver } from "./fixtures/change-harness.ts";
@@ -236,6 +237,30 @@ describe("approver rejection of the storyboard under a hold", () => {
     await deliverDecisionAct(w, epoch);
     await sweepStudioWork(sweepOf(w), { budgetMs: 60_000 });
     expect(w.sent).toHaveLength(4);
+  });
+
+  test("a deferred study retry finishes without reporting the existing board as a change", async () => {
+    const w = await world();
+    const constraints = f3Documents().find((doc) => doc.artifactId === "constraints")!;
+    const original = constraints.content;
+    if (!original || typeof original !== "object" || Array.isArray(original) || !Array.isArray(original.prohibitions)) {
+      throw new Error("missing production prohibitions");
+    }
+    await writeStudioArtifact(w.db, {
+      ...address, artifactId: "constraints", type: "constraints", baseRevision: 1,
+      content: { ...original, prohibitions: [...original.prohibitions, { kind: "generated_imagery", detail: "Text-only board." }] },
+      author: OWNER, origin: "human_edit", summary: "Use text only", lineage: { from: "human_input" },
+    }, { clock: w.clock });
+    await rejectStoryboard(w, OWNER);
+    // An interruption after deriving the board leaves the original request active.
+    const first = await deriveStudioBoard(w.rt, address, null);
+    expect(first?.revision).toBe(1);
+    expect((await readStudioStudyRequest(w.db, address, "storyboard"))?.state).toBe("active");
+    const retry = await advanceStudioStudyPass(w.rt, address, null);
+    expect(retry.boardChanged).toBe(false);
+    expect((await readStudioStudyRequest(w.db, address, "storyboard"))?.state).toBe("complete");
+    expect(await deriveStudioBoard(w.rt, address, null)).toEqual(first);
+    expect(w.sent).toHaveLength(0);
   });
 
   test("an owner's rejection with a legacy null ceiling starts no study", async () => {

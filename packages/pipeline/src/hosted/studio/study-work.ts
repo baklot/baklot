@@ -26,6 +26,13 @@ type Advance = "done" | "waiting" | "queued" | "complete" | "held";
 /** A released pass names exactly these jobs, for this request, under this release. */
 interface NamedPass { readonly release: StudioReviewedResumeAct; readonly named: ReadonlySet<string> }
 
+/** Derivation returns the current board even when a previous pass already wrote it. */
+async function deriveBoardChanged(rt: StudioRuntime, address: StudioAddress, epoch: string | null): Promise<boolean> {
+  const before = (await readStudioArtifact(rt.db, { ...address, artifactId: "board" }))?.pointer.revision ?? null;
+  const board = await deriveStudioBoard(rt, address, epoch);
+  return board !== null && board.revision !== before;
+}
+
 /**
  * Advance one request by at most one job. A direct request (pass is null) enqueues the next job of this epoch; a released
  * request enqueues only a job its release names. Every write is fenced by the request's own trigger and stamp.
@@ -63,20 +70,13 @@ async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request
   // with "The accepted input changed", which fails closed. A future change that derives the board in that window would hold
   // job 1 with no obvious cause.
   if (current.stageId === "storyboard") {
-    const before = (await readStudioArtifact(rt.db, { ...address, artifactId: "board" }))?.pointer.revision ?? null;
     deferred = (current.lastActionId === undefined || retryingUnsent) && current.trigger.startsWith("decision:");
-    if (!deferred) {
-      const board = await deriveStudioBoard(rt, address, epoch);
-      boardChanged = board !== null && board.revision !== before;
-    }
+    if (!deferred) boardChanged = await deriveBoardChanged(rt, address, epoch);
   }
   const plan = await planStudioStudies(rt, address, current.stageId);
   if (plan.kind === "waiting") return { outcome: "waiting", boardChanged, reason: plan.reason };
   if (plan.kind === "complete") {
-    if (deferred) {
-      const board = await deriveStudioBoard(rt, address, epoch);
-      if (board !== null) boardChanged = true;
-    }
+    if (deferred) boardChanged = await deriveBoardChanged(rt, address, epoch);
     // The reads are queued before the request is marked complete. A failed read leaves the request active, so the retry queues them.
     // A held read is the normal outcome in an ever-held production: it is reported to the caller, not thrown here.
     let heldReads = false;
@@ -138,11 +138,13 @@ async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request
   if (pass !== null && !pass.named.has(`${job.logicalStepId}\n${job.inputDigest}`)) return { outcome: "waiting", boardChanged, reason: "the Resume release does not name the next study job" };
   const authorized = job.input.studyAuthorization === undefined ? job.input : {
     ...job.input,
-    studyAuthorization: { ...job.input.studyAuthorization, request: {
-      stageId: current.stageId, trigger: current.trigger, epoch: current.authorizedEpoch, budgetId: budget.spendBudgetId,
-      ...(current.releaseHoldId === undefined ? {} : { releaseHoldId: current.releaseHoldId }),
-      ...(job.workDigest === undefined ? {} : { workDigest: job.workDigest }),
-    } },
+    studyAuthorization: {
+      ...job.input.studyAuthorization, request: {
+        stageId: current.stageId, trigger: current.trigger, epoch: current.authorizedEpoch, budgetId: budget.spendBudgetId,
+        ...(current.releaseHoldId === undefined ? {} : { releaseHoldId: current.releaseHoldId }),
+        ...(job.workDigest === undefined ? {} : { workDigest: job.workDigest }),
+      }
+    },
   };
   const enqueued = await enqueueStudioMediaJob(rt.db, address, authorized, {
     ...(rt.clock === undefined ? {} : { clock: rt.clock }),

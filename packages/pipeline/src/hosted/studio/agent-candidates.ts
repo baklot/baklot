@@ -604,13 +604,13 @@ export async function acceptStudioAgentCandidate(rt: StudioRuntime, address: Stu
   const prepared = await prepareCandidateAcceptance(rt, address, input);
   const { state, published, layerFence } = prepared;
   const consentFence = await candidateDecisionConsent(rt, address, prepared);
-  let committed;
-  try {
-    committed = await rt.db.transaction((raw) => withStudioConsentClearance(raw, address, new Date((rt.clock ?? Date.now)()).toISOString(), consentFence, async (clearance, cleared) => {
+  const committed = await rt.db.transaction(async (raw) => {
+    // The quote needs transactional action queries. The cleared handle only exposes get.
+    if (state.shotQuote !== null && !await studioShotQuoteCurrent(raw, state.shotQuote)) throw new StudioStageCallRefused("view_changed", "the confirmed Shot list checks or their price changed");
+    return withStudioConsentClearance(raw, address, new Date((rt.clock ?? Date.now)()).toISOString(), consentFence, async (clearance, cleared) => {
       const staged = bufferedTransaction(cleared); const tx = staged.tx;
       await assertCandidateFence(tx, address, state);
       if (prepared.shotDesign !== null) await assertShotDesignFence(rt, address, tx, prepared.shotDesign);
-      if (state.shotQuote !== null && !await studioShotQuoteCurrent(raw, state.shotQuote)) throw new StudioStageCallRefused("view_changed", "the confirmed Shot list checks or their price changed");
       await input.guard?.(tx);
       await assertRevisionNotesResolvedIn(tx, address, state.work);
       await assertShotPlanNotesResolved(tx, address, state);
@@ -650,11 +650,11 @@ export async function acceptStudioAgentCandidate(rt: StudioRuntime, address: Stu
       journal.write();
       writeStudioDecision(cleared, address, clearance, staged.flush);
       return { revisions: preparedRevisions.map((item) => item.record), token };
-    }));
-  } catch (error) {
+    });
+  }).catch((error: unknown) => {
     if (error instanceof StudioArtifactConflict) throw new StudioStageCallRefused("view_changed", "the candidate base moved");
-    studioDecisionConsentError(error);
-  }
+    return studioDecisionConsentError(error);
+  });
   return { revisions: committed.revisions.map(({ artifactId, revision, digest }) => ({ artifactId, revision, digest })), token: committed.token, epoch: state.workEpoch };
 }
 
