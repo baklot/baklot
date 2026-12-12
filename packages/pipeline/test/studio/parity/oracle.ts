@@ -26,6 +26,8 @@
  * release slots a qualifier reads come only from its resolving gate's instrument evidence (DISPATCH section 7, S9).
  */
 
+import { loadStudioShotElementRegistry } from "../../../src/hosted/studio/shot-element-registry.ts";
+
 export type GraphInput = { readonly selector: string; readonly edge: string };
 
 export type OracleEvidence = {
@@ -453,7 +455,7 @@ function declareSelectorInto(ctx: Ctx, text: string, params: Readonly<Record<str
     return;
   }
   if (base === "production-plan") {
-    put(ctx.acc, name, ctx.input.artifacts.filter((artifact) => ctx.compiled.has(artifact.type)).map((artifact) => ({ artifact: artifact.artifactId, pointer: "" })));
+    put(ctx.acc, name, ctx.input.artifacts.filter((artifact) => ctx.compiled.has(artifact.type)).flatMap(compiledArtifactEntries));
     return;
   }
   const type = base.split("/")[0] ?? base;
@@ -464,7 +466,7 @@ function declareSelectorInto(ctx: Ctx, text: string, params: Readonly<Record<str
     put(ctx.acc, name, docs.map((artifact) => ({ artifact: artifact.artifactId, pointer: "/digest" })));
     return;
   }
-  const entries: Entry[] = docs.map((artifact) => ({ artifact: artifact.artifactId, pointer: "" }));
+  const entries: Entry[] = docs.flatMap(compiledArtifactEntries);
   if (type === "shot-contract" && !wholeCompiled && docs.length > 0) {
     // A compiled shot contract copies the pointers it inherits (L5), so it declares them too.
     for (const [inheritedType, pointers] of Object.entries(derivedShotContractInherits(ctx.input.graph))) {
@@ -542,6 +544,44 @@ function candidateOf(input: OracleInput, entryType: string, shotId: string | nul
   return best?.artifactId;
 }
 
+/** Compiled shot contracts omit authored design; all other authored fields are retained. */
+function compiledArtifactEntries(artifact: OracleArtifact): Entry[] {
+  if (artifact.type !== "shot-contract") return [{ artifact: artifact.artifactId, pointer: "" }];
+  if (artifact.content === null || typeof artifact.content !== "object" || Array.isArray(artifact.content)) return [];
+  return Object.keys(artifact.content).filter((key) => key !== "design").map((key) => ({
+    artifact: artifact.artifactId, pointer: `/${key.replace(/~/g, "~0").replace(/\//g, "~1")}`,
+  }));
+}
+
+/** Declare the element IDs and data fields consumed by this picture reader, not editorial reasons. */
+function pictureDesignEntries(artifact: OracleArtifact, reader: "board-study" | "shot-still" | "take"): Entry[] {
+  const entries: Entry[] = [];
+  const registry = loadStudioShotElementRegistry();
+  const elements = arrayOf(field(field(artifact.content, "design"), "elements"));
+  elements.forEach((choice, index) => {
+    const id = field(choice, "element");
+    if (typeof id !== "string") return;
+    const definition = registry.byId[id];
+    if (definition === undefined) return;
+    const bindings = definition.binds.filter((binding) => binding.reader === reader);
+    if (bindings.length === 0) return;
+    const prefix = `/design/elements/${index}`;
+    entries.push({ artifact: artifact.artifactId, pointer: `${prefix}/element` });
+    const fields = [...new Set(bindings.flatMap((binding) => binding.fields))];
+    if (definition.data.kind === "params") {
+      for (const pointer of fields) entries.push({ artifact: artifact.artifactId, pointer: pointer === "*" ? `${prefix}/params` : `${prefix}/params${pointer}` });
+    } else if (definition.data.kind === "contract") {
+      for (const pointer of definition.data.pointers) {
+        const key = `/${pointer.replace(/~/g, "~0").replace(/\//g, "~1")}`;
+        if (fields.includes("*") || fields.some((field) => field === key || field.startsWith(`${key}/`))) {
+          entries.push({ artifact: artifact.artifactId, pointer });
+        }
+      }
+    }
+  });
+  return entries;
+}
+
 function projectionEntries(ctx: Ctx, key: string, args: string | undefined, params: Readonly<Record<string, string>>): Entry[] {
   const input = ctx.input;
   const pointers = PROJECTION_POINTERS[key];
@@ -556,7 +596,10 @@ function projectionEntries(ctx: Ctx, key: string, args: string | undefined, para
     const type = key === "board-study#revision" ? "board-study" : "shot-contract";
     const artifact = input.artifacts.find((candidate) => candidate.artifactId === argument && candidate.type === type);
     if (artifact === undefined) return [];
-    return [{ artifact: artifact.artifactId, pointer: key === "board-study#revision" ? "/revision" : "/design" }];
+    if (key === "board-study#revision") return [{ artifact: artifact.artifactId, pointer: "/revision" }];
+    const reader = key === "shot-contract#design-for-board-study" ? "board-study"
+      : key === "shot-contract#design-for-shot-still" ? "shot-still" : "take";
+    return pictureDesignEntries(artifact, reader);
   }
   if (key === "passage#previous" || key === "passage#takes") {
     const argument = bindText(args ?? "", params);
