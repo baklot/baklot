@@ -260,6 +260,10 @@ describe("approver rejection of the storyboard under a hold", () => {
     expect(retry.boardChanged).toBe(false);
     expect((await readStudioStudyRequest(w.db, address, "storyboard"))?.state).toBe("complete");
     expect(await deriveStudioBoard(w.rt, address, null)).toEqual(first);
+    // Another delivery ran intent before the board existed. It still owes an intent pass,
+    // even though the request is now complete. A later turn on revision one owes nothing.
+    expect((await advanceStudioStudyPass(w.rt, address, null, undefined, null)).boardChanged).toBe(true);
+    expect((await advanceStudioStudyPass(w.rt, address, null, undefined, 1)).boardChanged).toBe(false);
     expect(w.sent).toHaveLength(0);
   });
 

@@ -5,7 +5,7 @@ import { readStudioArtifact } from "./artifact-store.ts";
 import { deriveStudioBoard } from "./board.ts";
 import { STUDIO_ACT_JOURNAL_OWNER_RESERVE } from "./act-journal-store.ts";
 import { advanceStudioStageReads, StudioFollowOnHeld, type StudioReplayScope } from "./after-act.ts";
-import type { StudioRuntime } from "./contract.ts";
+import { studioArtifactPointerPath, type StudioRuntime } from "./contract.ts";
 import { loadStudioBindingState } from "./controller.ts";
 import { fenceStudioWorkDatabase, type StudioAddress } from "./controller-core.ts";
 import { planStudioStudies, type StudioStudyPlan, type StudioStudyStage } from "./intent-generation.ts";
@@ -185,7 +185,7 @@ export interface StudioStudyPass { readonly boardChanged: boolean; readonly held
  * by a Resume, is the sweep's to advance, so this step starts nothing under a scope. Every direct request is advanced even
  * when another request's reads are held; the held signal is returned so the caller can finish its own step first.
  */
-export async function advanceStudioStudyPass(rt: StudioRuntime, address: StudioAddress, epoch: string | null, scope?: StudioReplayScope): Promise<StudioStudyPass> {
+export async function advanceStudioStudyPass(rt: StudioRuntime, address: StudioAddress, epoch: string | null, scope?: StudioReplayScope, boardAtIntent?: number | null): Promise<StudioStudyPass> {
   if (scope !== undefined) return { boardChanged: false, held: false };
   let boardChanged = false;
   let held = false;
@@ -194,6 +194,12 @@ export async function advanceStudioStudyPass(rt: StudioRuntime, address: StudioA
     const step = await advanceRequest(rt, address, request, epoch, null);
     boardChanged = boardChanged || step.boardChanged;
     held = held || step.heldReads === true;
+  }
+  // A standalone pass reports its own writes. An after-act turn also owes intent any board
+  // published since its first intent pass, even if another delivery completed the request.
+  if (!boardChanged && boardAtIntent !== undefined) {
+    const path = studioArtifactPointerPath(address.accountId, address.productionId, "board");
+    boardChanged = ((await rt.db.get<{ revision: number }>(path))?.revision ?? null) !== boardAtIntent;
   }
   return { boardChanged, held };
 }
