@@ -45,6 +45,7 @@ import { assertPasskey, openBrowserSession, type BrowserSession } from "../brows
 import { requireLoopbackOnly } from "../loopback.ts";
 import { stageJson } from "../stages.ts";
 import { MemoryStateDatabase } from "../../../../packages/pipeline/src/hosted/memory-state.ts";
+import { MemoryGcsStorageDriver } from "../../../../packages/core/src/gcs-driver.ts";
 import { readOnlyStudioDatabase, runStudioRecoveryDrill } from "../../../../packages/pipeline/src/hosted/studio/delivery/drill.ts";
 import { studioStoredBytesOf, studioStoredObjectPath } from "../../../../packages/pipeline/src/hosted/studio/delivery/stored-bytes.ts";
 import type { DeliveryLink } from "../../../../packages/core/src/studio/delivery-link.ts";
@@ -464,7 +465,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const media = local.deps.media;
     requireThat(media, "local media is unavailable");
     const storage = localStudioMediaStorage(media);
-    requireThat(storage, "local media has no in-memory bucket");
+    requireThat(storage?.driver instanceof MemoryGcsStorageDriver, "local media has no in-memory bucket");
     const documents = db.exportDocuments();
     const restored = MemoryStateDatabase.fromDocuments(documents);
     const restoredBefore = JSON.stringify([...restored.exportDocuments()]);
@@ -637,9 +638,11 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const exportMint = await exportMintResponse;
     const exportAnswer: unknown = await exportMint.json();
     requireThat(exportMint.status() === 200 && typeof exportAnswer === "object" && exportAnswer !== null
-      && "line" in exportAnswer && typeof exportAnswer.line === "string"
-      && (await exportRow.innerText()).includes(exportAnswer.line), "export link did not print its server line");
-    const [exportDownload] = await Promise.all([page.waitForEvent("download"), exportRow.locator('[data-action="download"]').click()]);
+      && "linkId" in exportAnswer && typeof exportAnswer.linkId === "string"
+      && "line" in exportAnswer && typeof exportAnswer.line === "string", `unexpected export link response: HTTP ${exportMint.status()}`);
+    const exportLink = exportRow.locator(`.delivery-link[data-link="${exportAnswer.linkId}"]`);
+    requireThat(await exportLink.locator(".delivery-made").innerText() === exportAnswer.line, "export link did not print its server line");
+    const [exportDownload] = await Promise.all([page.waitForEvent("download"), exportLink.locator('[data-action="download"]').click()]);
     const exportStream = await exportDownload.createReadStream();
     requireThat(exportStream, "audit export download has no stream");
     const exportChunks: Buffer[] = [];
@@ -658,12 +661,17 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const sidecarLink = captured.get(sidecar.key);
     const sidecarPath = studioStoredObjectPath(sidecar.digest);
     requireThat(sidecarLink && sidecarPath, "sidecar link or object path is missing");
+    const markerPath = `${sidecarPath}.meta.json`;
     const original = await storage.driver.download(storage.bucket, sidecarPath);
-    requireThat(original && original.bytes.length > 0, "sidecar object is missing");
+    const marker = await storage.driver.stat(storage.bucket, markerPath);
+    requireThat(original && original.bytes.length > 0 && original.metadata.contentType && marker, "sidecar object or marker is missing");
+    const file = { digest: sidecar.digest, bytes: original.bytes.length, mediaType: original.metadata.contentType };
     const corrupt = Uint8Array.from(original.bytes);
     corrupt[0] = corrupt[0]! ^ 1;
+    const corrupted = await storage.driver.upload(storage.bucket, sidecarPath, corrupt, {
+      contentType: file.mediaType, metadata: original.metadata.metadata, precondition: { ifGenerationMatch: original.metadata.generation },
+    });
     try {
-      await storage.driver.upload(storage.bucket, sidecarPath, corrupt, { contentType: original.metadata.contentType, metadata: original.metadata.metadata });
       await page.goto(`${local.origin}/studio/${ADDRESS.productionId}/destinations`, { waitUntil: "load" });
       await page.waitForFunction(() => document.querySelector("main")?.dataset.ready === "true");
       const sidecarRow = page.locator(`.delivery-files > li[data-file="${sidecar.key}"]`);
@@ -692,7 +700,14 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       await page.waitForFunction(() => document.querySelector("main")?.dataset.ready === "true");
       requireThat((await page.locator('li[data-export="3"]').innerText()).includes(third.checkLine), "export 3 did not show its check line");
     } finally {
-      await storage.driver.upload(storage.bucket, sidecarPath, original.bytes, { contentType: original.metadata.contentType, metadata: original.metadata.metadata });
+      // A replacement gets a new timestamp. Only the original fixture marker is stale;
+      // let the immutable store hash the restored bytes and create its own new marker.
+      const replacement = await storage.driver.upload(storage.bucket, sidecarPath, original.bytes, {
+        contentType: file.mediaType, metadata: original.metadata.metadata, precondition: { ifGenerationMatch: corrupted.generation },
+      });
+      requireThat(replacement.generation !== original.metadata.generation, "the sidecar generation did not change");
+      requireThat(await storage.driver.delete(storage.bucket, markerPath, { precondition: { ifGenerationMatch: marker.generation } }), "the fixture marker was not replaced");
+      requireThat(await media.store.staging?.stored(file), "the immutable store rejected the restored sidecar");
     }
     const oldSidecar = await get(page, sidecarLink.path);
     requireThat(oldSidecar.status === 409 && isError(oldSidecar.body, "file_unverified"), "restored sidecar made its old-generation link valid");
