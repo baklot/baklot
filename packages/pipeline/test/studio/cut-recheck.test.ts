@@ -129,8 +129,10 @@ test("the real media boundary refuses judged work and a replaced lease before se
   const instrument: StudioMediaInstrumentEntry = {
     name: "fixture-cut-lock", kind: "media", labels: { probe: "Probe" }, judged: [],
     subject: () => ({ subjects: [{ medium: "document", files: [], input: null, documents: [] }] }),
-    operation: (subject, run) => run.measure.measure({ operation: "fixture-check", subject, checks: run.checks,
-      judge: judged ? { model: { provider: "fixture", model: "fixture" }, identity: null, instructionsDigest: studioDigest("fixture") } : null }),
+    operation: (subject, run) => run.measure.measure({
+      operation: "fixture-check", subject, checks: run.checks,
+      judge: judged ? { model: { provider: "fixture", model: "fixture" }, identity: null, instructionsDigest: studioDigest("fixture") } : null
+    }),
   };
   registry["fixture-cut-lock"] = instrument;
   try {
@@ -141,27 +143,29 @@ test("the real media boundary refuses judged work and a replaced lease before se
       let sent = 0;
       let replacement: Action | null = null;
       const base = studioRuntime(db, fixture.releaseB);
-      const rt = { ...base, clock: () => now, measure: {
-        deadlineMs: 1000,
-        async measure() {
-          forwarded++;
-          const offerAction = await db.get<Action>(hostedActionPath(fixture.address.accountId, actionId));
-          if (!offerAction) throw new Error("missing claim");
-          expect(offerAction.expiresAtMs).toBe(clock() + base.leaseMs + 1000);
-          if (kind === "replacement") {
-            now = offerAction.expiresAtMs! + base.maxClockSkewMs + 1;
-            const production = await new ProductionRepository(db, fixture.address.accountId, { clock: () => now, maxClockSkewMs: base.maxClockSkewMs }).getProduction(fixture.address.productionId);
-            if (!production) throw new Error("missing production");
-            const lease = await new ProductionRepository(db, fixture.address.accountId, { clock: () => now, maxClockSkewMs: base.maxClockSkewMs })
-              .claim(fixture.address.productionId, actionId, production.revision, "successor", "replacement", base.leaseMs, offerAction.workEpoch);
-            if (!lease) throw new Error("successor did not claim");
-            replacement = await db.get<Action>(hostedActionPath(fixture.address.accountId, actionId));
-          }
-          await db.transaction(admitStudioSend);
-          sent++;
-          return { unavailable: "fixture measurement" };
-        },
-      } };
+      const rt = {
+        ...base, clock: () => now, measure: {
+          deadlineMs: 1000,
+          async measure() {
+            forwarded++;
+            const offerAction = await db.get<Action>(hostedActionPath(fixture.address.accountId, actionId));
+            if (!offerAction) throw new Error("missing claim");
+            expect(offerAction.expiresAtMs).toBe(clock() + base.leaseMs + 1000);
+            if (kind === "replacement") {
+              now = offerAction.expiresAtMs! + base.maxClockSkewMs + 1;
+              const production = await new ProductionRepository(db, fixture.address.accountId, { clock: () => now, maxClockSkewMs: base.maxClockSkewMs }).getProduction(fixture.address.productionId);
+              if (!production) throw new Error("missing production");
+              const lease = await new ProductionRepository(db, fixture.address.accountId, { clock: () => now, maxClockSkewMs: base.maxClockSkewMs })
+                .claim(fixture.address.productionId, actionId, production.revision, "successor", "replacement", base.leaseMs, offerAction.workEpoch);
+              if (!lease) throw new Error("successor did not claim");
+              replacement = await db.get<Action>(hostedActionPath(fixture.address.accountId, actionId));
+            }
+            await db.transaction(admitStudioSend);
+            sent++;
+            return { unavailable: "fixture measurement" };
+          },
+        }
+      };
       const offer = await readStudioCutRecheck(rt, fixture.address);
       if (offer.state !== "offered") throw new Error(`fixture not offered: ${JSON.stringify(offer)}`);
       const actionId = offer.actionId;
@@ -214,9 +218,11 @@ test("the admission consent fence follows a copied recording to its original rig
   const original = await audioRecordingFixture();
   const series = await readStudioArtifact(original.db, { ...original.address, artifactId: "series-state" });
   if (!series?.content || typeof series.content !== "object" || Array.isArray(series.content)) throw new Error("original series missing");
-  await writeStudioArtifact(original.db, { ...original.address, artifactId: "series-state", type: "series-state", baseRevision: series.revision.revision,
+  await writeStudioArtifact(original.db, {
+    ...original.address, artifactId: "series-state", type: "series-state", baseRevision: series.revision.revision,
     content: { ...series.content, episodeNumber: 2, inheritance: { kind: "locked", digest: studioDigest("prior") } },
-    author: original.person, origin: "human_edit", summary: "Distinct episode", lineage: { from: "human_input" } }, { clock: AUDIO_CLOCK });
+    author: original.person, origin: "human_edit", summary: "Distinct episode", lineage: { from: "human_input" }
+  }, { clock: AUDIO_CLOCK });
   const target = await audioRecordingFixture({ db: original.db, accountId: original.address.accountId, productionId: "cut-recheck-audio-copy", locked: false });
   try {
     await seedAudioDocuments(original.db, original.address);
@@ -230,8 +236,10 @@ test("the admission consent fence follows a copied recording to its original rig
     }));
     const layer = { kind: "project" as const, projectId: "own" };
     const content = { schemaVersion: 1, members: [{ role: "known_person", id: "other", name: "Other Guest", personId: "other-person", rightsRequired: { likeness: false, voice: true } }] };
-    await writeStudioLayerArtifacts(target.db, target.address.accountId, [{ lineage: { from: "human_input" }, layer, artifactId: "cast", type: "cast",
-      baseRevision: null, content, author: target.person, origin: "human_edit", summary: "Copied cast" }], { clock: AUDIO_CLOCK });
+    await writeStudioLayerArtifacts(target.db, target.address.accountId, [{
+      lineage: { from: "human_input" }, layer, artifactId: "cast", type: "cast",
+      baseRevision: null, content, author: target.person, origin: "human_edit", summary: "Copied cast"
+    }], { clock: AUDIO_CLOCK });
     const first = await readStudioLayerArtifact(target.db, target.address.accountId, layer, "cast");
     if (!first) throw new Error("copied cast missing");
     const copy = { productionId: original.address.productionId, artifactId: "cast", revision: source.revision.revision, digest: source.revision.digest };
@@ -300,7 +308,7 @@ test("a pause after claim prevents settlement from changing any document", async
     afterPause = db.exportDocuments();
   });
   await expect(recheckStudioCut({ ...rt, db: wrapped }, fixture.address, { stageId: "cut-review", expectedEpoch: offer.epoch, recheckDigest: offer.digest, ownerFence: async () => true })).rejects.toMatchObject({ message: "production_paused" });
-  expect(afterPause).toBeDefined();
+  if (!afterPause) throw new Error("the fixture did not pause during the claim");
   expect(db.exportDocuments()).toEqual(afterPause);
 }, 20000);
 
@@ -348,7 +356,7 @@ test("a same-version render requeue refuses before an enqueue or reused claim", 
       afterRequeue = db.exportDocuments();
     });
     await expect(recheckStudioCut({ ...rt, db: wrapped }, fixture.address, { stageId: "cut-review", expectedEpoch: offer.epoch, recheckDigest: offer.digest, ownerFence: async () => true })).rejects.toMatchObject({ code: "view_changed" });
-    expect(afterRequeue).toBeDefined();
+    if (!afterRequeue) throw new Error("the fixture did not requeue the render");
     expect(db.exportDocuments()).toEqual(afterRequeue);
   }
 }, 20000);
@@ -368,9 +376,11 @@ test("pause, archive and new epoch between entry and admission propagate their s
       if (readPath !== path || ++reads !== 2 || !value || typeof value !== "object") return;
       const hold = value as Record<string, unknown>;
       await db.transaction(async (tx) => {
-        if (transition === "archive") tx.set(studioArchivedPath(fixture.address.accountId), { format: "studio-archived-v1", productions: [{
-          productionId: fixture.address.productionId, archivedAt: new Date(clock()).toISOString(), archivedBy: { kind: "person", accountId: fixture.address.accountId },
-        }] });
+        if (transition === "archive") tx.set(studioArchivedPath(fixture.address.accountId), {
+          format: "studio-archived-v1", productions: [{
+            productionId: fixture.address.productionId, archivedAt: new Date(clock()).toISOString(), archivedBy: { kind: "person", accountId: fixture.address.accountId },
+          }]
+        });
         else if (transition === "epoch") tx.set(path, { ...hold, holdId: "00000000-0000-4000-8000-000000000000" });
         else {
           const { release: _release, wake: _wake, ...held } = hold;
@@ -381,7 +391,7 @@ test("pause, archive and new epoch between entry and admission propagate their s
     });
     const message = transition === "pause" ? "production_paused" : transition === "archive" ? "production_archived" : "work_epoch_changed";
     await expect(recheckStudioCut({ ...rt, db: wrapped }, fixture.address, { stageId: "cut-review", expectedEpoch: offer.epoch, recheckDigest: offer.digest, ownerFence: async () => true })).rejects.toMatchObject({ message });
-    expect(afterStop).toBeDefined();
+    if (!afterStop) throw new Error(`the fixture did not trigger ${transition}`);
     expect(db.exportDocuments()).toEqual(afterStop);
   }
 }, 20000);
