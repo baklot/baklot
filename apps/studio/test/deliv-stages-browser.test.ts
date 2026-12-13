@@ -128,6 +128,7 @@ interface StubLink {
 }
 
 const state = {
+  hasDestinations: true,
   released: false, rebuilt: false, timelineReads: [] as string[], timelineFails: false, failed: false, member: false, againRequests: [] as unknown[], againError: "",
   signer: true, voided: false, archive: "exports" as ArchiveCase, archiveDigest: "sha256:view", links: [] as StubLink[], linkCount: 0,
   refusal: null as { readonly status: number; readonly code: string } | null,
@@ -138,6 +139,7 @@ const state = {
 
 /** The delivery stages back to an owner's released production with nothing linked, refused or asked. */
 function resetDelivery(): void {
+  state.hasDestinations = true;
   state.released = false;
   state.member = false;
   state.failed = false;
@@ -268,7 +270,9 @@ function stageView(id: DelivStage): StudioStageView {
     case "destinations":
       return {
         ...base,
-        made: { kind: "document", madeBy: SYSTEM("you"), blocks: [{ type: "list", items: ["Podcast feed: the soundtrack alone", "YouTube: picture and sound with captions"] }, { type: "read", text: SERVER_WORDS.destinations[2] }] },
+        made: state.hasDestinations
+          ? { kind: "document", madeBy: SYSTEM("you"), blocks: [{ type: "list", items: ["Podcast feed: the soundtrack alone", "YouTube: picture and sound with captions"] }, { type: "read", text: SERVER_WORDS.destinations[2] }] }
+          : { kind: "nothing", text: "Nothing made yet." },
         tools: [], files: [], delivery: destinationsDelivery(),
       } as unknown as StudioStageView;
     case "archive":
@@ -427,6 +431,19 @@ describe("the delivery stages' client modules", () => {
       expect({ banned, found: text.includes(banned) }).toEqual({ banned, found: false });
     }
   });
+
+  test("owners can still see release status and get files without a destinations document", async () => {
+    resetDelivery();
+    state.hasDestinations = false;
+    const page = session.page;
+    await open(page, "destinations");
+    expect(await page.locator(".delivery-release").innerText()).toBe(PRE_RELEASE);
+    expect(await page.locator('[data-action="get-link"]').count()).toBe(0);
+    state.released = true;
+    await open(page, "destinations");
+    expect(await page.locator(".delivery-release").innerText()).toBe(RELEASED);
+    expect(await page.locator('[data-action="get-link"]').count()).toBe(RELEASED_FILES.length);
+  }, TIMEOUT_MS);
 
   test("each stage prints its section 7 words exactly, and Destinations offers Get a link for each released file only after release", async () => {
     const page = session.page;
