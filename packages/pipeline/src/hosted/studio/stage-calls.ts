@@ -619,16 +619,16 @@ export async function prepareProspectiveShotSource(
 /**
  * A placed check describes the material a person reviewed. The gate still needs fresh evidence on
  * every release. Once it has that evidence, the run id, tool invocation and time are provenance,
- * not a change to the decision. The entry carries the gate's inputDigest separately.
+ * not a change to the decision. Legacy ungrouped results qualify only on a free-only gate.
  */
 function placedCheckKey(item: WorkflowEvidence, raw: Json): string {
  const parsed = studioInstrumentCheckSchema.safeParse(raw);
  if (!parsed.success) throw new StateValueIntegrityError(`invalid placed check for ${item.evidenceId}`);
  const { instrument, check, result, reasons, decides, measured, medium } = parsed.data;
- const { artifactDigest, rubricDigest, configDigest } = item.binding;
+ const { artifactDigest, inputDigest, rubricDigest, configDigest } = item.binding;
  return studioDigest({
-  unit: item.unitId, gate: item.gate, cost: item.cost ?? null, instrument, check, medium: medium ?? null,
-  artifactDigest, rubricDigest, configDigest, result, reasons,
+  unit: item.unitId, gate: item.gate, cost: item.cost ?? "free", instrument, check, medium: medium ?? null,
+  artifactDigest, inputDigest, rubricDigest, configDigest, result, reasons,
   available: item.instrumentAvailable, decides: item.decides !== false && decides !== false,
   subject: measured ? { input: measured.input, sha256: measured.sha256 } : null,
  });
@@ -650,6 +650,9 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
  if (artifacts.length === 0 || hasPlacedChecks) {
   const view = await loaded.productionView();
   const nodes = studioEvidenceNodes(view.state, scope?.medium);
+  // Aggregate and authority-only records can both be current. Count equal subjects across the
+  // projection, not just within one action. The final sort makes their arrival order irrelevant.
+  let occurrences: Map<string, number> | undefined;
   const items = await Promise.allSettled([...(view.run?.evidence ?? []), ...view.human.evidence].map(async (item) => {
    const selectedEvidence: { id: string; inputDigest: string }[] = [];
    // Final checks runs assembly after these calls. Its later evidence is displayed on both stages, but cannot invalidate the calls that made it possible.
@@ -683,7 +686,6 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
    if (checks !== undefined && !Array.isArray(checks)) throw new StateValueIntegrityError(`invalid checks for ${item.evidenceId}`);
    const recordedChecks = Array.isArray(checks) ? checks : [];
    let claimed = false;
-   let occurrences: Map<string, number> | undefined;
    for (const check of recordedChecks) {
     if (check === null || typeof check !== "object" || Array.isArray(check) || typeof check["instrument"] !== "string" || typeof check["check"] !== "string") throw new StateValueIntegrityError(`invalid check for ${item.evidenceId}`);
     const instrument = check["instrument"];
@@ -696,7 +698,6 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
      // Transitions uses the exact measurement id to project human authority over the reviewed joins.
      if (placed && item.authority === "instrument" && stage.id !== "bridges") {
       const key = placedCheckKey(item, check);
-      // Identical subjects can occur more than once. Count per key so reordering rows cannot move a call.
       occurrences ??= new Map();
       const occurrence = occurrences.get(key) ?? 0;
       occurrences.set(key, occurrence + 1);

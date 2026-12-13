@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentEntry } from "../../src/hosted/studio/instruments/index.ts";
 import type { StageCall } from "../../../core/src/studio/stage-call.ts";
+import { hostedActionId } from "../../src/hosted/controller.ts";
+import type { WorkflowEvidence } from "../../src/hosted/workflow-graph.ts";
 import { readStudioCallBudget, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
 import { readStudioStudyRequest } from "../../src/hosted/studio/study-request.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
@@ -39,6 +41,7 @@ import {
  stageCallFence,
  stageCallState,
  stageViewDigest,
+ studioStageBindingForView,
  studioStageBindingOf,
  studioStageCallPath,
  studioStageCallsHeadPath,
@@ -511,6 +514,49 @@ describe("ordinary stage calls and immutable notes", () => {
    registry[instrument] = original;
   }
  }, 75_000);
+
+ test("legacy and current free checks agree, even when both historical binding formats survive", async () => {
+  const db = await startedProduction();
+  await startStudioIntent(db, ADDRESS, { clock });
+  const release = gateReleaseFor(ADDRESS.productionId);
+  const view = await readStudioProductionView(db, ADDRESS, release);
+  const unit = view.evaluation!.units.find((entry) => entry.unit.id === INTENT_UNIT.id)!;
+  const instrument = "basic-plan-schema";
+  const registry = STUDIO_INSTRUMENTS() as Record<string, StudioInstrumentEntry>;
+  const original = registry[instrument]!;
+  const check = { instrument, check: "valid", result: "pass", reasons: [] };
+  const stage = loadStudioStageRegistry().byId.brief;
+  const project = (evidence: WorkflowEvidence[]) =>
+   studioStageBindingForView(db, ADDRESS, { ...view, run: { ...view.run!, evidence } }, stage);
+  const records = [unit.bindings.plan!, unit.authorityBindings.plan!.instrument!, unit.instrumentBindings.plan!.free!]
+   .map((binding, index): WorkflowEvidence => ({
+    station: "intent", unitId: INTENT_UNIT.id, gate: "plan", authority: "instrument", result: "pass", instrumentAvailable: true,
+    evidenceId: hostedActionId(ADDRESS.productionId, "gate/intent/plan/instrument", studioDigest(binding)),
+    binding, ...(index === 2 ? { cost: "free" } : {}),
+   }));
+  await db.transaction(async (tx) => {
+   for (const item of records) {
+    tx.create(hostedActionPath(ADDRESS.accountId, item.evidenceId), {
+     id: item.evidenceId, productionId: ADDRESS.productionId, status: "succeeded",
+     result: { evidenceId: item.evidenceId, result: item.result, instrumentAvailable: true, checks: [check] },
+    });
+   }
+  });
+  try {
+   registry[instrument] = { ...original, stages: { valid: ["brief"] } };
+   const [aggregate, authority, grouped] = records;
+   const pair = await project([aggregate!, authority!]);
+   expect(pair?.evidence).toHaveLength(2);
+   expect(await project([authority!, aggregate!])).toEqual(pair);
+   const single = await project([grouped!]);
+   expect(single?.evidence).toHaveLength(1);
+   expect(await project([aggregate!])).toEqual(single);
+   expect(await project([authority!])).toEqual(single);
+   expect(pair?.digest).not.toBe(single?.digest);
+  } finally {
+   registry[instrument] = original;
+  }
+ });
 
  test("an evidence-only stage binds live gate evidence and changes when new evidence arrives", async () => {
   const db = await startedProduction();
