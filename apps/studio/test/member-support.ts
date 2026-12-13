@@ -8,7 +8,7 @@ import { studioDigest } from "../../../packages/pipeline/src/hosted/studio/contr
 import type { StudioAddress } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { inviteToStudioProduction, type StudioInvitedRole } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { studioMediaUrl } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
-import { ADDRESS, person } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
+import { ADDRESS, clock, person } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import { identityPath, mintAccountId, writeIdentity } from "../server/identity.ts";
 import { startStudioLocalStack, type StudioLocalStack, type StudioLocalStackOptions } from "../server/local-stack.ts";
 import { passkeyCredentialPath, passkeySummaryPath } from "../server/passkeys.ts";
@@ -59,7 +59,7 @@ export async function serveMemberWorld(db: StateDatabase, release: StudioGateRel
   const { accountId } = address;
   const ownerEmail = options.ownerEmail ?? "owner@example.test";
   const memberEmail = "approver@example.test";
-  const now = options.now ?? (() => Date.UTC(2026, 10, 12, 9));
+  const now = options.now ?? clock;
   const memberId = mintAccountId();
   await db.transaction(async (tx) => {
     tx.create(identityPath(ownerEmail), { format: "studio-identity-v1", accountId, email: ownerEmail, createdAt: now() });

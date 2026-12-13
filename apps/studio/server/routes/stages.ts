@@ -11,6 +11,7 @@ import { productionMedium } from "../../../../packages/pipeline/src/hosted/studi
 import { readStudioTranscripts } from "../../../../packages/pipeline/src/hosted/studio/audio/transcripts.ts";
 import { captureStudioAudioConsent, studioAudioReviewConsent, studioConsentHeldLine } from "../../../../packages/pipeline/src/hosted/studio/audio/consent.ts";
 import { readStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
+import { openStudioMemberReview } from "../../../../packages/pipeline/src/hosted/studio/member-open.ts";
 import { readScopedStudioHome, readScopedStudioFrame, readScopedStudioStageView } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
 import { readStudioHomeGroups } from "../../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import { isStudioProductionArchived } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
@@ -252,6 +253,9 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
         await guarded(async () => {
           const access = await accessOf(rt, ctx, session);
           const options = await optionsOf(rt, access.address.accountId, timeZoneOf(ctx.url.searchParams.get("tz")), session.accountId);
+          if (access.viewer.kind === "member" && (stageId === "storyboard" || stageId === "cut-review")) {
+            await openStudioMemberReview(rt, access, stageId, options);
+          }
           const view = await readScopedStudioStageView(rt, access, stageId, options, (accountId) => listAgentGrants({ db: rt.db }, accountId));
           if (stageId === "pages" && !("imported" in view && view.imported === true) && "blocks" in view.made) {
             const blocks = view.made.blocks;

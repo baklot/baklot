@@ -366,6 +366,31 @@ function greenlightMemberAccess(address: StudioAddress, actor: Principal, access
  return access;
 }
 
+/** Open the ready picture review for an invited approver without preparing a decision or starting work. */
+export async function openStudioGreenlightForMember(
+ db: StateDatabase,
+ address: StudioAddress,
+ input: { readonly access: StudioAccess; readonly release: StudioGateRelease },
+ options: StudioClockOptions = {},
+): Promise<StudioReviewVersion | null> {
+ const access = input.access;
+ if (access.viewer.kind !== "member" || access.viewer.role !== "approver"
+  || access.authorization.kind !== "member" || access.person.accountId === address.accountId
+  || access.address.accountId !== address.accountId || access.address.productionId !== address.productionId) return null;
+ greenlightMemberAccess(address, access.person, access);
+ const workEpoch = options.expectedEpoch !== undefined ? options.expectedEpoch : (await readStudioWorkFence(db, address)).epoch;
+ await db.transaction((tx) => assertStudioAccessCurrent(tx, access));
+ const policy = await readStudioPolicy(db, address);
+ const medium = (await readStudioCommission(db, address))?.medium ?? "picture";
+ if (medium !== "picture" || studioEligibility(policy, access.person, studioGreenlightStage(medium), address.accountId) === null) return null;
+ const read = await readStudioGreenlightView(db, address, input.release);
+ if (!read.ok) return null;
+ return greenlightVersion(db, address, {
+  release: input.release, digest: read.digest, eligibleReviewersByRole: eligibleReviewersOf(policy, address.accountId),
+  binding: read.view.greenlight, access,
+ }, { ...options, expectedEpoch: workEpoch });
+}
+
 /**
  * Prepares one person's greenlight (L55, L56). It refuses, writing nothing: an actor who may not greenlight; a prepare before
  * the plan or board gate lacks evidence for one of its authorities on the live binding; a viewing digest unequal to the live view; a reject

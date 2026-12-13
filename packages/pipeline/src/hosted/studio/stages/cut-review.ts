@@ -1,5 +1,7 @@
 import { readStageAgentState } from "../agent-records.ts";
-import { StudioAccessRefused } from "../access.ts";
+import { StudioAccessRefused, type StudioAccess } from "../access.ts";
+import type { StudioGateRelease } from "../../../../../core/src/studio/gate-release.ts";
+import { memberRequestDatabase } from "../member-fence.ts";
 import type { StageCall } from "../../../../../core/src/studio/stage-call.ts";
 import type { StateDatabase } from "../../production-state.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
@@ -12,7 +14,7 @@ import { cutLockLine, cutLockReadiness } from "../editorial/readiness.ts";
 import { editorialMeasurements } from "../editorial/measurements.ts";
 import { studioTransitionsRole } from "../joins/applicability.ts";
 import { readStudioReviewChallenge, type StudioDecisionWritePreparation } from "../review.ts";
-import { prepareStudioRoundCall, recordStudioRoundCall, studioRoundView, type StudioRoundStage } from "../rounds.ts";
+import { openStudioRound, prepareStudioRoundCall, recordStudioRoundCall, studioRoundStanding, studioRoundView, type StudioRoundStage } from "../rounds.ts";
 import { readStageBinding, readStageCalls, readStageCallsHead, readStageSourceFence, stageCallState, type StudioStageCallsHead, type StudioStageSourceFence } from "../stage-calls.ts";
 import { loadStudioStageRegistry } from "../stage-registry.ts";
 import type { StudioAddress, StudioReader } from "../controller-core.ts";
@@ -91,6 +93,22 @@ export function fencedCutRuntime(rt: StudioRuntime, address: StudioAddress, fenc
     }),
   }, rt.db);
   return { ...rt, db };
+}
+
+/** Open only a ready cut on behalf of an eligible member, fenced by their current access. */
+export async function openStudioCutReviewForMember(rt: StudioRuntime, address: StudioAddress, access: StudioAccess, release: StudioGateRelease) {
+  if (access.viewer.kind !== "member" || access.viewer.role !== "approver"
+    || access.authorization.kind !== "member" || access.address.accountId !== address.accountId
+    || access.address.productionId !== address.productionId) return null;
+  const reads = { release, agentGrants: [] };
+  const readiness = await cutLockReadiness(rt, address, access.person, reads);
+  if (!readiness.ready) return null;
+  const fence = await readCutLockCalls({ ...rt, release }, address);
+  const round = cutRound(fence);
+  const { view, standing } = await studioRoundStanding(rt, address, access.person, round, reads);
+  if (!view.ready || view.version !== null) return null;
+  const fenced = fencedCutRuntime({ ...rt, db: memberRequestDatabase(rt.db, access), release }, address, fence);
+  return openStudioRound(fenced, address, round, { replaces: standing.current, deliveryRuntime: rt });
 }
 
 export const decision: StudioStageDecisionHandler = {

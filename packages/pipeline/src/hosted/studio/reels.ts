@@ -490,6 +490,7 @@ export async function renderStudioReel(
 /** Queues a review copy only while the planned reel and its inputs remain current. */
 export async function requestStudioReelReviewMedia(
   input: StudioRuntime, address: StudioAddress, stage: StudioReelStage, expectedEpoch: string | null, timing: StudioReelTiming = { animatic: null },
+  reviewStage: StudioReelStage | "shot-review" = stage,
 ): Promise<StudioReviewMediaRequestResult> {
   const rt: StudioRuntime = { ...input, db: (await fenceStudioWorkDatabase(input.db, address, expectedEpoch)).db };
   if (!rt.media) throw new StudioReelUnavailable("the media store is unavailable");
@@ -506,7 +507,7 @@ export async function requestStudioReelReviewMedia(
   const source = studioReelReviewSource(plan, {
     revision: current.revision.revision, digest: current.revision.digest, mediaType: stored.mediaType,
     inputs: current.revision.inputs, inputDigest: current.revision.inputDigest,
-  }, address, stage);
+  }, address, reviewStage);
   if (!sameStudioCommitFence(fence, await studioCommitFence(rt.db, address))) throw new StudioReelUnavailable("the artifacts or reviews moved while the review was planned");
   return requestStudioReviewMedia(rt as StudioRuntime & { media: NonNullable<StudioRuntime["media"]> }, address, source, null, async (tx) => {
     const pointer = await tx.get<StudioPointer>(studioArtifactPointerPath(address.accountId, address.productionId, artifactId));
