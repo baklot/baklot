@@ -7,7 +7,7 @@ import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedActionPath, hostedProductionPath, ProductionRepository, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { publishJsonValue } from "../../src/hosted/state-values.ts";
 import { loadStudioArtifacts, readStudioArtifact, studioArtifactFence, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
-import { INTENT_UNIT, studioArtifactIndexPath, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioProductionScope, type StudioArtifactIndex } from "../../src/hosted/studio/contract.ts";
+import { INTENT_UNIT, studioArtifactIndexPath, studioArtifactPointerPath, studioArtifactRevisionPath, studioDigest, studioProductionScope, type StudioArtifactIndex, type StudioInstrumentCheck } from "../../src/hosted/studio/contract.ts";
 import { enqueueStudioGateAction, finishStudioGateAction, readStudioProductionView, startStudioIntent } from "../../src/hosted/studio/controller.ts";
 import { effectiveStudioArtifacts, loadStudioLayers } from "../../src/hosted/studio/effective.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
