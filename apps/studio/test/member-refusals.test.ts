@@ -7,29 +7,22 @@ import { MemoryGcsStorageDriver } from "../../../packages/core/src/gcs-driver.ts
 import { writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { openStudioTakeRound } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
 import { createStudioMediaStore } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
-import type { StudioGateRelease } from "../../../packages/core/src/studio/gate-release.ts";
-import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { hostedProductionPath, type StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioDigest, studioReviewConsumedPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { studioWebAuthnChallenge } from "../../../packages/pipeline/src/hosted/studio/greenlight.ts";
-import { inviteToStudioProduction } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
 import { escalationDecision } from "../../../packages/pipeline/src/hosted/studio/production-handlers.ts";
 import { readStudioReviewChallenge } from "../../../packages/pipeline/src/hosted/studio/review.ts";
-import type { StudioStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import type { StudioStageView } from "../web/api.ts";
 import { STUDIO_STAGE_MODULES } from "../../../packages/pipeline/src/hosted/studio/stages/index.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/title.ts";
 import { ACCOUNT, ADDRESS, OPTIONS, clock, opening, person } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import { DEPS, acceptStage, acceptedWorld, exhaustedStillWorld, stillRoundOpen, takesMade } from "../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
 import { studioRuntimeOf } from "../server/app.ts";
-import { identityPath, mintAccountId, writeIdentity } from "../server/identity.ts";
-import { startStudioLocalStack, type StudioLocalStack, type StudioLocalStackOptions } from "../server/local-stack.ts";
-import { passkeyCredentialPath, passkeySummaryPath } from "../server/passkeys.ts";
-import { csrfTokenFor, openSession, sessionCookieName } from "../server/session.ts";
-import { testBundleDirectory } from "./bundle.ts";
 import { assertionFor } from "./greenlight-support.ts";
-import { enrollPasskey, send, type Session } from "./integration-change-support.ts";
-import type { SoftwareAuthenticator } from "./software-authenticator.ts";
-import type { LoopbackResponse } from "./support.ts";
+import {
+  changedBetween, closeMemberWorlds, counterOf, errorOf, ownerConfirmsPrice, prepareCall as prepare, recordCall as record,
+  serveMemberWorld as serve, storeOf, viewOf, type MemberWorld as World,
+} from "./member-support.ts";
 
 /*
  * Slice S0 of the member decision binding: the service refuses a member at the front door, over the real routes with a real passkey
@@ -38,49 +31,8 @@ import type { LoopbackResponse } from "./support.ts";
  * `choose` would pick a paid model; the second is Sources with its still round open, a round the member may decide.
  */
 
-const OWNER_EMAIL = "owner@example.test";
-const MEMBER_EMAIL = "approver@example.test";
 const PRODUCTION = ADDRESS.productionId;
-/** The world's own clock: its records are dated here, so the server reads the same time. */
-const NOW = Date.UTC(2026, 10, 12, 9, 0, 0);
-
-interface World {
-  readonly stack: StudioLocalStack;
-  readonly db: MemoryStateDatabase;
-  readonly owner: Session;
-  readonly ownerAuth: SoftwareAuthenticator;
-  readonly member: Session;
-  readonly memberAuth: SoftwareAuthenticator;
-  readonly release: StudioGateRelease;
-}
-
-const stacks: StudioLocalStack[] = [];
-afterAll(async () => { for (const stack of stacks) await stack.close(); });
-
-async function sessionOf(stack: StudioLocalStack, accountId: string, email: string): Promise<Session> {
-  let token = "";
-  await stack.deps.db.transaction(async (tx) => { token = openSession(tx, { accountId, email, origin: "email_code", now: NOW, fresh: true }); });
-  return { cookie: `${sessionCookieName(stack.deps.config)}=${token}`, csrf: csrfTokenFor(token), accountId };
-}
-
-/** The studio over a fixture world's own store, with the owner and one invited approver signed in, each with a passkey. `seed` runs once the approver is invited, before the studio starts. */
-async function serve(db: StateDatabase, release: StudioGateRelease, options: { readonly catalog?: StudioLocalStackOptions["catalog"]; readonly seed?: (memberId: string) => Promise<void> } = {}): Promise<World> {
-  if (!(db instanceof MemoryStateDatabase)) throw new Error("the fixture world is in memory");
-  const memberId = mintAccountId();
-  await db.transaction(async (tx) => {
-    // The fixture made the owner's account. Sign-in finds an account by its address, and a passkey is enrolled on it.
-    tx.create(identityPath(OWNER_EMAIL), { format: "studio-identity-v1", accountId: ACCOUNT, email: OWNER_EMAIL, createdAt: NOW });
-    tx.create(passkeySummaryPath(ACCOUNT), { format: "studio-passkey-summary-v1", active: 0, complete: true });
-    writeIdentity(tx, MEMBER_EMAIL, memberId, NOW);
-  });
-  await inviteToStudioProduction({ db, clock: () => NOW }, ADDRESS, { owner: person(ACCOUNT), email: MEMBER_EMAIL, role: "approver", mintAccount: async () => memberId });
-  await options.seed?.(memberId);
-  const stack = await startStudioLocalStack({ db, accounts: [OWNER_EMAIL], release, clock: { now: () => NOW }, bundleDir: await testBundleDirectory(), ...(options.catalog === undefined ? {} : { catalog: options.catalog }) });
-  stacks.push(stack);
-  const owner = await sessionOf(stack, ACCOUNT, OWNER_EMAIL);
-  const member = await sessionOf(stack, memberId, MEMBER_EMAIL);
-  return { stack, db, release, owner, ownerAuth: await enrollPasskey(stack, owner), member, memberAuth: await enrollPasskey(stack, member) };
-}
+afterAll(closeMemberWorlds);
 
 /** Shot review in escalation. The studio offers the catalog the fixture world offers, which names the models of other families, so a paid model is on offer. */
 async function escalationWorld(): Promise<World> {
@@ -145,42 +97,6 @@ async function takeRoundWorld(): Promise<World> {
   });
 }
 
-const stagePath = (stageId: string, tail: string) => `/api/studio/productions/${PRODUCTION}/stages/${stageId}${tail}`;
-
-async function viewOf(world: World, session: Session, stageId: string): Promise<StudioStageView> {
-  const reply = await send(world.stack, "GET", stagePath(stageId, ""), { cookie: session.cookie });
-  expect(reply.status).toBe(200);
-  return JSON.parse(reply.body) as StudioStageView;
-}
-
-const prepare = (world: World, session: Session, stageId: string, json: unknown) => send(world.stack, "POST", stagePath(stageId, "/calls/prepare"), { ...session, json });
-const record = (world: World, session: Session, stageId: string, challengeId: string, response: unknown) => send(world.stack, "POST", stagePath(stageId, "/calls/record"), { ...session, json: { challengeId, response } });
-
-/** Spend authority: what a member's accept starts is paid only at a price the owner confirmed for that call, so the owner confirms it first. */
-async function ownerConfirmsPrice(world: World, stageId: string): Promise<void> {
-  const view = await viewOf(world, world.owner, stageId) as StudioStageView & { call: { startsDigest?: string } };
-  if (view.call.startsDigest === undefined) throw new Error(`${stageId} shows the owner no priced accept to confirm`);
-  const confirmed = await send(world.stack, "POST", stagePath(stageId, "/price"), { ...world.owner, json: { viewDigest: view.viewDigest, startsDigest: view.call.startsDigest, call: "accept" } });
-  expect(confirmed.status).toBe(200);
-}
-
-function errorOf(reply: LoopbackResponse): string {
-  const body: unknown = JSON.parse(reply.body);
-  if (typeof body !== "object" || body === null || !("error" in body) || typeof body.error !== "string") throw new Error(`no refusal in ${reply.body}`);
-  return body.error;
-}
-
-/** Every document of the store by path, as a digest. A refused call must leave all of it as it found it: no consent, challenge, decision, journal act, action or counter. */
-function storeOf(db: MemoryStateDatabase): Map<string, string> {
-  const stored: unknown = Reflect.get(db, "documents");
-  if (!(stored instanceof Map)) throw new Error("the memory store keeps no documents map");
-  return new Map([...stored].map(([path, value]) => [path, studioDigest(value)]));
-}
-
-function changedBetween(before: Map<string, string>, after: Map<string, string>): string[] {
-  return [...new Set([...before.keys(), ...after.keys()])].filter((path) => before.get(path) !== after.get(path)).sort();
-}
-
 /** The ceiling the page carries on a choice, in micro-USD. The view type omits it; the served choice has it, null for a free one. */
 function ceilingOf(choice: object): number | null {
   const ceiling: unknown = Reflect.get(choice, "maximumMicros");
@@ -193,12 +109,6 @@ function paidChoice(view: StudioStageView): string {
   const choice = view.call.choices.find((item) => item.enabled && item.id.startsWith("model:") && (ceilingOf(item) ?? 0) > 0);
   if (choice === undefined) throw new Error(`no enabled model choice with a bounded ceiling is offered: ${JSON.stringify(view.call.choices.map((item) => [item.id, item.enabled, ceilingOf(item)]))}`);
   return choice.id;
-}
-
-async function counterOf(world: World, session: Session, auth: SoftwareAuthenticator): Promise<number> {
-  const stored = await world.db.get<{ readonly counter: number }>(passkeyCredentialPath(session.accountId, auth.credentialId));
-  if (stored === null) throw new Error("the passkey is not enrolled");
-  return stored.counter;
 }
 
 test("a member's choose is refused and writes no consent and no challenge", async () => {
