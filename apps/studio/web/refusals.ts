@@ -320,6 +320,8 @@ export function stageRefusal(error: unknown): string {
       case "file_not_released": return "That file is not part of the current release.";
       case "file_unverified": return "That file does not match its digest, so no link was made.";
       case "signer_unavailable": return "The studio cannot make links here.";
+      case "link_stopped": return "This link has stopped working. Make a new one.";
+      case "link_limit": return "This production cannot keep more links.";
       case "export_running": return "An audit export is already being made.";
       case "nothing_to_make_again": return "There is nothing to make again here.";
       case "choice_unavailable":
