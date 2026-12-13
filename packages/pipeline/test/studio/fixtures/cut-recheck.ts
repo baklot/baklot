@@ -1,5 +1,10 @@
+import { generateKeyPairSync, sign } from "node:crypto";
+import { costAttestationSigningBytes, type VerifiedCostAttestationStatement } from "../../../src/hosted/cost-attestation.ts";
 import { studioEditorialRenderId } from "../../../../core/src/studio/editorial-render.ts";
 import { hostedArtifactPath, hostedArtifactProductionGrantPath } from "../../../src/hosted/artifact-grants.ts";
+import { readOperationLedger } from "../../../src/hosted/operation-ledger.ts";
+import { hostedOperationPath, type ProviderOperation } from "../../../src/hosted/operation-state.ts";
+import { settleStudioOperation } from "../../../src/hosted/studio/settlement.ts";
 import { writeStudioArtifact } from "../../../src/hosted/studio/artifact-store.ts";
 import { CUT_UNIT, studioDigest } from "../../../src/hosted/studio/contract.ts";
 import { enqueueStudioGateAction, finishStudioGateAction, readStudioProductionView } from "../../../src/hosted/studio/controller.ts";
@@ -21,7 +26,27 @@ export async function seedRecheckableCut(db: MemoryStateDatabase, options: { rea
   const owner = person(accountId);
   const { release: releaseA } = await seedF3(db, { clock, address, ownerAccountId: accountId, generatedTakeFrames: FLOW_TAKE_FRAMES });
   await lockIntent(db, releaseA, owner, address);
-  await passAllShots(db, runtimeOf(releaseA, spend, undefined, accountId), releaseA, { address });
+  const worker = runtimeOf(releaseA, spend, undefined, accountId);
+  await passAllShots(db, worker, releaseA, { address });
+  // These provider transports are wire fakes; settle their zero-cost fixture invoices through the accounting path.
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  for (const entry of await readOperationLedger(db, accountId, address.productionId)) {
+    const operation = await db.get<ProviderOperation>(hostedOperationPath(accountId, entry.operationId));
+    if (operation?.state !== "result_ready") throw new Error(`fixture operation is not result_ready: ${entry.operationId}`);
+    if (!operation.dispatchNonce) throw new Error("fixture operation has no dispatch nonce");
+    const statement: VerifiedCostAttestationStatement = {
+      schema: 1, accountId, operationId: operation.id, dispatchNonce: operation.dispatchNonce,
+      providerJobId: operation.providerJobId, provider: operation.provider, model: operation.model,
+      credentialRevision: operation.credentialRevision, actualMicros: 0, invoiceReference: `local-fake-${operation.id}`,
+      invoiceDate: "2026-11-12", signerId: "cut-recheck-fixture",
+    };
+    const outcome = await settleStudioOperation(db, address, operation.id, {
+      store: worker.artifacts, readBytes: async (digest) => worker.artifacts.bytesOf(digest).bytes,
+      resolveCredential: async () => null, clock, trustedCostSignerKeys: { "cut-recheck-fixture": publicKey },
+      attestations: [{ statement, signature: sign(null, costAttestationSigningBytes(statement), privateKey).toString("base64") }],
+    });
+    if (outcome.status !== "settled") throw new Error(`fixture settlement did not complete: ${JSON.stringify(outcome)}`);
+  }
   await passAudio(db, releaseA, address);
   const takes = await takeRefs(db, F3_SHOT_IDS, address);
   for (const [artifactId, content] of [["timeline", f3Timeline(takes, FLOW_TAKE_FRAMES)], ["sound-edit", f3SoundEdit(FLOW_TAKE_FRAMES)]] as const) {
