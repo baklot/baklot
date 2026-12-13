@@ -13,7 +13,7 @@ import { validateStageNote, validateStageNoteAnswer, validateStageNoteWithdrawal
 import { hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { hostedOperationPath, type ProviderOperation } from "../operation-state.ts";
 import { hostedActionId } from "../controller.ts";
-import type { WorkflowBinding } from "../workflow-graph.ts";
+import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import { assertStateMutationBudget, bufferedTransaction, loadJsonValue, verifyPublishedJsonValue, StateValueIntegrityError } from "../state-values.ts";
 import { isStudioMediaAnchor, studioAnchorShot, StudioAnchorRefused, validateStudioAnchor, type StudioAnchorTargets } from "./anchors.ts";
 import { assertStudioAccessCurrent, type StudioAccess } from "./access.ts";
@@ -31,6 +31,7 @@ import { stageCallState } from "./stage-call-state.ts";
 import { studioTransitionsRole } from "./joins/applicability.ts";
 import { prepareStudioStudyRequest, readStudioStudyRequest, STUDIO_STUDY_REQUEST_FORMAT, studioStudyForCall, studioStudyRequestPath, type PreparedStudioStudyRequest, type StudioStudyRequest } from "./study-request.ts";
 import { STUDIO_INSTRUMENTS, studioCheckOnStage, studioInstrumentOnStage } from "./instruments/index.ts";
+import { studioInstrumentCheckSchema } from "./production-checks.ts";
 import { isImportedState } from "./imported-kind.ts";
 import { isStudioState, STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "./kind.ts";
 import { STUDIO_GATE_RELEASE } from "./release-data.ts";
@@ -615,6 +616,24 @@ export async function prepareProspectiveShotSource(
  return { database: db, bindingSource, candidateId, revalidatePreimage };
 }
 
+/**
+ * A placed check describes the material a person reviewed. The gate still needs fresh evidence on
+ * every release. Once it has that evidence, the run id, tool invocation and time are provenance,
+ * not a change to the decision. The entry carries the gate's inputDigest separately.
+ */
+function placedCheckKey(item: WorkflowEvidence, raw: Json): string {
+ const parsed = studioInstrumentCheckSchema.safeParse(raw);
+ if (!parsed.success) throw new StateValueIntegrityError(`invalid placed check for ${item.evidenceId}`);
+ const { instrument, check, result, reasons, decides, measured, medium } = parsed.data;
+ const { artifactDigest, rubricDigest, configDigest } = item.binding;
+ return studioDigest({
+  unit: item.unitId, gate: item.gate, cost: item.cost ?? null, instrument, check, medium: medium ?? null,
+  artifactDigest, rubricDigest, configDigest, result, reasons,
+  available: item.instrumentAvailable, decides: item.decides !== false && decides !== false,
+  subject: measured ? { input: measured.input, sha256: measured.sha256 } : null,
+ });
+}
+
 /** Computes one stage binding from the shared source. The caller checks the source after its last projection. */
 export async function stageBindingFrom(db: StateDatabase, address: StudioAddress, loaded: StudioStageBindingSource, stage: StudioStageDefinition, scope?: StudioStageScope, includePlacedChecks = true): Promise<StudioStageBinding> {
  validStage(stage.id);
@@ -664,6 +683,7 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
    if (checks !== undefined && !Array.isArray(checks)) throw new StateValueIntegrityError(`invalid checks for ${item.evidenceId}`);
    const recordedChecks = Array.isArray(checks) ? checks : [];
    let claimed = false;
+   let occurrences: Map<string, number> | undefined;
    for (const check of recordedChecks) {
     if (check === null || typeof check !== "object" || Array.isArray(check) || typeof check["instrument"] !== "string" || typeof check["check"] !== "string") throw new StateValueIntegrityError(`invalid check for ${item.evidenceId}`);
     const instrument = check["instrument"];
@@ -673,8 +693,18 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
      : owners.some((node) => stationOf(node.station) === stage.id) || (owners.length === 0 && selectors.some((selector) => selector.authority === "instrument" && (selector.instrument === undefined || selector.instrument === instrument)));
     if (selected) {
      const placed = STUDIO_INSTRUMENTS()[instrument]?.stages?.[check["check"]]?.some((id) => stationOf(id) === stage.id) === true;
-     const fact = placed ? { check } : { check, result: outcome["result"], available: outcome["instrumentAvailable"] ?? null };
-     selectedEvidence.push({ id: `${item.evidenceId}/${instrument}/${check["check"]}/${studioDigest(fact)}`, inputDigest: item.binding.inputDigest });
+     // Transitions uses the exact measurement id to project human authority over the reviewed joins.
+     if (placed && item.authority === "instrument" && stage.id !== "bridges") {
+      const key = placedCheckKey(item, check);
+      // Identical subjects can occur more than once. Count per key so reordering rows cannot move a call.
+      occurrences ??= new Map();
+      const occurrence = occurrences.get(key) ?? 0;
+      occurrences.set(key, occurrence + 1);
+      selectedEvidence.push({ id: `placed/${key}/${occurrence}`, inputDigest: item.binding.inputDigest });
+     } else {
+      const fact = placed ? { check } : { check, result: outcome["result"], available: outcome["instrumentAvailable"] ?? null };
+      selectedEvidence.push({ id: `${item.evidenceId}/${instrument}/${check["check"]}/${studioDigest(fact)}`, inputDigest: item.binding.inputDigest });
+     }
     }
    }
    if (item.authority === "agent" && !claimed && selectors.some((selector) => selector.authority === "agent")) {

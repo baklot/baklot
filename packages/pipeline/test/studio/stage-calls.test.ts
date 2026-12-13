@@ -1,4 +1,8 @@
 import { describe, expect, test } from "bun:test";
+import { STUDIO_INSTRUMENTS, type StudioInstrumentEntry } from "../../src/hosted/studio/instruments/index.ts";
+import type { StageCall } from "../../../core/src/studio/stage-call.ts";
+import { readStudioCallBudget, studioCallBudgetId } from "../../src/hosted/studio/call-budget.ts";
+import { readStudioStudyRequest } from "../../src/hosted/studio/study-request.ts";
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { hostedActionPath, hostedProductionPath, ProductionRepository, type Json, type Production, type StateDatabase, type StateTransaction } from "../../src/hosted/production-state.ts";
 import { publishJsonValue } from "../../src/hosted/state-values.ts";
@@ -35,6 +39,7 @@ import {
  stageCallFence,
  stageCallState,
  stageViewDigest,
+ studioStageBindingOf,
  studioStageCallPath,
  studioStageCallsHeadPath,
  studioStageNoteAnswerPath,
@@ -49,9 +54,9 @@ import {
 import { gateReleaseFor } from "./fixtures/synthetic-production.ts";
 import { ADDRESS, OWNER, STRANGER, clock, runtimeOver, startedProduction } from "./fixtures/change-harness.ts";
 
-async function briefView(db: MemoryStateDatabase): Promise<StudioStageCallView> {
+async function briefView(db: MemoryStateDatabase, release = STUDIO_GATE_RELEASE()): Promise<StudioStageCallView> {
  const stage = loadStudioStageRegistry().byId.brief;
- const { binding, source } = await readStageBinding(db, ADDRESS, stage);
+ const { binding, source } = await readStageBinding(db, ADDRESS, stage, release);
  const callsHead = await readStageCallsHead(db, ADDRESS, stage.id);
  const notesHead = await readStageNotesHead(db, ADDRESS, stage.id);
  const calls = await readStageCalls(db, ADDRESS, stage.id, callsHead);
@@ -412,6 +417,100 @@ describe("ordinary stage calls and immutable notes", () => {
   });
   await expect(readStageBinding(db, ADDRESS, loadStudioStageRegistry().byId.brief)).rejects.toThrow("invalid production series-state");
  });
+
+ test("a fresh check on unchanged material restores the same call without another approval or continuation", async () => {
+  const db = await startedProduction();
+  await startStudioIntent(db, ADDRESS, { clock });
+  const instrument = "basic-plan-schema";
+  const registry = STUDIO_INSTRUMENTS() as Record<string, StudioInstrumentEntry>;
+  const original = registry[instrument]!;
+  const release = gateReleaseFor(ADDRESS.productionId);
+  const pins = release.instruments[instrument]!;
+  const rt = { ...runtimeOver(db, null), release };
+  const repository = new ProductionRepository(db, ADDRESS.accountId, { clock, maxClockSkewMs: 1000 });
+  const measure = {
+   input: ["production-plan"], sha256: studioDigest("same plan"), command: ["check", "plan"], values: { elapsed: 1 },
+   ran: "2026-11-12T09:00:00.000Z", tool: "check", toolVersion: "1", read: null,
+  };
+  const row: StudioInstrumentCheck = { instrument, check: "valid", result: "pass", reasons: [], measured: measure };
+  const run = async (checks: StudioInstrumentCheck[]) => {
+   const enqueued = await enqueueStudioGateAction(db, ADDRESS, { unit: INTENT_UNIT, gate: "plan", authority: "instrument" }, { release, clock, maxClockSkewMs: 1000 });
+   const lease = await repository.claim(ADDRESS.productionId, enqueued.action.id, enqueued.production.revision, "runner", `claim-${enqueued.action.id}`, 60_000);
+   if (lease === null) throw new Error("plan action could not be claimed");
+   const evidenceId = `ev-${enqueued.action.id}`;
+   const result = checks.some((check) => check.result === "fail") ? "fail" : "pass";
+   await finishStudioGateAction(db, ADDRESS, {
+    lease, expectedRevision: enqueued.production.revision,
+    outcome: { result, evidenceId, instrumentAvailable: true, detail: "Plan checked", checks }
+   }, { clock, maxClockSkewMs: 1000 });
+   return evidenceId;
+  };
+  const current = async () => stageCallState(await readStageCalls(db, ADDRESS, "brief"), (await briefView(db, release)).binding.digest);
+  try {
+   registry[instrument] = { ...original, stages: { valid: ["brief"] } };
+   const firstId = await run([row]);
+   const first = await briefView(db, release);
+   expect(first.binding.evidence).toHaveLength(1);
+
+   // Existing calls remain readable, but their per-run evidence cannot authorize a new binding.
+   const legacy: StageCall = {
+    schemaVersion: 1, id: "call_legacy", stageId: "brief", productionId: ADDRESS.productionId, actor: OWNER,
+    createdAt: new Date(clock()).toISOString(), call: "accept", noteIds: [], version: first.version,
+    binding: studioStageBindingOf(first.binding.artifacts, [{
+     id: `${firstId}/${instrument}/valid/${studioDigest({ check: row })}`, inputDigest: first.binding.evidence[0]!.inputDigest,
+    }])
+   };
+   await db.transaction(async (tx) => {
+    tx.create(studioStageCallPath(ADDRESS, "brief", legacy.id), legacy);
+    tx.create(studioStageCallsHeadPath(ADDRESS, "brief"), { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: ADDRESS.productionId, stageId: "brief", callIds: [legacy.id] });
+   });
+   expect(await current()).toBeNull();
+   const view = await briefView(db, release);
+   const { callId } = await recordStageCall(rt, ADDRESS, { person: OWNER, call: "accept", clientViewDigest: view.viewDigest, view });
+   const journal = await readStudioActJournal(db, ADDRESS);
+   expect((await current())?.id).toBe(callId);
+   pins.implementationDigest = studioDigest("second implementation");
+   expect(await current()).toBeNull();
+   const rerun = { ...row, measured: { ...measure, ran: "2026-11-13T00:00:00.000Z", toolVersion: "2", command: ["recheck"], values: { elapsed: 3 } } };
+   expect(await run([rerun])).not.toBe(firstId);
+   expect((await current())?.id).toBe(callId);
+   expect(await readStudioActJournal(db, ADDRESS)).toEqual(journal);
+   expect(await readStudioCallBudget(db, ADDRESS, studioCallBudgetId("stage_call", callId))).toBeNull();
+   expect(await readStudioStudyRequest(db, ADDRESS, "storyboard")).toBeNull();
+   expect(await readStudioStudyRequest(db, ADDRESS, "proof-of-concept")).toBeNull();
+   registry[instrument] = original;
+   expect(await current()).toBeNull();
+   registry[instrument] = { ...original, stages: { valid: ["brief"] } };
+   expect((await current())?.id).toBe(callId);
+
+   const anotherSubject = { ...row, measured: { ...measure, sha256: studioDigest("another subject") } };
+   const changed: StudioInstrumentCheck[][] = [
+    [{ ...row, result: "fail" }], [{ ...row, reasons: ["changed"] }], [{ ...row, decides: false }],
+    [{ ...row, measured: { ...measure, input: ["other plan"] } }], [anotherSubject], [row, row, anotherSubject],
+   ];
+   for (const [index, checks] of changed.entries()) {
+    pins.controls.document = studioDigest({ controls: index });
+    await run(checks);
+    expect(await current()).toBeNull();
+   }
+   const repeated = await briefView(db, release);
+   expect(repeated.binding.evidence).toHaveLength(3);
+   pins.controls.document = studioDigest("different order");
+   await run([anotherSubject, rerun, row]);
+   const reordered = await briefView(db, release);
+   expect(reordered.binding.digest).toBe(repeated.binding.digest);
+   const other = await recordStageCall(rt, ADDRESS, { person: OWNER, call: "accept", clientViewDigest: reordered.viewDigest, view: reordered });
+   expect((await current())?.id).toBe(other.callId);
+   pins.controls.document = studioDigest("original material");
+   await run([row]);
+   expect((await current())?.id).toBe(callId);
+   const calls = await readStageCalls(db, ADDRESS, "brief");
+   expect(calls.map((call) => call.id)).toEqual([legacy.id, callId, other.callId]);
+   expect(calls[0]).toEqual(legacy);
+  } finally {
+   registry[instrument] = original;
+  }
+ }, 75_000);
 
  test("an evidence-only stage binds live gate evidence and changes when new evidence arrives", async () => {
   const db = await startedProduction();

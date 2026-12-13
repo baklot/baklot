@@ -14,7 +14,7 @@ const measuredSchema = z.object({
  tool: z.string().min(1), toolVersion: z.string().min(1),
  read: z.object({ model: modelRefSchema, instructionsDigest: digestSchema }).strict().nullable(),
 }).strict();
-const checkSchema = z.object({
+export const studioInstrumentCheckSchema = z.object({
  instrument: z.string().min(1), check: z.string().min(1), result: z.enum(["pass", "fail", "held"]),
  reasons: z.array(z.string()), decides: z.literal(false).optional(), medium: controlMediumSchema.optional(),
  measured: measuredSchema.optional(),
@@ -64,7 +64,7 @@ export async function readStudioProductionChecks(rt: StudioRuntime, address: Stu
   if (outcome.checks === undefined) return { unitId: evidence.unitId, checks: [] };
   if (!Array.isArray(outcome.checks)) throw new StateValueIntegrityError(`gate evidence ${evidence.evidenceId} has invalid checks`);
   const checks = outcome.checks.map((raw): StudioShotCheck => {
-   const parsed = checkSchema.safeParse(raw);
+   const parsed = studioInstrumentCheckSchema.safeParse(raw);
    if (!parsed.success) throw new StateValueIntegrityError(`gate evidence ${evidence.evidenceId} has an invalid check`);
    const { medium, measured, decides, ...base } = parsed.data;
    const check: StudioInstrumentCheck = {
