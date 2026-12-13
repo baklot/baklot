@@ -57,6 +57,7 @@ describe("every gate runner call in the service's sources carries the drain guar
       "packages/pipeline/src/hosted/studio/agent-work.ts:runFreeIntentInstruments",
       "packages/pipeline/src/hosted/studio/production-work.ts:advanceStudio",
       "packages/pipeline/src/hosted/studio/editorial/gates.ts:runStudioGate",
+      "packages/pipeline/src/hosted/studio/editorial/cut-recheck.ts:runStudioGate",
       "apps/studio/server/runtime.ts:resumeStudioInstrumentGates",
     ]) expect(seen).toContain(expected);
   });

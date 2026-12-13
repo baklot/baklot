@@ -12,6 +12,7 @@ import { readStudioTranscripts } from "../../../../packages/pipeline/src/hosted/
 import { captureStudioAudioConsent, studioAudioReviewConsent, studioConsentHeldLine } from "../../../../packages/pipeline/src/hosted/studio/audio/consent.ts";
 import { readStudioArtifact } from "../../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { readScopedStudioHome, readScopedStudioFrame, readScopedStudioStageView } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
+import { readStudioCutRecheckOffer, STUDIO_CUT_RECHECK_STAGES, type StudioCutRecheckStage } from "../../../../packages/pipeline/src/hosted/studio/editorial/cut-recheck.ts";
 import { readStudioHomeGroups } from "../../../../packages/pipeline/src/hosted/studio/shared-views.ts";
 import { isStudioProductionArchived } from "../../../../packages/pipeline/src/hosted/studio/production-listing.ts";
 import { readStudioArchivedView } from "../../../../packages/pipeline/src/hosted/studio/production-archive.ts";
@@ -277,7 +278,9 @@ export function stageRoutes(rt: StudioRuntime): StudioRouteModule {
               }
             }
           }
-          ctx.json(200, view);
+          const recheck = session.standing === "owner" && access.viewer.kind === "owner" && (STUDIO_CUT_RECHECK_STAGES as readonly string[]).includes(stageId)
+            ? await readStudioCutRecheckOffer(rt, access.address, stageId as StudioCutRecheckStage) : null;
+          ctx.json(200, recheck === null ? view : { ...view, recheck });
         });
       },
     },

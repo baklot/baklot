@@ -538,13 +538,13 @@ async function ensureMedia(db: StateDatabase, seeded: { readonly address: F3Seed
  * `ownerAccountId` selects a different fixture owner, for example the account behind a local browser session.
  * `generatedMeasures` declares what the three generated shots are measured against (`measures` of their contracts: the medium that picks a take's control set, and the text and track declarations); without it they declare none.
  */
-export async function seedF3(db: StateDatabase, options: { readonly clock: () => number; readonly takeFrames?: number; readonly generatedTakeFrames?: number; readonly resolution?: F3Resolution; readonly ownerAccountId?: string; readonly reviewRoute?: "agent" | "human"; readonly editorialPolicy?: boolean; readonly unarmedInstruments?: readonly string[]; readonly unarmed?: readonly string[]; readonly substitutions?: F3Substitutions; readonly generatedMeasures?: Json; readonly custom?: { readonly address: F3Seeded["address"]; readonly documents: readonly Doc[]; readonly shotIds: readonly string[]; readonly cueIds: readonly string[]; readonly soundId?: string; readonly mediaDigest: (artifactId: string) => Promise<string | null> } }): Promise<F3Seeded> {
+export async function seedF3(db: StateDatabase, options: { readonly clock: () => number; readonly address?: F3Seeded["address"]; readonly takeFrames?: number; readonly generatedTakeFrames?: number; readonly resolution?: F3Resolution; readonly ownerAccountId?: string; readonly reviewRoute?: "agent" | "human"; readonly editorialPolicy?: boolean; readonly unarmedInstruments?: readonly string[]; readonly unarmed?: readonly string[]; readonly substitutions?: F3Substitutions; readonly generatedMeasures?: Json; readonly custom?: { readonly address: F3Seeded["address"]; readonly documents: readonly Doc[]; readonly shotIds: readonly string[]; readonly cueIds: readonly string[]; readonly soundId?: string; readonly mediaDigest: (artifactId: string) => Promise<string | null> } }): Promise<F3Seeded> {
   const { clock } = options;
   const owner: Principal = options.ownerAccountId === undefined ? OWNER : { kind: "person", accountId: options.ownerAccountId };
   if (options.takeFrames !== undefined && options.generatedTakeFrames !== undefined) throw new Error("takeFrames and generatedTakeFrames are mutually exclusive");
   const takeFrames = checkedTakeFrames(options.takeFrames);
   const generatedTakeFrames = checkedTakeFrames(options.generatedTakeFrames);
-  const address = options.custom?.address ?? { accountId: F3_ACCOUNT_ID, productionId: F3_PRODUCTION_ID };
+  const address = options.custom?.address ?? options.address ?? { accountId: F3_ACCOUNT_ID, productionId: F3_PRODUCTION_ID };
   const shotIds = options.custom?.shotIds ?? F3_SHOT_IDS;
   const cueIds = options.custom?.cueIds ?? F3_CUE_IDS;
   const soundId = options.custom?.soundId ?? "sound/bed-room/1";
