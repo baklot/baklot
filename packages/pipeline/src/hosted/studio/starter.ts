@@ -76,7 +76,7 @@ const SHOT_CONTRACT: Json = {
   end: { beatId: "SAMPLE-B01", anchor: "end", offsetMs: 0 },
  },
  subjectAction: "The lantern brightens.",
- cameraMotion: "Locked wide.",
+ cameraMotion: "Static wide.",
  sound: "No source sound.",
  referenceRequirements: ["Use a fictional setting."],
  continuity: { withinShot: ["The lantern remains on the ledge."] },
