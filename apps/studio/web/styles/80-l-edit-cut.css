@@ -8,6 +8,27 @@
 }
 .stage-page:is([data-stage="cut"], [data-stage="continuity"], [data-stage="sound-edit"], [data-stage="cut-review"], [data-stage="picture"], [data-stage="mix"], [data-stage="titles-captions"], [data-stage="qc"]) .stage-made > p.read + p.read { margin-top: -4px; }
 
+/* Check the cut again (the owner's, on Continuity and Cut review): one block under How it was checked, above the tools
+   and the agents. Its edge is the stale patch of the Out of date it answers; while other work holds the production, the
+   edge is neutral and the line stands alone. */
+.stage-page:is([data-stage="continuity"], [data-stage="cut-review"]) .cut-recheck {
+  margin-top: 14px;
+  padding: 14px 18px 16px 20px;
+  border-radius: var(--r-control);
+  background: rgb(var(--nd-tint) / 0.34);
+  box-shadow: inset 4px 0 0 var(--stale), inset 0 0 0 1px var(--hair);
+}
+.stage-page:is([data-stage="continuity"], [data-stage="cut-review"]) .cut-recheck[data-recheck="busy"] { box-shadow: inset 4px 0 0 var(--pending), inset 0 0 0 1px var(--hair); }
+.stage-page:is([data-stage="continuity"], [data-stage="cut-review"]) .cut-recheck-line { max-width: 64ch; font-weight: 600; line-height: 1.5; overflow-wrap: anywhere; }
+.stage-page:is([data-stage="continuity"], [data-stage="cut-review"]) .cut-recheck[data-recheck="busy"] .cut-recheck-line { font-weight: 500; color: var(--ink-2); }
+.stage-page:is([data-stage="continuity"], [data-stage="cut-review"]) .cut-recheck .toolbar { margin-top: 12px; }
+.stage-page:is([data-stage="continuity"], [data-stage="cut-review"]) .cut-recheck-status { margin-top: 10px; color: var(--ink-2); font-weight: 600; overflow-wrap: anywhere; }
+.stage-page:is([data-stage="continuity"], [data-stage="cut-review"]) .cut-recheck-status:empty { display: none; }
+
 @media (max-width: 700px) {
   .stage-page:is([data-stage="cut"], [data-stage="continuity"], [data-stage="sound-edit"], [data-stage="cut-review"], [data-stage="picture"], [data-stage="mix"], [data-stage="titles-captions"], [data-stage="qc"]) .stage-made > p.read { padding-inline: 18px 16px; }
+  .stage-page:is([data-stage="continuity"], [data-stage="cut-review"]) .cut-recheck { padding: 12px 14px 14px 16px; }
+  /* The fixed Stage and Details tabs (30-stage.css) take the bottom 60px: 8px either side of a 44px button. The button, and
+     what it says under itself, scroll into view 16px above them, from Tab as from a press. */
+  .stage-page:is([data-stage="continuity"], [data-stage="cut-review"]) .cut-recheck :is(button, [role="status"], [role="alert"]) { scroll-margin-bottom: calc(76px + env(safe-area-inset-bottom)); }
 }

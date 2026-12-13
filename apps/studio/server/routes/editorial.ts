@@ -2,8 +2,7 @@ import { creativeStationSchema } from "../../../../packages/core/src/studio/comm
 import { studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
 import { studioDigest, type StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { advanceEditorial } from "../../../../packages/pipeline/src/hosted/studio/editorial/advance.ts";
-import { recheckStudioCut, STUDIO_CUT_RECHECK_STAGES, StudioCutRecheckRefused, type StudioCutRecheckStage } from "../../../../packages/pipeline/src/hosted/studio/editorial/cut-recheck.ts";
-import type { StateTransaction } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { isStudioCutRecheckStage, recheckStudioCut, StudioCutRecheckRefused } from "../../../../packages/pipeline/src/hosted/studio/editorial/cut-recheck.ts";
 import { readEditorialRender } from "../../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
 import { assertStudioWorkActive } from "../../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import type { StageId } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
@@ -94,7 +93,7 @@ export function editorialRoutes(rt: StudioRuntime): StudioRouteModule {
         const session = await requireSignedInWrite(ctx, { members: true });
         if (session.standing !== "owner") throw new HttpError(404, "not_found");
         const stageId = editorialStageOf(ctx);
-        if (!(STUDIO_CUT_RECHECK_STAGES as readonly string[]).includes(stageId)) throw new HttpError(404, "not_found");
+        if (!isStudioCutRecheckStage(stageId)) throw new HttpError(404, "not_found");
         await guarded(async () => {
           const access = await accessOf(rt, ctx, session.accountId);
           if (access.viewer.kind !== "owner") throw new HttpError(404, "not_found");
@@ -110,8 +109,10 @@ export function editorialRoutes(rt: StudioRuntime): StudioRouteModule {
           if (checkOwner === undefined) throw new Error("the owner fence is missing");
           const person = { kind: "person" as const, accountId: session.accountId };
           try {
-            const result = await recheckStudioCut(rt, access.address, { expectedEpoch: epoch, recheckDigest, ownerFence: (tx: StateTransaction) => checkOwner(tx, session.accountId, person) });
-            ctx.json(200, { productionId: access.address.productionId, stageId: stageId as StudioCutRecheckStage, ...result });
+            const result = await recheckStudioCut(rt, access.address, {
+              stageId, expectedEpoch: epoch, recheckDigest, ownerFence: (tx) => checkOwner(tx, session.accountId, person),
+            });
+            ctx.json(200, { productionId: access.address.productionId, stageId, ...result });
           } catch (error) {
             if (!(error instanceof StudioCutRecheckRefused)) throw error;
             if (error.code === "not_found") throw new HttpError(404, "not_found");

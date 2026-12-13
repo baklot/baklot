@@ -31,7 +31,7 @@ test("a resumed unchanged cut offers a check after only its tool pin moves", asy
   const edited = db.exportDocuments();
   expect(await readStudioCutRecheck(studioRuntime(db, fixture.releaseB), fixture.address)).toEqual({ state: "none", reason: "not_ready" });
   if (offer.state !== "offered") throw new Error("no original offer");
-  await expect(recheckStudioCut(studioRuntime(db, fixture.releaseB), fixture.address, { expectedEpoch: offer.epoch, recheckDigest: offer.digest, ownerFence: async () => true })).rejects.toMatchObject({ code: "not_offered", reason: "not_ready" });
+  await expect(recheckStudioCut(studioRuntime(db, fixture.releaseB), fixture.address, { stageId: "cut-review", expectedEpoch: offer.epoch, recheckDigest: offer.digest, ownerFence: async () => true })).rejects.toMatchObject({ code: "not_offered", reason: "not_ready" });
   expect(db.exportDocuments()).toEqual(edited);
 }, 15000);
 
@@ -45,7 +45,7 @@ test("the owner-specific seed contains a usable program and a focused check runs
   if (offer.state !== "offered") throw new Error("no offer");
   const before = db.exportDocuments();
   const count = (await readStudioProductionView(db, fixture.address, fixture.releaseB)).run!.evidence.length;
-  const result = await recheckStudioCut(rt, fixture.address, { expectedEpoch: offer.epoch, recheckDigest: offer.digest, ownerFence: async () => true });
+  const result = await recheckStudioCut(rt, fixture.address, { stageId: "cut-review", expectedEpoch: offer.epoch, recheckDigest: offer.digest, ownerFence: async () => true });
   expect(result.actionId).toBe(offer.actionId);
   expect(result.result).toBe("env_blocked");
   const action = await db.get<Action>(hostedActionPath(fixture.address.accountId, result.actionId));
@@ -68,13 +68,13 @@ test("an owner authority refusal does not create an action", async () => {
   const offer = await readStudioCutRecheck(rt, fixture.address);
   if (offer.state !== "offered") throw new Error("no offer");
   const before = db.exportDocuments();
-  await expect(recheckStudioCut(rt, fixture.address, { expectedEpoch: offer.epoch, recheckDigest: offer.digest, ownerFence: async () => false })).rejects.toMatchObject({ code: "not_found" } satisfies Partial<StudioCutRecheckRefused>);
+  await expect(recheckStudioCut(rt, fixture.address, { stageId: "cut-review", expectedEpoch: offer.epoch, recheckDigest: offer.digest, ownerFence: async () => false })).rejects.toMatchObject({ code: "not_found" } satisfies Partial<StudioCutRecheckRefused>);
   expect(db.exportDocuments()).toEqual(before);
-  await expect(recheckStudioCut(rt, fixture.address, { expectedEpoch: offer.epoch, recheckDigest: "stale", ownerFence: async () => true })).rejects.toMatchObject({ code: "view_changed" });
-  await expect(recheckStudioCut(rt, fixture.address, { expectedEpoch: "00000000-0000-4000-8000-000000000000", recheckDigest: offer.digest, ownerFence: async () => true })).rejects.toMatchObject({ message: "work_epoch_changed" });
+  await expect(recheckStudioCut(rt, fixture.address, { stageId: "cut-review", expectedEpoch: offer.epoch, recheckDigest: "stale", ownerFence: async () => true })).rejects.toMatchObject({ code: "view_changed" });
+  await expect(recheckStudioCut(rt, fixture.address, { stageId: "cut-review", expectedEpoch: "00000000-0000-4000-8000-000000000000", recheckDigest: offer.digest, ownerFence: async () => true })).rejects.toMatchObject({ message: "work_epoch_changed" });
   expect(db.exportDocuments()).toEqual(before);
   let authorityReads = 0;
-  await expect(recheckStudioCut(rt, fixture.address, { expectedEpoch: offer.epoch, recheckDigest: offer.digest, ownerFence: async () => ++authorityReads === 1 })).rejects.toMatchObject({ code: "not_found" });
+  await expect(recheckStudioCut(rt, fixture.address, { stageId: "cut-review", expectedEpoch: offer.epoch, recheckDigest: offer.digest, ownerFence: async () => ++authorityReads === 1 })).rejects.toMatchObject({ code: "not_found" });
   expect(await db.get(hostedActionPath(fixture.address.accountId, offer.actionId))).toBeNull();
   expect(await outstandingStudioActions(db, fixture.address)).toEqual([]);
 }, 15000);
@@ -87,7 +87,7 @@ test("never-resumed, paused and unchecked cuts do not offer or perform a check",
   const snapshot = db.exportDocuments();
   await pauseProduction(db, fixture.address);
   expect(await readStudioCutRecheck(rt, fixture.address)).toEqual({ state: "none", reason: "not_active" });
-  await expect(recheckStudioCut(rt, fixture.address, { expectedEpoch: "00000000-0000-4000-8000-000000000000", recheckDigest: "old", ownerFence: async () => true })).rejects.toMatchObject({ message: "production_paused" });
+  await expect(recheckStudioCut(rt, fixture.address, { stageId: "cut-review", expectedEpoch: "00000000-0000-4000-8000-000000000000", recheckDigest: "old", ownerFence: async () => true })).rejects.toMatchObject({ message: "production_paused" });
   const resumed = MemoryStateDatabase.fromDocuments(snapshot);
   await resumedHold(resumed, fixture.address);
   expect(await readStudioCutRecheck(studioRuntime(resumed, fixture.releaseB), fixture.address)).toEqual({ state: "none", reason: "no_prior_check" });
@@ -107,7 +107,7 @@ test("a busy production refuses without writing and concurrent owners run at mos
   }));
   expect((await readStudioCutRecheck(rt, fixture.address)).state).toBe("busy");
   const blocked = db.exportDocuments();
-  await expect(recheckStudioCut(rt, fixture.address, { expectedEpoch: offer.epoch, recheckDigest: offer.digest, ownerFence: async () => true })).rejects.toMatchObject({ code: "busy" });
+  await expect(recheckStudioCut(rt, fixture.address, { stageId: "cut-review", expectedEpoch: offer.epoch, recheckDigest: offer.digest, ownerFence: async () => true })).rejects.toMatchObject({ code: "busy" });
   expect(db.exportDocuments()).toEqual(blocked);
   const queued = MemoryStateDatabase.fromDocuments(initial);
   const pending = await enqueueStudioGateAction(queued, fixture.address, { unit: CUT_UNIT, gate: "cut_lock", authority: "instrument", cost: "free" }, { ...OPTIONS, release: fixture.releaseB, expectedEpoch: offer.epoch });
@@ -122,15 +122,17 @@ test("a busy production refuses without writing and concurrent owners run at mos
   await held.transaction(async (tx) => tx.set(hostedActionPath(fixture.address.accountId, pending.action.id), { ...pending.action, authorizedEpoch: null }));
   expect((await readStudioCutRecheck(studioRuntime(held, fixture.releaseB), fixture.address)).state).toBe("busy");
   const agentWaiting = MemoryStateDatabase.fromDocuments(initial);
-  await agentWaiting.transaction(async (tx) => tx.create(hostedActionPath(fixture.address.accountId, "pending-agent"), { ...pending.action, id: "pending-agent", payload: { format: "studio-gate-action-v1", authority: "agent" } }));
+  await agentWaiting.transaction(async (tx) => tx.create(hostedActionPath(fixture.address.accountId, "pending-agent"), {
+    ...pending.action, id: "pending-agent", payload: { ...pending.action.payload as Record<string, unknown>, authority: "agent" },
+  }));
   expect((await readStudioCutRecheck(studioRuntime(agentWaiting, fixture.releaseB), fixture.address)).state).toBe("offered");
-  const reused = await recheckStudioCut(queuedRt, fixture.address, { expectedEpoch: offer.epoch, recheckDigest: offer.digest, ownerFence: async () => true });
+  const reused = await recheckStudioCut(queuedRt, fixture.address, { stageId: "cut-review", expectedEpoch: offer.epoch, recheckDigest: offer.digest, ownerFence: async () => true });
   expect(reused.actionId).toBe(pending.action.id);
   expect(await outstandingStudioActions(queued, fixture.address)).toEqual([]);
   const concurrent = MemoryStateDatabase.fromDocuments(initial);
   const shared = studioRuntime(concurrent, fixture.releaseB);
   const results = await Promise.allSettled([1, 2].map(() => recheckStudioCut(shared, fixture.address, {
-    expectedEpoch: offer.epoch, recheckDigest: offer.digest, ownerFence: async () => true,
+    stageId: "cut-review", expectedEpoch: offer.epoch, recheckDigest: offer.digest, ownerFence: async () => true,
   })));
   expect(results.filter((entry) => entry.status === "fulfilled")).toHaveLength(1);
   const rejected = results.find((entry) => entry.status === "rejected");

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
 import { ensureStudioTitle } from "../../../packages/pipeline/src/hosted/studio/commission.ts";
-import { readStudioCutRecheck } from "../../../packages/pipeline/src/hosted/studio/editorial/cut-recheck.ts";
+import type { StudioCutRecheckOffer } from "../../../packages/pipeline/src/hosted/studio/editorial/cut-recheck.ts";
 import { seedRecheckableCut } from "../../../packages/pipeline/test/studio/fixtures/cut-recheck.ts";
 import { clock } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import { studioRuntimeOf } from "../server/app.ts";
@@ -33,13 +33,22 @@ test("the owner can request one focused recheck and other callers cannot", async
   await admitMember(db, seed.address, { ownerEmail: "cut-owner@example.test", accountId: "cut-member", role: "delegate" });
   const rt = { ...studioRuntimeOf(deps), release: seed.releaseB };
   await withServer(deps, [stageRoutes(rt), editorialRoutes(rt)], async (port) => {
-    const stage = `/api/studio/productions/${seed.address.productionId}/stages/continuity`;
+    const stages = `/api/studio/productions/${seed.address.productionId}/stages`;
+    const stage = `${stages}/cut-review`;
     const view = await request(port, "GET", stage, owner);
     expect(view.status).toBe(200);
-    const offer = await readStudioCutRecheck(rt, seed.address);
+    const offer = view.body.recheck as StudioCutRecheckOffer;
     expect(offer.state).toBe("offered");
-    if (offer.state !== "offered") throw new Error("fixture has no recheck");
+    expect(offer.digest).toMatch(/^sha256:[0-9a-f]{64}$/);
     const body = { viewDigest: view.body.viewDigest, recheckDigest: offer.digest };
+    // This pack places its only cut instrument on Cut review, not Continuity.
+    const unplaced = await request(port, "GET", `${stages}/continuity`, owner);
+    expect(unplaced.status, JSON.stringify(unplaced.body)).toBe(200);
+    expect(typeof unplaced.body.viewDigest).toBe("string");
+    expect(unplaced.body.recheck).toBeUndefined();
+    expect(await request(port, "POST", `${stages}/continuity/recheck-cut`, owner, {
+      ...body, viewDigest: unplaced.body.viewDigest,
+    })).toMatchObject({ status: 409, body: { error: "not_offered" } });
     const memberView = await request(port, "GET", stage, member);
     expect(memberView.status).toBe(200);
     expect(memberView.body.recheck).toBeUndefined();
