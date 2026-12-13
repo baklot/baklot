@@ -113,9 +113,11 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
  if (typeof displayedCeiling === "number" && !confirmed && (input.call === "accept" ? view.startsMediaWork?.accept : view.startsMediaWork?.sendBack) !== false)
   throw new StudioStageCallRefused("price_unconfirmed", "Confirm the price shown before making this call.");
  const agent = await readStageAgentState(rt.db, address, input.stageId);
- if (input.stageId === "shot-plan" && input.call === "accept" && input.candidate === undefined && agent.candidate?.state === "accepted"
-  && (await readStudioShotAcceptance(rt.db, address, agent.candidate.candidateId))?.state === "pending")
+ if (input.stageId === "shot-plan" && input.call === "accept" && input.candidate === undefined && agent.candidate?.state === "accepted") {
+  const pending = await readStudioShotAcceptance(rt.db, address, agent.candidate.candidateId);
+  if (pending?.state === "pending" && studioDigest(pending.shotRefs) === studioDigest(view.binding.artifacts))
   throw new StudioStageCallRefused("not_ready", "The accepted shot list is waiting for its checks.");
+ }
  if (input.call === "send_back" && isStudioEditorialStage(input.stageId)
   && (await readAgentExecutor(rt.db, address.accountId)).choice === "studio") {
   const ceiling = view.startsCeilings?.sendBack;
@@ -143,7 +145,7 @@ export async function studioStageCall(rt: StudioRuntime, address: StudioAddress,
    guard: async (reader: StudioReader) => {
     if (input.call === "accept" || input.stageId !== "bridges") await assertStageCallReviewMediaCurrent(reader, address, view);
     if (input.stageId === "bridges" && input.call === "send_back") await assertTransitionsRevisionAllowed(reader, rt.db, address);
-    if (editorial) await assertStudioPriceFence(reader, address, priceFence);
+    if (editorial || input.stageId === "shot-plan") await assertStudioPriceFence(reader, address, priceFence);
    },
    ...(ports === undefined ? {} : { ports })
   };

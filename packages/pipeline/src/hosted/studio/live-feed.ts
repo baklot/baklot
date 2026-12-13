@@ -133,6 +133,7 @@ export const STUDIO_LIVE_FAMILIES: Readonly<Record<string, StudioLiveFamily>> = 
   ...family("none", "work", "A recovery marker retains a stale result digest; the completed action updates the production.", ["stalePictureResults"]),
   ...family("none", "work", "A call-to-acceptance index is written with the stage call and owner acceptance, which notify their audiences.", ["shotAcceptanceCalls"]),
   ...family("none", "work", "The shot acceptance read fence is written with the owner's acceptance record, which already notifies the owner.", ["shotAcceptanceState"]),
+  ...family("none", "work", "A shot-call executor fence is written in the same commit as its stage call, which already notifies its audience.", ["callExecutors"]),
   ...family("owner", "team", "Invitations are the owner's to send and to read; a member's page shows none.", ["invitations", "invitationIndex"]),
   ...family("owner", "work", "Final checks can report a production refusal whose details are intended for the owner.", ["editorialStatus"]),
   ...family("owner", "work", "Delivery work reports mastering and package progress and failures to the owner.", ["deliveryWork"]),

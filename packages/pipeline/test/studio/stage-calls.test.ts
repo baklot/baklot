@@ -35,6 +35,7 @@ import {
  stageCallFence,
  stageCallState,
  stageViewDigest,
+ studioCallExecutorPath,
  studioStageCallPath,
  studioStageCallsHeadPath,
  studioStageNoteAnswerPath,
@@ -543,7 +544,7 @@ describe("ordinary stage calls and immutable notes", () => {
  });
 
  test("every record and head path is a Firestore document path", () => {
-  const paths = [studioStageCallsHeadPath(ADDRESS, "brief"), studioStageCallPath(ADDRESS, "brief", "call_example"), studioStageNotesHeadPath(ADDRESS, "brief"), studioStageNotePath(ADDRESS, "brief", "note_example"), studioStageNoteAnswerPath(ADDRESS, "brief", "note_example"), studioStageNoteWithdrawalPath(ADDRESS, "brief", "note_example")];
+  const paths = [studioStageCallsHeadPath(ADDRESS, "brief"), studioStageCallPath(ADDRESS, "brief", "call_example"), studioCallExecutorPath(ADDRESS, "call_example"), studioStageNotesHeadPath(ADDRESS, "brief"), studioStageNotePath(ADDRESS, "brief", "note_example"), studioStageNoteAnswerPath(ADDRESS, "brief", "note_example"), studioStageNoteWithdrawalPath(ADDRESS, "brief", "note_example")];
   for (const path of paths) expect(path.split("/").length % 2).toBe(0);
  });
 });

@@ -52,8 +52,9 @@ import type { StudioReviewRenditionRef } from "./model-call.ts";
 import { readStudioReviewChallenge } from "./review.ts";
 import { HUMAN_CURRENCY_KEYS } from "./human-currency.ts";
 import { studioReviewMediaFor, studioReviewMediaFrom, type StudioReviewMediaRead } from "./review-media.ts";
+import { StudioProductionWaiting } from "./held-gates.ts";
 import {
-  loadStageBindingSource, noteStates, readStageCalls, readStageCallsHead, readStageNotes, readStageNoteSends, studioStageBindingOf,
+  loadStageBindingSource, noteStates, studioShotCallExecutorMatches, readStageCalls, readStageCallsHead, readStageNotes, readStageNoteSends, studioStageBindingOf,
   readStageSourceFence, stageBindingFrom, stageCallState, studioStageNotesHeadPath, type StudioStageBindingSource, type StudioStageBinding, type StudioStageCallsHead, type StudioStageSourceFence,
 } from "./stage-calls.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry, studioEvidenceStation, type StudioStageScope } from "./stage-registry.ts";
@@ -1057,6 +1058,10 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
   let finished: StudioAgentWorkRecord | null = null;
   let transitionsSendBack: StageCall | null = null;
   if (act.kind === "stage_call") {
+    if (act.stageId === "shot-plan" && !await studioShotCallExecutorMatches(rt.db, address, act.callId, "follow-on")) {
+      if (preview !== undefined) return { workIds: [], dispatch: false };
+      throw new StudioProductionWaiting();
+    }
     const binding = env.bindings.get(act.stageId);
     const calls = env.calls.get(act.stageId) ?? [];
     const latest = calls.at(-1);
@@ -1281,6 +1286,9 @@ async function advanceAgentWorkOnce(rt: StudioRuntime, address: StudioAddress, a
     const release = expectedEpoch === null ? null : await readStudioReviewedRelease(tx, address, expectedEpoch);
     const heldJournal = scope === undefined && expectedEpoch !== null ? await readStudioActJournal(tx, address) : null;
     const [index, open, choice] = await Promise.all([readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), readAgentExecutor(tx, address.accountId), activeProduction(tx, address), assertEnvironment(tx, address, env)]);
+    if (act.kind === "stage_call" && act.stageId === "shot-plan" && !await studioShotCallExecutorMatches(tx, address, act.callId, "follow-on", choice)) {
+      throw new StudioProductionWaiting();
+    }
     const storedCommission = await tx.get(`${hostedProductionPath(address.accountId, address.productionId)}/commission/current`);
     if ((storedCommission === null ? null : studioDigest(storedCommission)) !== (commission?.digest ?? null)) throw new StateConflict("view_changed");
     for (const [stageId, digest] of watchedNotes) {
@@ -1704,6 +1712,7 @@ async function gateWorkOrigin(
   if (act.kind === "commission") return commission === null ? null
     : { kind: "commission", stageId: "brief", id: address.productionId, at: commission.at, person: commission.person };
   if (act.kind === "stage_call") {
+    if (act.stageId === "shot-plan" && !await studioShotCallExecutorMatches(rt.db, address, act.callId, "follow-on")) return null;
     const binding = env.bindings.get(act.stageId);
     const call = binding === undefined ? null : stageCallState(env.calls.get(act.stageId) ?? [], binding.digest);
     return call?.id === act.callId ? { kind: "stage_call", stageId: act.stageId, id: call.id, at: call.createdAt, person: call.actor } : null;
@@ -1919,6 +1928,9 @@ async function advanceAgentGateWorkOnce(rt: StudioRuntime, address: StudioAddres
       readAgentWorkIndex(tx, address), readAgentWorkOpen(tx, address.accountId), readAgentExecutor(tx, address.accountId),
       activeProduction(tx, address), assertEnvironment(tx, address, env),
     ]);
+    if (act.kind === "stage_call" && act.stageId === "shot-plan" && !await studioShotCallExecutorMatches(tx, address, act.callId, "follow-on", choice)) {
+      throw new StudioProductionWaiting();
+    }
     if (canonicalStateJson(index) !== canonicalStateJson(observedIndex)) throw new StateConflict("view_changed");
     const storedCommission = await tx.get(studioCommissionPath(address));
     if ((storedCommission === null ? null : studioDigest(storedCommission)) !== (commission?.digest ?? null)) throw new StateConflict("view_changed");
