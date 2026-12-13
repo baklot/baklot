@@ -49,6 +49,7 @@ import {
  type StudioRoundItem,
 } from "../../../src/hosted/studio/review.ts";
 import { commissionStudioProduction } from "../../../src/hosted/studio/production.ts";
+import { studioPipelineFor } from "../../../src/hosted/studio/pipelines.ts";
 import { hostedProductionPath, type Json, type Production } from "../../../src/hosted/production-state.ts";
 import { MemoryStateDatabase } from "../../../src/hosted/memory-state.ts";
 import type { PipelineSpec } from "../../../src/schema.ts";
@@ -57,7 +58,7 @@ import type { WorkflowEvidence } from "../../../src/hosted/workflow-graph.ts";
 import { confirmedProduceRelease } from "../fixtures/synthetic-production.ts";
 import type { StudioConfirmedChecks } from "../../../src/hosted/studio/control-standing.ts";
 import { F3_ACCOUNT_ID, F3_OWNER_ID, F3_PRODUCTION_ID, F3_SHOT_IDS, f3MediaDigest, f3Policy, f3Release, f3SoundEdit, f3Timeline } from "../fixtures/produce-production.ts";
-import { SAMPLE_ACCOUNT_ID, SAMPLE_OWNER_ID, SAMPLE_PRODUCTION_ID, sampleArtifacts, samplePolicy, sampleRelease } from "../fixtures/sample-episode.ts";
+import { SAMPLE_ACCOUNT_ID, SAMPLE_OWNER_ID, sampleArtifacts, samplePolicy, sampleRelease } from "../fixtures/sample-episode.ts";
 import { f3Artifacts, type ParityFixture } from "./perturb.ts";
 
 const CLOCK_MS = Date.UTC(2026, 10, 12, 9, 0, 0);
@@ -67,19 +68,6 @@ const CREDENTIAL = "credential-produce-state";
 
 /** The sample screener is separate from the production owner. */
 export const SAMPLE_SCREENER_ID = "sample-screener";
-
-/** A public synthetic pipeline for the parity fixtures. */
-export const PRODUCE_PIPELINE: PipelineSpec = {
- id: "sample",
- description: "A fictional picture production.",
- defaultRubricPack: "sample",
- scaleGuidance: { spot: "shot", episode: "scene", feature: "sequence" },
- stations: [
-  { slug: "intent", label: "Intent", description: "Establish intent.", kills: "wrong-intent", lockedArtifact: "intent", inputs: [], workers: ["make", "challenge", "resolve"], reviewers: [], gates: ["plan", "board", "greenlight", "animatic", "screening"] },
-  { slug: "produce", label: "Produce", description: "Make the picture.", kills: "invalid-picture", lockedArtifact: "cut", inputs: ["intent"], workers: ["make", "challenge", "resolve"], reviewers: [], gates: ["technical", "review", "assembly"] },
-  { slug: "deliver", label: "Deliver", description: "Package the output.", kills: "invalid-delivery", lockedArtifact: "package", inputs: ["cut"], workers: ["make", "challenge", "resolve"], reviewers: [], gates: ["package"] },
- ],
-};
 
 /** Everything the produce targets need beyond the binding state: the run, the human reviews and the production. */
 export interface ProduceContext {
@@ -177,6 +165,8 @@ function withArtifact(artifacts: readonly StudioArtifactSnapshot[], next: Studio
 /** The produce baseline of one spec. Every human decision goes through review.ts; every evidence entry is bound to the live binding. */
 async function buildProduceBaseline(spec: ProduceSpec): Promise<ProduceFixture> {
  const { policy } = spec;
+ // The workflow's fixed human and instrument requirements depend on the pipeline id.
+ const pipeline = studioPipelineFor("picture");
  const db = new MemoryStateDatabase();
  const address = { accountId: spec.accountId, productionId: spec.productionId };
  // The produce baseline confirms every required check except the six document checks that decided without a confirmation before D3(c) (PRE_D3C_RELEASED_DOCUMENT_CHECKS, the fixture's default). That is the release the parity pins were measured on, and it keeps the `armed` leaves of the other instruments under test, which a release carrying controls for every instrument (D3(c)) would otherwise never arm.
@@ -206,7 +196,7 @@ async function buildProduceBaseline(spec: ProduceSpec): Promise<ProduceFixture> 
   const run = {
    schemaVersion: 1,
    id: `run-${spec.name.toLowerCase()}-produce`,
-   pipelineId: PRODUCE_PIPELINE.id,
+   pipelineId: pipeline.id,
    status: "active",
    activeStationIndex: 1,
    stations: [
@@ -249,7 +239,7 @@ async function buildProduceBaseline(spec: ProduceSpec): Promise<ProduceFixture> 
  };
 
  const evaluationOf = (state: StudioBindingState, run: StudioRunValue, human: StudioHumanAuthority): StudioEvaluation =>
-  evaluateStudio({ state, run, human, policy: state.policy, pipeline: PRODUCE_PIPELINE, productionId: spec.productionId, confirmed });
+  evaluateStudio({ state, run, human, policy: state.policy, pipeline, productionId: spec.productionId, confirmed });
  const qualifiedBy = (state: StudioBindingState, run: StudioRunValue, human: StudioHumanAuthority): StudioBindingState => ({ ...state, qualified: evaluationOf(state, run, human).qualified });
 
  /** The run with each unit whose gates have all passed resolved as lock.ts resolveStudioUnits writes it (L35): its pass loop and live outputs. */
@@ -262,7 +252,7 @@ async function buildProduceBaseline(spec: ProduceSpec): Promise<ProduceFixture> 
     if (ref === null || !RESOLVED_KINDS.includes(ref.kind)) return unit;
     if (unit.requiredGates.some((gate) => gateStatusOf(evaluation, unit.id, gate) !== "passed")) return unit;
     const outputs = liveResolveOutputs(ref, live);
-    return outputs === null ? unit : { ...unit, outputs: [...outputs], beats: passLoopAt(station.slug, AT) };
+    return outputs === null ? unit : { ...unit, outputs: [...outputs], beats: passLoopAt(pipeline, station.slug, AT) };
    });
    return { ...station, units };
   });
@@ -457,7 +447,7 @@ async function buildProduceBaseline(spec: ProduceSpec): Promise<ProduceFixture> 
   artifacts,
   policy,
   release,
-  produce: { accountId: spec.accountId, productionId: spec.productionId, pipeline: PRODUCE_PIPELINE, run: finalRun, reviewState, production, shots: spec.shots, artifactIds, confirmed },
+  produce: { accountId: spec.accountId, productionId: spec.productionId, pipeline, run: finalRun, reviewState, production, shots: spec.shots, artifactIds, confirmed },
  };
 }
 
@@ -476,8 +466,8 @@ const RESOLVED_KINDS: readonly string[] = ["intent", "shot", "audio", "cut"];
 const INTENT_GATES: readonly EngineGate[] = ["plan", "board", "greenlight", "animatic", "screening"];
 
 /** The pass loop a station's unit takes on resolve (lock.ts passLoopOf): make, challenge and resolve from the station spec. */
-function passLoopAt(slug: string, at: string): UnitBeat[] {
- const station = PRODUCE_PIPELINE.stations.find((item) => item.slug === slug);
+function passLoopAt(pipeline: PipelineSpec, slug: string, at: string): UnitBeat[] {
+ const station = pipeline.stations.find((item) => item.slug === slug);
  const workers = station?.workers ?? [];
  const [make, challenge] = workers;
  const resolve = workers[workers.length - 1];
@@ -548,9 +538,23 @@ export async function f3ProduceFixture(): Promise<ProduceFixture> {
 // ---- F2 -------------------------------------------------------------------------------------------------------------
 
 const SAMPLE_FIXTURE_DIR = new URL("../../../../../contracts/studio/documents/", import.meta.url);
-/** A committed fictional document. */
-function committed(dir: string, file: string): Json {
- return JSON.parse(readFileSync(new URL(`${dir}/${file}`, SAMPLE_FIXTURE_DIR), "utf8")) as Json;
+/** A pack can supply its own episode without copying the baseline builder or exposing its data to other packs. */
+interface EpisodeInput {
+ readonly accountId: string;
+ readonly ownerId: string;
+ readonly screenerId: string;
+ readonly policy: StudioPolicySnapshot;
+ readonly release: StudioGateRelease;
+ readonly artifacts: readonly StudioArtifactSnapshot[];
+ document(type: "timeline" | "sound-edit" | "edit-decision" | MasterDocument["type"]): Json;
+}
+
+function sampleEpisode(): EpisodeInput {
+ return {
+  accountId: SAMPLE_ACCOUNT_ID, ownerId: SAMPLE_OWNER_ID, screenerId: SAMPLE_SCREENER_ID,
+  policy: samplePolicy(), release: sampleRelease(), artifacts: sampleArtifacts(),
+  document: (type) => JSON.parse(readFileSync(new URL(`${type}/valid-sample-ep01-${type}.json`, SAMPLE_FIXTURE_DIR), "utf8")) as Json,
+ };
 }
 
 /** The media a sound edit names (voice takes, score takes and sound beds), each as the revision the edit cites. */
@@ -611,7 +615,7 @@ function withToolsOnlyAssembly(policy: StudioPolicySnapshot): StudioPolicySnapsh
  * the audio technical and review gates, and the cut's cut_lock (a person's cut decision) and assembly gates. Each record
  * is shaped as F3's are, and the whole policy passes its mirror.
  */
-function withProduceGates(policy: StudioPolicySnapshot): StudioPolicySnapshot {
+function withProduceGates(policy: StudioPolicySnapshot, screener: PersonPrincipal): StudioPolicySnapshot {
  const missing = [
   { unitKind: "audio", gate: "technical", authorities: ["instrument"] },
   { unitKind: "audio", gate: "review", authorities: ["agent"] },
@@ -625,48 +629,40 @@ function withProduceGates(policy: StudioPolicySnapshot): StudioPolicySnapshot {
   rubricDigest: studioDigest({ sample: "rubric", unitKind: want.unitKind, gate: want.gate }),
   configDigest: studioDigest({ sample: "config", unitKind: want.unitKind, gate: want.gate }),
  }));
- const screened = { ...policy, memberships: [...policy.memberships, { schemaVersion: 1, scope: "production", scopeId: policy.productionId, principal: { kind: "person", accountId: SAMPLE_SCREENER_ID }, role: "screener", grantedBy: { kind: "system", component: "parity-baseline" }, grantedAt: policy.createdAt }] };
+ const screened = { ...policy, memberships: [...policy.memberships, { schemaVersion: 1, scope: "production", scopeId: policy.productionId, principal: screener, role: "screener", grantedBy: { kind: "system", component: "parity-baseline" }, grantedAt: policy.createdAt }] };
  const parsed = validateStudioPolicySnapshot({ ...screened, gates: [...screened.gates, ...records] });
  if (!parsed.valid) throw new Error(`F2 policy does not validate: ${JSON.stringify(parsed.failures)}`);
  return parsed.value;
 }
 
-function f2Spec(): ProduceSpec {
- const artifacts = sampleArtifacts();
- const soundEdit = committed("sound-edit", "valid-sample-ep01-sound-edit.json");
- const owner = person(SAMPLE_OWNER_ID);
- return {
+/** F2: the first, middle and last shot of one episode, with its own policy and edit documents. */
+export async function f2ProduceFixture(episode: EpisodeInput = sampleEpisode()): Promise<ProduceFixture> {
+ const soundEdit = episode.document("sound-edit");
+ const owner = person(episode.ownerId);
+ const screener = person(episode.screenerId);
+ return buildProduceBaseline({
   name: "F2-sample",
   sampled: true,
-  accountId: SAMPLE_ACCOUNT_ID,
-  productionId: SAMPLE_PRODUCTION_ID,
-  policy: withToolsOnlyAssembly(withHumanGreenlight(withProduceGates(samplePolicy()))),
-  release: sampleRelease(),
-  artifacts,
-  shots: f2SampleShots(artifacts),
+  accountId: episode.accountId,
+  productionId: episode.policy.productionId,
+  policy: withToolsOnlyAssembly(withHumanGreenlight(withProduceGates(episode.policy, screener))),
+  release: episode.release,
+  artifacts: episode.artifacts,
+  shots: f2SampleShots(episode.artifacts),
   decider: owner,
-  screener: person(SAMPLE_SCREENER_ID),
-  reviewers: { owner: [owner], approver: [], screener: [person(SAMPLE_SCREENER_ID)] },
+  screener,
+  reviewers: { owner: [owner], approver: [], screener: [screener] },
   editorial: {
-   timeline: () => committed("timeline", "valid-sample-ep01-timeline.json"),
+   timeline: () => episode.document("timeline"),
    soundEdit: () => soundEdit,
-   editDecision: () => committed("edit-decision", "valid-sample-ep01-edit-decision.json"),
+   editDecision: () => episode.document("edit-decision"),
   },
-  masters: [
-   { artifactId: "master-spec/16x9", type: "master-spec", content: committed("master-spec", "valid-sample-ep01-master-spec.json") },
-   { artifactId: "mix", type: "mix", content: committed("mix", "valid-sample-ep01-mix.json") },
-   { artifactId: "titles", type: "titles", content: committed("titles", "valid-sample-ep01-titles.json") },
-   { artifactId: "captions", type: "captions", content: committed("captions", "valid-sample-ep01-captions.json") },
-   { artifactId: "picture-treatment", type: "picture-treatment", content: committed("picture-treatment", "valid-sample-ep01-picture-treatment.json") },
-  ],
+  masters: (["master-spec", "mix", "titles", "captions", "picture-treatment"] as const).map((type) => ({
+   artifactId: type === "master-spec" ? "master-spec/16x9" : type, type, content: episode.document(type),
+  })),
   masterIds: ["master/16x9"],
   audioMedia: mediaCitedBy(soundEdit),
- };
-}
-
-/** F2: three representative shots from the fictional sample. */
-export async function f2ProduceFixture(): Promise<ProduceFixture> {
- return buildProduceBaseline(f2Spec());
+ });
 }
 
 /** The F2 sample's shot ids, for tests that name the sample. */
