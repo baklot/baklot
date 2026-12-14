@@ -9,8 +9,8 @@ import { effectiveStudioArtifacts, loadStudioLayers } from "../../src/hosted/stu
 import { STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { prepareStudioActJournal, readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
-import { STUDIO_INSTRUMENTS, type StudioInstrumentEntry } from "../../src/hosted/studio/instruments/index.ts";
 import { studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
+import { STUDIO_INSTRUMENTS, type StudioInstrumentEntry } from "../../src/hosted/studio/instruments/index.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
