@@ -47,6 +47,7 @@ import { studioLibraryAddress, ensureStudioLibrary } from "../../src/hosted/stud
 import { StudioMediaFetchRefused, type StudioMediaFetchBinding } from "../../src/hosted/studio/media-fetch.ts";
 import { advanceStudioMediaJob, cancelStudioMediaJob, enqueueStudioMediaJob as enqueueUnfundedMediaJob, readStudioMediaJob, studioMediaJobIdentity, type StudioMediaJobInput, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
 import { STUDIO_POLL_UNUSABLE_LIMIT_MS } from "../../src/hosted/studio/poll-limits.ts";
+import { readStudioRecordedCharge, settleStudioOpenOperations } from "../../src/hosted/studio/settlement.ts";
 import { STUDIO_GREENLIGHT_HELD_DETAIL } from "../../src/hosted/studio/animatic-greenlight.ts";
 import { newStudioCallBudget, readStudioCallBudget, studioCallBudgetId, studioCallBudgetPath, type StudioCallBudget } from "../../src/hosted/studio/call-budget.ts";
 import { studioProviderInputHasRecording } from "../../src/hosted/studio/audio/consent.ts";
@@ -876,6 +877,52 @@ describe("studio media jobs", () => {
    expect(polls).toBe(0);
    await ownerWriteOffSettles(w, view.operationId!);
    expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...w.runtime, transport })).kind).toBe("nothing");
+   expect(sends).toBe(1);
+  });
+ }
+
+ for (const hasCharge of [true, false]) {
+  test(`lost synchronous speech ${hasCharge ? "settles its receipt before write-off" : "remains reserved without a charge"}`, async () => {
+   const w = await world("scratch-narration", ["elevenLabs"]);
+   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, "scratch-narration"));
+   let sends = 0;
+   const transport: StudioMediaTransport = {
+    ...w.runtime.transport,
+    async send(prepared, context) {
+     sends++;
+     const answer = await w.runtime.transport.send(prepared, context);
+     if (!("result" in answer)) throw new Error("expected result");
+     return { ...answer, providerJobId: "accepted-job", receipt: { httpStatus: 200, headers: hasCharge ? { "character-cost": "20" } : {} } };
+    },
+   };
+   class FailingArtifacts extends MemoryArtifacts {
+    override async put(): Promise<never> { throw new Error("store unavailable"); }
+   }
+   await expect(advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...w.runtime, transport, artifacts: new FailingArtifacts() })).rejects.toThrow("store unavailable");
+   w.setNow(NOW + 1001);
+   expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...w.runtime, transport })).kind).toBe("held");
+   const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
+   expect(view.outcome).toMatchObject({ outcome: "held", route: "F" });
+   const operationId = view.operationId!;
+   const before = (await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, operationId)))!;
+   expect(await readStudioRecordedCharge(w.db, ACCOUNT, before)).toEqual(hasCharge ? { kind: "synchronous_receipt", evidenceDigest: expect.any(String) } : null);
+   if (hasCharge) await expect(prepareOwnerAct(w.db, ACCOUNT, { actor: OWNER_PRINCIPAL, act: { kind: "write_off", operationId } }, ownerPrepareOptions)).rejects.toBeInstanceOf(StudioOwnerActRefused);
+   const outcomes = await settleStudioOpenOperations(w.db, ADDRESS, {
+    store: w.store, readBytes: async (digest) => w.store.bytesOf(digest).bytes,
+    resolveCredential: async () => null, clock: () => NOW + 1001,
+   });
+   const after = await w.db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, operationId));
+   const budget = await w.budget.getProductionBudget(ADDRESS.productionId);
+   if (hasCharge) {
+    expect(outcomes).toContainEqual(expect.objectContaining({ operationId, status: "settled", basis: "metered_list_price", micros: 20 }));
+    expect(after).toMatchObject({ state: "settled", resultDigest: null, accounting: { basis: "metered_list_price", provisionalMicros: 20 } });
+    expect(budget).toMatchObject({ reservedMicros: 0, spentMicros: 20 });
+   } else {
+    expect(outcomes).toContainEqual(expect.objectContaining({ operationId, status: "waiting" }));
+    expect(after).toMatchObject({ state: "acknowledged", resultDigest: null, actualMicros: null });
+    expect(budget).toMatchObject({ reservedMicros: 100, spentMicros: 0 });
+    await ownerWriteOffSettles(w, operationId);
+   }
    expect(sends).toBe(1);
   });
  }

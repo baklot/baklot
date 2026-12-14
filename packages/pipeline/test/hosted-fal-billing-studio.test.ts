@@ -10,7 +10,7 @@ import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import type { ArtifactStore } from "../../core/src/ports.ts";
 import { BudgetRepository, reservationPath, type Reservation } from "../src/hosted/budget-state.ts";
 import { CostAttestationRepository, costAttestationSigningBytes, type SignedCostAttestation, type VerifiedCostAttestationStatement } from "../src/hosted/cost-attestation.ts";
-import { reconcileHostedFalBilling } from "../src/hosted/fal-billing.ts";
+import { falBillingEvidencePath, falBillingRecordPath, reconcileHostedFalBilling } from "../src/hosted/fal-billing.ts";
 import { appendOperationLedgerEntry } from "../src/hosted/operation-ledger.ts";
 import { MemoryStateDatabase } from "../src/hosted/memory-state.ts";
 import { emptyActionOperationIndex, hostedActionOperationIndexPath, prepareOperationIndexAppend, readActionOperationIndexInTransaction, type ActionOperationIndex } from "../src/hosted/operation-index.ts";
@@ -354,8 +354,145 @@ describe("E11b: a studio fal still settles from its billing event or its operato
   await settleStudioOperation(db, address, op.id, { ...options, fetchImpl: refusedBilling(403) });
   const current = await readStudioSettlementHold(db, ACCOUNT, op.id);
   gate.resolve();
-  await expect(old).rejects.toThrow("fal billing hold moved");
+  expect(await old).toMatchObject({ status: "waiting", reason: "billing_hold_superseded" });
   expect(await readStudioSettlementHold(db, ACCOUNT, op.id)).toEqual(current);
+ });
+
+ test("an overlapping duplicate or superseded refusal leaves the next bill in the same sweep payable", async () => {
+  for (const delayed of [403, 401] as const) {
+   const db = new MemoryStateDatabase();
+   const budget = await seed(db);
+   const first = { ...stillOperation(FIRST, 50_000), endpointId: "fal.queue" };
+   const next = { ...stillOperation(SECOND, 40_000), providerJobId: "second-job" };
+   const address = { accountId: ACCOUNT, productionId: PRODUCTION };
+   for (const op of [first, next]) {
+    await admit(db, budget, op);
+    await db.transaction(async (tx) => { (await appendOperationLedgerEntry(tx, ACCOUNT, PRODUCTION, { operationId: op.id, actionId: PARENT, operationClass: "shot-still", stationId: STATION, createdAtMs: CLOCK_MS })).commit(); });
+   }
+   const options = { ...invoiceOptions([]), resolveCredential: async () => KEY };
+   const fetchImpl = (async (input: string) => {
+    if (new URL(input).searchParams.get("request_id") === next.providerJobId) {
+     return Response.json({ billing_events: [{ request_id: next.providerJobId, cost_total: 0.035 }], has_more: false });
+    }
+    await settleStudioOperation(db, address, first.id, { ...options, fetchImpl: refusedBilling(403) });
+    return new Response("", { status: delayed });
+   }) as unknown as typeof fetch;
+   const outcomes = await settleStudioOpenOperations(db, address, { ...options, fetchImpl });
+   expect(outcomes).toMatchObject([
+    { operationId: first.id, status: "waiting", reason: delayed === 403 ? "billing_access_refused" : "billing_hold_superseded" },
+    { operationId: next.id, status: "settled", basis: "provider_billed", micros: 35_000 },
+   ]);
+   expect(await readStudioSettlementHold(db, ACCOUNT, first.id)).toMatchObject({ revision: 1, reason: "billing_unreadable" });
+   expect(await budget.getProductionBudget(PRODUCTION)).toMatchObject({ spentMicros: 35_000, reservedMicros: 50_000 });
+  }
+ });
+
+ test("a delayed read and passkey cannot cross an ABA hold revision", async () => {
+  const db = new MemoryStateDatabase();
+  const budget = await seed(db);
+  const op = { ...stillOperation(FIRST, 50_000), endpointId: "fal.queue" };
+  await admit(db, budget, op);
+  const address = { accountId: ACCOUNT, productionId: PRODUCTION };
+  const options = { ...invoiceOptions([]), resolveCredential: async () => KEY, fetchImpl: refusedBilling(401) };
+  await settleStudioOperation(db, address, op.id, options);
+  expect(await readStudioSettlementHold(db, ACCOUNT, op.id)).toMatchObject({ revision: 1 });
+  const actor = { kind: "person", accountId: ACCOUNT } as const;
+  const authority = personAccountAuthority;
+  const prepared = await prepareOwnerAct(db, ACCOUNT, { actor, act: { kind: "write_off", operationId: op.id } }, { authority, clock: () => CLOCK_MS });
+  const entered = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const delayed = settleStudioOperation(db, address, op.id, { ...options, fetchImpl: refusedBilling(403, () => { entered.resolve(); return gate.promise; }) });
+  await entered.promise;
+  await settleStudioOperation(db, address, op.id, { ...options, fetchImpl: refusedBilling(403) });
+  expect(await readStudioSettlementHold(db, ACCOUNT, op.id)).toMatchObject({ revision: 2 });
+  await settleStudioOperation(db, address, op.id, options);
+  const current = await readStudioSettlementHold(db, ACCOUNT, op.id);
+  expect(current).toMatchObject({ revision: 3 });
+  gate.resolve();
+  expect(await delayed).toMatchObject({ status: "waiting", reason: "billing_hold_superseded" });
+  expect(await readStudioSettlementHold(db, ACCOUNT, op.id)).toEqual(current);
+  await expect(recordOwnerAct(db, ACCOUNT, { actor, challengeId: prepared.challengeId, response: "passkey-ok" }, { authority, clock: () => CLOCK_MS, verifier: { verify: async () => ({ credentialId: "key" }) } })).rejects.toMatchObject({ code: "moved" });
+ });
+
+ test("an unsaved synchronous fal result settles a real bill, but not a missing or refused event", async () => {
+  for (const mode of ["event", "pending", "refused"] as const) {
+   const db = new MemoryStateDatabase();
+   const budget = await seed(db);
+   const op = { ...stillOperation(FIRST, 50_000), state: "acknowledged", resultDigest: null, operationClass: "shot-still" } as ProviderOperation;
+   await admit(db, budget, op);
+   await db.transaction(async tx => {
+    const parent = await tx.get<Record<string, unknown>>(hostedActionPath(ACCOUNT, PARENT));
+    const head = await readActionOperationIndexInTransaction(tx, ACCOUNT, PRODUCTION, PARENT);
+    tx.set(hostedActionPath(ACCOUNT, PARENT), { ...parent, updatedAtMs: CLOCK_MS, result: { outcome: "held", reason: "submission_unknown", route: "F", detail: "The provider returned a result, but it could not be saved." } } as unknown as Json);
+    tx.set(hostedActionOperationIndexPath(ACCOUNT, PARENT), { ...head, stateCounts: { ...head.stateCounts, result_ready: 0, acknowledged: 1 } });
+   });
+   const fetch = mode === "event" ? billingFetch([{ request_id: REQUEST_ID, cost_total: 0.035 }]) : mode === "pending" ? billingFetch([]) : refusedBilling(401);
+   const outcome = await reconcile(db, op.id, fetch);
+   expect(outcome.status).toBe(mode === "event" ? "settled" : mode === "pending" ? "pending" : "held");
+   const current = await db.get<ProviderOperation>(hostedOperationPath(ACCOUNT, op.id));
+   expect(current?.resultDigest).toBeNull();
+   expect(await db.get(falBillingRecordPath(ACCOUNT, op.id)) !== null).toBe(mode === "event");
+   expect(await db.get<Reservation>(reservationPath(ACCOUNT, op.id))).toMatchObject(mode === "event" ? { status: "settled", actualMicros: 35_000 } : { status: "reserved", actualMicros: null });
+  }
+ });
+
+ test("a recorded bill survives an accounting crash and cannot be replaced by a later provider answer", async () => {
+  const db = new MemoryStateDatabase();
+  const budget = await seed(db);
+  const op = stillOperation(FIRST, 50_000);
+  await admit(db, budget, op);
+  await db.transaction(async tx => { (await appendOperationLedgerEntry(tx, ACCOUNT, PRODUCTION, { operationId: op.id, actionId: PARENT, operationClass: "shot-still", stationId: STATION, createdAtMs: CLOCK_MS })).commit(); });
+  const address = { accountId: ACCOUNT, productionId: PRODUCTION };
+  await settleStudioOperation(db, address, op.id, { ...invoiceOptions([]), resolveCredential: async () => KEY, fetchImpl: billingFetch([]) });
+  const actor = { kind: "person", accountId: ACCOUNT } as const;
+  const authority = personAccountAuthority;
+  const prepared = await prepareOwnerAct(db, ACCOUNT, { actor, act: { kind: "write_off", operationId: op.id } }, { authority, clock: () => CLOCK_MS });
+  let rejectAccounting = true;
+  const failingDb = new Proxy(db, {
+   get(target, key) {
+    if (key !== "transaction") {
+     const value = Reflect.get(target, key, target);
+     return typeof value === "function" ? value.bind(target) : value;
+    }
+    return (body: Parameters<StateDatabase["transaction"]>[0]) => target.transaction(tx => body(new Proxy(tx, {
+     get(inner, member) {
+      if (member !== "set") return Reflect.get(inner, member);
+      return (path: string, value: unknown) => {
+       if (rejectAccounting && path === hostedOperationPath(ACCOUNT, op.id) && value !== null && typeof value === "object" && "state" in value && value.state === "settled") throw new Error("accounting crash");
+       return inner.set(path, value as Json);
+      };
+     },
+    })));
+   },
+  }) as StateDatabase;
+  await expect(reconcile(failingDb, op.id, billingFetch([{ request_id: REQUEST_ID, cost_total: 0.035 }]))).rejects.toThrow("accounting crash");
+  const record = await db.get<{ evidenceDigest: string }>(falBillingRecordPath(ACCOUNT, op.id));
+  expect(record).not.toBeNull();
+  await expect(recordOwnerAct(db, ACCOUNT, { actor, challengeId: prepared.challengeId, response: "passkey-ok" }, { authority, clock: () => CLOCK_MS, verifier: { verify: async () => ({ credentialId: "key" }) } })).rejects.toMatchObject({ code: "moved" });
+  rejectAccounting = false;
+  const replay = await reconcile(db, op.id, (() => { throw new Error("must not fetch"); }) as unknown as typeof fetch);
+  expect(replay).toMatchObject({ status: "settled", actualMicros: 35_000, evidenceDigest: record!.evidenceDigest });
+  expect(await db.get(falBillingEvidencePath(ACCOUNT, record!.evidenceDigest))).not.toBeNull();
+ });
+
+ test("an owner write-off that commits during the billing fetch prevents publishing the bill", async () => {
+  const db = new MemoryStateDatabase();
+  const budget = await seed(db);
+  const op = stillOperation(FIRST, 50_000);
+  await admit(db, budget, op);
+  await db.transaction(async tx => { (await appendOperationLedgerEntry(tx, ACCOUNT, PRODUCTION, { operationId: op.id, actionId: PARENT, operationClass: "shot-still", stationId: STATION, createdAtMs: CLOCK_MS })).commit(); });
+  const address = { accountId: ACCOUNT, productionId: PRODUCTION };
+  await settleStudioOperation(db, address, op.id, { ...invoiceOptions([]), resolveCredential: async () => KEY, fetchImpl: billingFetch([]) });
+  const actor = { kind: "person", accountId: ACCOUNT } as const;
+  const authority = personAccountAuthority;
+  const prepared = await prepareOwnerAct(db, ACCOUNT, { actor, act: { kind: "write_off", operationId: op.id } }, { authority, clock: () => CLOCK_MS });
+  const fetch = (async () => {
+   await recordOwnerAct(db, ACCOUNT, { actor, challengeId: prepared.challengeId, response: "passkey-ok" }, { authority, clock: () => CLOCK_MS, verifier: { verify: async () => ({ credentialId: "key" }) } });
+   return new Response(JSON.stringify({ billing_events: [{ request_id: REQUEST_ID, cost_total: 0.035 }] }));
+  }) as unknown as typeof fetch;
+  expect(await reconcile(db, op.id, fetch)).toMatchObject({ status: "held" });
+  expect(await db.get(falBillingRecordPath(ACCOUNT, op.id))).toBeNull();
+  expect(await db.get<Reservation>(reservationPath(ACCOUNT, op.id))).toMatchObject({ status: "settled", actualMicros: 50_000 });
  });
 
  test("identical refusals preserve a prepared single owner write-off", async () => {

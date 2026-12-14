@@ -39,7 +39,7 @@ import { STUDIO_CHALLENGE_LIFETIME_MS } from "./review.ts";
 import { prepareStudioRightsInTransaction, readStudioRightsRecord, StudioRightsHeld, studioRightsHistoryPath, studioRightsPath } from "./rights-ledger.ts";
 import type { StudioWriteLayer } from "./scope-store.ts";
 import { consentGrantChoicesCurrent, readConsentGrantChoices, type ConsentGrantChoices } from "./consent-grant.ts";
-import { readStudioSettlementHold, studioProviderFailureSnapshotDigest, unverifiedHoldOf, unverifiedWriteOffEvidence, verifyStudioProviderFailureInTransaction, type StudioProviderFailureSnapshot, type StudioSettlementHold, type UnverifiedHold } from "./settlement.ts";
+import { readStudioRecordedCharge, readStudioSettlementHold, studioProviderFailureSnapshotDigest, unverifiedHoldOf, unverifiedWriteOffEvidence, verifyStudioProviderFailureInTransaction, type StudioProviderFailureSnapshot, type StudioSettlementHold, type UnverifiedHold } from "./settlement.ts";
 import { oxenWriteOffHeldBack, unverifiedWriteOffHold } from "./unverified-write-off.ts";
 import { markStudioOpenWork } from "./open-work-index.ts";
 
@@ -184,8 +184,8 @@ export type OwnerLimitBound =
  | { readonly kind: "cap"; readonly revision: number; readonly cap: OperationCap };
 
 export type OwnerBound =
- | { readonly kind: "write_off"; readonly operation: OwnerOperationState | null; readonly studio: boolean; readonly hold?: StudioSettlementHold | null; readonly providerFailure?: string | null; readonly failureProductionTerminal?: boolean; readonly unverifiedHold?: OwnerUnverifiedHold | null; readonly savedInterpretationAnswer?: string; readonly unknownHeldBack?: boolean }
- | { readonly kind: "write_off_many"; readonly production?: { readonly id: string; readonly revision: number; readonly status: Production["status"]; readonly studio: boolean } | null; readonly operations: readonly { readonly operation: OwnerOperationState | null; readonly studio: boolean; readonly unknownHeldBack?: boolean; readonly scope?: { readonly id: string | null; readonly actionId: string | null; readonly parentActionId: string | null; readonly actionProductionId: string | null; readonly reservation: Reservation | null; readonly hold: StudioSettlementHold | null; readonly accounted: boolean; readonly providerFailure?: string | null; readonly failureProductionTerminal?: boolean; readonly unverifiedHold?: OwnerUnverifiedHold | null; readonly savedInterpretationAnswer?: string } }[] }
+ | { readonly kind: "write_off"; readonly operation: OwnerOperationState | null; readonly studio: boolean; readonly hold?: StudioSettlementHold | null; readonly providerFailure?: string | null; readonly failureProductionTerminal?: boolean; readonly unverifiedHold?: OwnerUnverifiedHold | null; readonly savedInterpretationAnswer?: string; readonly unknownHeldBack?: boolean; readonly recordedCharge?: { readonly kind: "fal_bill" | "synchronous_receipt"; readonly evidenceDigest: string } }
+ | { readonly kind: "write_off_many"; readonly production?: { readonly id: string; readonly revision: number; readonly status: Production["status"]; readonly studio: boolean } | null; readonly operations: readonly { readonly operation: OwnerOperationState | null; readonly studio: boolean; readonly unknownHeldBack?: boolean; readonly scope?: { readonly id: string | null; readonly actionId: string | null; readonly parentActionId: string | null; readonly actionProductionId: string | null; readonly reservation: Reservation | null; readonly hold: StudioSettlementHold | null; readonly accounted: boolean; readonly providerFailure?: string | null; readonly failureProductionTerminal?: boolean; readonly unverifiedHold?: OwnerUnverifiedHold | null; readonly savedInterpretationAnswer?: string; readonly recordedCharge?: { readonly kind: "fal_bill" | "synchronous_receipt"; readonly evidenceDigest: string } } }[] }
  | { readonly kind: "stop_waiting_change"; readonly loss: StudioChangeLossBound; readonly maxClockSkewMs: number }
  | { readonly kind: "clear_breach"; readonly budget: OwnerBudgetState | null; readonly evidence: readonly (OwnerOperationState | null)[] }
  | { readonly kind: "withdraw_rights_grant"; readonly record: RightsRecord | null }
@@ -317,7 +317,8 @@ async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct,
   const unknownHeldBack = operation?.state === "unknown" ? await unknownHeldBackInTransaction(tx, accountId, act.operationId, nowMs) : false;
   const record = operation === null ? null : await tx.get<ProviderOperation>(hostedOperationPath(accountId, act.operationId));
   const answer = record === null ? null : await savedInterpretationWriteOffEvidence(tx, accountId, record);
-  return { kind: "write_off", operation, studio, ...hold, ...providerFailure, unverifiedHold, ...(answer === null ? {} : { savedInterpretationAnswer: answer }), unknownHeldBack };
+  const recordedCharge = record !== null && (record.state === "acknowledged" || record.state === "result_ready") ? await readStudioRecordedCharge(tx, accountId, record) : null;
+  return { kind: "write_off", operation, studio, ...hold, ...providerFailure, unverifiedHold, ...(answer === null ? {} : { savedInterpretationAnswer: answer }), ...(recordedCharge === null ? {} : { recordedCharge }), unknownHeldBack };
  }
  if (act.kind === "write_off_many") {
   const operations: Extract<OwnerBound, { kind: "write_off_many" }>["operations"][number][] = [];
@@ -350,6 +351,7 @@ async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct,
    const providerFailure = record?.state === "acknowledged" ? { providerFailure: failure?.digest ?? null, failureProductionTerminal: failure?.productionTerminal ?? false } : {};
    const unverifiedHold = record?.state === "acknowledged" && failure === null ? await unverifiedHoldInTransaction(tx, accountId, id, nowMs) : null;
    const answer = record === null ? null : await savedInterpretationWriteOffEvidence(tx, accountId, record);
+   const recordedCharge = record !== null && (record.state === "acknowledged" || record.state === "result_ready") ? await readStudioRecordedCharge(tx, accountId, record) : null;
    let accounted = false;
    if (record !== null && reservation !== null && record.accounting !== undefined && reservation.accounting !== undefined) {
     try { validateAccountedOperation(record, reservation); accounted = true; } catch { /* An invalid reservation cannot be settled. */ }
@@ -357,7 +359,7 @@ async function readBound(tx: StateTransaction, accountId: string, act: OwnerAct,
    operations.push({
     operation, studio, unknownHeldBack, scope: {
      id: record?.id ?? null, actionId: action?.id ?? null,
-     parentActionId: record?.parentActionId ?? null, actionProductionId: action?.productionId ?? null, reservation, hold, accounted, ...providerFailure, unverifiedHold, ...(answer === null ? {} : { savedInterpretationAnswer: answer })
+     parentActionId: record?.parentActionId ?? null, actionProductionId: action?.productionId ?? null, reservation, hold, accounted, ...providerFailure, unverifiedHold, ...(answer === null ? {} : { savedInterpretationAnswer: answer }), ...(recordedCharge === null ? {} : { recordedCharge })
     }
    });
   }
@@ -458,6 +460,7 @@ async function validateAct(act: OwnerAct, bound: OwnerBound): Promise<void> {
  if (act.kind === "write_off" && bound.kind === "write_off") {
   if (bound.operation === null) refuse("not_found", "no operation has that id");
   if (!bound.studio) refuse("invalid_payload", "an outbox-v2 operation cannot be written off");
+  if (bound.recordedCharge !== undefined) refuse("invalid_payload", "a verified charge is recorded for this operation; settlement records it.");
   if (bound.operation.state === "unknown" && bound.unknownHeldBack === true) refuse("invalid_payload", "the operation is not eligible for settlement");
   if (bound.operation.parentActionStatus !== "succeeded" && bound.operation.parentActionStatus !== "failed" &&
    !(bound.operation.state === "acknowledged" && bound.providerFailure != null && bound.failureProductionTerminal === true)) refuse("invalid_payload", "the generation action that admitted this operation has not finished");
@@ -479,7 +482,7 @@ async function validateAct(act: OwnerAct, bound: OwnerBound): Promise<void> {
     scope.actionId === null || scope.actionId !== scope.parentActionId || scope.actionProductionId !== productionId)) {
     refuse("not_found", "the operation is not in this production");
    }
-   await validateAct({ kind: "write_off", operationId: "" }, { kind: "write_off", operation, studio: item.studio, hold: scope?.hold ?? null, providerFailure: scope?.providerFailure ?? null, failureProductionTerminal: scope?.failureProductionTerminal ?? false, unverifiedHold: scope?.unverifiedHold ?? null, ...(scope?.savedInterpretationAnswer === undefined ? {} : { savedInterpretationAnswer: scope.savedInterpretationAnswer }), unknownHeldBack: item.unknownHeldBack ?? false });
+   await validateAct({ kind: "write_off", operationId: "" }, { kind: "write_off", operation, studio: item.studio, hold: scope?.hold ?? null, providerFailure: scope?.providerFailure ?? null, failureProductionTerminal: scope?.failureProductionTerminal ?? false, unverifiedHold: scope?.unverifiedHold ?? null, ...(scope?.savedInterpretationAnswer === undefined ? {} : { savedInterpretationAnswer: scope.savedInterpretationAnswer }), ...(scope?.recordedCharge === undefined ? {} : { recordedCharge: scope.recordedCharge }), unknownHeldBack: item.unknownHeldBack ?? false });
    if (scope === undefined) continue;
    const reservation = scope.reservation;
    if (((operation.parentActionStatus !== "succeeded" && operation.parentActionStatus !== "failed") && !(operation.state === "acknowledged" && scope.providerFailure != null && scope.failureProductionTerminal === true)) || !scope.accounted ||

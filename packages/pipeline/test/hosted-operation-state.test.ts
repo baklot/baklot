@@ -231,6 +231,52 @@ function cases(name: string, database: () => StateDatabase): void {
    const resumed = await s.operations.beginOperation(request); expect(resumed.disposition).toBe("poll"); expect(resumed.operation.providerJobId).toBe("job");
    await expect(s.operations.recordAcknowledgement(permit, "another", "ack")).rejects.toThrow("conflict");
   });
+  test("unsaved result accounting requires a guard and replays without an artifact", async () => {
+   const s = await setup(); const request = await s.create("film");
+   const op = await s.operations.beginOperation(request);
+   const permit = await s.operations.authorizeDispatch({ ...request, operationId: op.operation.id });
+   await s.operations.recordAcknowledgement(permit, "job", "ack");
+   const before = await s.operations.getOperation(op.operation.id);
+   const budgetBefore = await s.budget.getProductionBudget("film");
+   await expect(s.operations.accountUnsavedResult(permit, "verified")).rejects.toThrow("requires guard");
+   await expect(s.operations.accountUnsavedResult(permit, "verified", { guard: async () => { throw new Error("guard rejected"); } })).rejects.toThrow("guard rejected");
+   expect(await s.operations.getOperation(op.operation.id)).toEqual(before);
+   expect(await s.budget.getProductionBudget("film")).toEqual(budgetBefore);
+   await s.operations.accountUnsavedResult(permit, "verified", { guard: async () => { } });
+   const settled = await s.operations.getOperation(op.operation.id);
+   expect(settled?.state).toBe("settled");
+   expect(settled?.resultDigest).toBeNull();
+   expect(settled?.actualMicros).toBe(40);
+   const settledBudget = await s.budget.getProductionBudget("film");
+   const index = await s.db.transaction((tx) => readActionOperationIndexInTransaction(tx, "account", "film", request.lease.actionId));
+   await s.operations.accountUnsavedResult(permit, "verified");
+   expect(await s.operations.getOperation(op.operation.id)).toEqual(settled);
+   expect(await s.budget.getProductionBudget("film")).toEqual(settledBudget);
+   expect((await s.db.transaction((tx) => readActionOperationIndexInTransaction(tx, "account", "film", request.lease.actionId))).revision).toBe(index.revision);
+   s.setCost((evidence) => ({ basis: "provider_billed", micros: 50, evidenceDigest: evidence }));
+   await expect(s.operations.accountUnsavedResult(permit, "different", { guard: async () => { } })).rejects.toThrow();
+   expect(await s.operations.getOperation(op.operation.id)).toEqual(settled);
+   expect(await s.budget.getProductionBudget("film")).toEqual(settledBudget);
+  });
+  test("unsaved accounting refuses other states, saved results, and terminal write-offs", async () => {
+   const s = await setup(1000);
+   for (const state of ["dispatching", "unknown", "result_ready", "saved_settled", "owner_unverified", "owner_write_off"] as const) {
+    const request = await s.create(state); const op = await s.operations.beginOperation(request);
+    const permit = await s.operations.authorizeDispatch({ ...request, operationId: op.operation.id });
+    if (state === "unknown") await s.operations.markUnknown(permit);
+    if (state === "result_ready") await s.operations.recordResultPendingCost(permit, "saved");
+    if (state === "saved_settled") await s.operations.recordResultAndAccount(permit, "saved", "verified");
+    if (state === "owner_unverified" || state === "owner_write_off") {
+     await s.operations.recordAcknowledgement(permit, "job", "ack");
+     await s.operations.writeOffOperation({ operationId: op.operation.id, evidenceDigest: "owner", states: ["acknowledged"], basis: state });
+    }
+    const before = await s.operations.getOperation(op.operation.id);
+    const budgetBefore = await s.budget.getProductionBudget(state);
+    await expect(s.operations.accountUnsavedResult(permit, "verified", { guard: async () => { } })).rejects.toThrow();
+    expect(await s.operations.getOperation(op.operation.id)).toEqual(before);
+    expect(await s.budget.getProductionBudget(state)).toEqual(budgetBefore);
+   }
+  });
   test("unknown cost retains reservation, settlement is atomic and idempotent", async () => {
    const s = await setup(); const request = await s.create("film"); const op = await s.operations.beginOperation(request);
    const permit = await s.operations.authorizeDispatch({ ...request, operationId: op.operation.id });

@@ -14,7 +14,9 @@ import { studioStageFigures, type StageId } from "../../src/hosted/studio/stage-
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { studioDigest, studioPolicyPath } from "../../src/hosted/studio/contract.ts";
-import { studioModelUsageEvidencePath, STUDIO_SETTLEMENT_HOLD_LINES, UNSAVED_RESULT_DETAIL } from "../../src/hosted/studio/settlement.ts";
+import { studioModelUsageEvidencePath, studioSynchronousReceiptPath, STUDIO_SETTLEMENT_HOLD_LINES, UNSAVED_RESULT_DETAIL } from "../../src/hosted/studio/settlement.ts";
+import { studioQuoteDigest } from "../../src/hosted/studio/quotes.ts";
+import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../src/hosted/studio/owner-acts.ts";
 import { unverifiedWriteOffHold } from "../../src/hosted/studio/unverified-write-off.ts";
 import { STUDIO_POLL_UNUSABLE_LIMIT_MS } from "../../src/hosted/studio/poll-limits.ts";
 import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
@@ -744,6 +746,48 @@ describe("lasting spend and activity views", () => {
   expect(page.toSettle.map((row) => row.operationId).sort()).toEqual(["hold-A", "hold-B", "hold-C", "hold-D", "hold-E"]);
   for (const row of page.toSettle) expect(row).toMatchObject({ why: "unverified", whyLine: UNVERIFIED_LINE });
   expect((await studioSpendPage(db, ADDRESS)).toSettle).toEqual([]);
+ });
+
+ for (const batch of [false, true]) test(`a verified speech receipt prevents ${batch ? "batch" : "single"} write-off and invalidates a signed act`, async () => {
+  const db = new MemoryStateDatabase();
+  await seedBudget(db);
+  const lost = { outcome: "held", reason: "submission_unknown", route: "F", detail: UNSAVED_RESULT_DETAIL };
+  await addAcknowledgedHold(db, "speech", "succeeded", lost, { provider: "elevenLabs", endpointId: "elevenlabs.tts", operationClass: "final-voice" });
+  const path = hostedOperationPath(ACCOUNT, "speech");
+  const quote = {
+   provider: "elevenLabs", model: "fal-ai/flux/dev", endpointId: "elevenlabs.tts",
+   quoteSource: "provider_facts" as const, quoteRef: "fixture", maximumMicros: 100_000,
+   catalogRevision: "catalog-1", requestDigest: "request", transportDigest: "transport",
+   settlementRate: { kind: "elevenlabs-characters" as const, amountMicros: 1000 },
+  };
+  await db.transaction(async (tx) => {
+   const operation = await tx.get<ProviderOperation>(path);
+   if (operation === null) throw new Error("missing operation");
+   tx.set(path, { ...operation, ...quote, quoteDigest: studioQuoteDigest(quote) });
+  });
+  const actor = { kind: "person" as const, accountId: ACCOUNT };
+  const act = batch ? { kind: "write_off_many" as const, productionId: ADDRESS.productionId, operationIds: ["speech"] } : { kind: "write_off" as const, operationId: "speech" };
+  const options = { authority: personAccountAuthority, clock: () => NOW, providerFailure: async () => null };
+  expect((await studioSpendPage(db, ADDRESS, options)).toSettle.map((row) => row.operationId)).toContain("speech");
+  const prepared = await prepareOwnerAct(db, ACCOUNT, { actor, act }, options);
+  const receipt = {
+   format: "studio-synchronous-receipt-v1", accountId: ACCOUNT, productionId: ADDRESS.productionId,
+   operationId: "speech", endpointId: "elevenlabs.tts", provider: "elevenLabs", credentialRevision: 1,
+   dispatchNonce: "nonce-speech", providerJobId: "job-speech", httpStatus: 200, headers: { "character-cost": "1200" },
+  };
+  await expect(recordOwnerAct(db, ACCOUNT, { actor, challengeId: prepared.challengeId, response: "passkey-ok" }, {
+   ...options, verifier: {
+    verify: async () => {
+     await db.transaction(async (tx) => { tx.create(studioSynchronousReceiptPath(ACCOUNT, "speech"), receipt); });
+     return { credentialId: "owner-key" };
+    }
+   },
+  })).rejects.toMatchObject({ code: "moved" });
+  await expect(prepareOwnerAct(db, ACCOUNT, { actor, act }, options)).rejects.toMatchObject({
+   code: "invalid_payload", message: "a verified charge is recorded for this operation; settlement records it.",
+  });
+  expect((await studioSpendPage(db, ADDRESS, options)).toSettle.map((row) => row.operationId)).not.toContain("speech");
+  expect((await db.get<Reservation>(reservationPath(ACCOUNT, "speech")))?.status).toBe("reserved");
  });
 
  test("an unsaved synchronous result names the loss and the amount; a pollable job cannot use that hold", async () => {

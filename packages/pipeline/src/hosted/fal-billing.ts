@@ -146,6 +146,49 @@ export async function verifyFalBillingPendingEvidence(reader: Pick<StateDatabase
 export const falBillingEvidencePath = (accountId: string, digest: string) =>
  `hostedAccounts/${hostedAccountKey(accountId)}/falBillingEvidence/${digest.replace(/^sha256:/, "")}`;
 
+export interface FalBillingRecord {
+ readonly format: "fal-billing-record-v1";
+ readonly accountId: string;
+ readonly operationId: string;
+ readonly providerJobId: string;
+ readonly dispatchNonce: string;
+ readonly evidenceDigest: string;
+}
+
+export const falBillingRecordPath = (accountId: string, operationId: string) =>
+ `hostedAccounts/${hostedAccountKey(accountId)}/falBillingRecords/${Buffer.from(operationId).toString("base64url")}`;
+
+export async function readFalBillingRecord(reader: Pick<StateTransaction, "get">, accountId: string, operation: ProviderOperation): Promise<{ evidenceDigest: string; micros: number } | null> {
+ const record = await reader.get<FalBillingRecord>(falBillingRecordPath(accountId, operation.id));
+ if (!record) return null;
+ if (record.format !== "fal-billing-record-v1" || record.accountId !== accountId || record.operationId !== operation.id ||
+  !operation.providerJobId || record.providerJobId !== operation.providerJobId ||
+  !operation.dispatchNonce || record.dispatchNonce !== operation.dispatchNonce || typeof record.evidenceDigest !== "string") {
+  throw new StateConflict("fal billing record mismatch");
+ }
+ const micros = await verifyFalBillingCostInTransaction(reader, accountId, operation, record.evidenceDigest, "result");
+ const evidence = await reader.get<FalBillingEvidence>(falBillingEvidencePath(accountId, record.evidenceDigest));
+ let event: FalBillingEvent | undefined;
+ try {
+  const payload = JSON.parse(evidence!.raw) as FalBillingEventsResponse;
+  event = payload.billing_events?.find((item) => item?.request_id === operation.providerJobId);
+ } catch {
+  throw new StateConflict("fal billing record evidence invalid");
+ }
+ if (!event) throw new StateConflict("fal billing record event missing");
+ const nano = event.cost_estimate_nano_usd;
+ const total = event.cost_total;
+ if ((nano == null && total == null) ||
+  (nano != null && (!Number.isSafeInteger(nano) || nano < 0)) ||
+  (total != null && (typeof total !== "number" || !Number.isFinite(total) || total < 0)) ||
+  (nano != null && total != null && BigInt(nano) !== usdToExactNano(total))) {
+  throw new StateConflict("fal billing record cost invalid");
+ }
+ const expected = nano != null ? Number((BigInt(nano) + 999n) / 1000n) : usdToMicros(total);
+ if (!Number.isSafeInteger(micros) || micros !== expected) throw new StateConflict("fal billing record cost mismatch");
+ return { evidenceDigest: record.evidenceDigest, micros };
+}
+
 function usdToMicros(value: unknown): number {
  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new StateConflict("invalid fal price");
  if (value === 0) return 0;
@@ -179,7 +222,7 @@ function isJsonObject(value: unknown): value is Record<string, unknown> {
 }
 
 export async function verifyFalBillingCostInTransaction(
- tx: StateTransaction,
+ tx: Pick<StateTransaction, "get">,
  accountId: string,
  operation: ProviderOperation,
  evidenceDigest: string,
@@ -215,7 +258,7 @@ export interface PostActionV2ValidationSnapshot {
  readonly credentialRevision: number;
  readonly dispatchNonce: string;
  readonly providerJobId: string;
- readonly resultDigest: string;
+ readonly resultDigest: string | null;
  readonly parentActionId: string;
  readonly productionId: string;
 }
@@ -410,14 +453,15 @@ async function validateStudioFalOperation(getter: { get<T>(path: string): Promis
  }
  if (operation.id !== expectedHostedOperationId(operation)) throw new StateConflict("operation deterministic id mismatch");
  if (operation.endpointId !== "fal.flux" && operation.endpointId !== "fal.queue") throw new StateConflict("operation endpoint is not a studio fal route");
- if (!operation.dispatchConsumed || !operation.dispatchNonce || !operation.resultDigest ||
-  (requestId === "required" ? !operation.providerJobId : operation.endpointId !== "fal.flux" || operation.providerJobId !== null || !/^sha256:[a-f0-9]{64}$/.test(operation.resultDigest))) {
+ if (!operation.dispatchConsumed || !operation.dispatchNonce ||
+  (requestId === "required" ? !operation.providerJobId : operation.endpointId !== "fal.flux" || operation.providerJobId !== null || !operation.resultDigest || !/^sha256:[a-f0-9]{64}$/.test(operation.resultDigest))) {
   throw new StateConflict("operation dispatch incomplete or missing digests");
  }
- const isResultReady = operation.state === "result_ready" && operation.actualMicros === null && operation.costEvidenceDigest === null;
- const isMetered = operation.state === "settled" && operation.accounting?.schema === 1 && operation.accounting.basis === "metered_list_price" && operation.actualMicros === null && typeof operation.costEvidenceDigest === "string";
- const isBilledReplay = operation.state === "settled" && operation.accounting?.schema === 1 && (operation.accounting.basis === "provider_billed" || operation.accounting.basis === "operator_invoice") && typeof operation.actualMicros === "number" && typeof operation.costEvidenceDigest === "string";
- if (!isResultReady && !isMetered && !isBilledReplay) {
+ const isResultReady = operation.state === "result_ready" && !!operation.resultDigest && operation.actualMicros === null && operation.costEvidenceDigest === null;
+ const isUnsaved = operation.state === "acknowledged" && operation.endpointId === "fal.flux" && operation.resultDigest === null && operation.actualMicros === null && operation.costEvidenceDigest === null;
+ const isMetered = operation.state === "settled" && !!operation.resultDigest && operation.accounting?.schema === 1 && operation.accounting.basis === "metered_list_price" && operation.actualMicros === null && typeof operation.costEvidenceDigest === "string";
+ const isBilledReplay = operation.state === "settled" && (operation.resultDigest !== null || operation.endpointId === "fal.flux") && operation.accounting?.schema === 1 && (operation.accounting.basis === "provider_billed" || operation.accounting.basis === "operator_invoice") && typeof operation.actualMicros === "number" && typeof operation.costEvidenceDigest === "string";
+ if (!isResultReady && !isUnsaved && !isMetered && !isBilledReplay) {
   throw new StateConflict(`operation state or accounting invalid for post-action validation: ${operation.state}`);
  }
  if (snapshot) {
@@ -435,16 +479,21 @@ async function validateStudioFalOperation(getter: { get<T>(path: string): Promis
   }
  }
  if (!operation.parentActionId) throw new StateConflict("operation missing parent action id");
- const parentAction = await getter.get<{ id?: string; productionId?: string; status?: string }>(hostedActionPath(accountId, operation.parentActionId));
+ const parentAction = await getter.get<Action>(hostedActionPath(accountId, operation.parentActionId));
  if (!parentAction || parentAction.id !== operation.parentActionId || parentAction.productionId !== expectedProductionId) {
   throw new StateConflict("operation parent action missing or production mismatch");
  }
  if (parentAction.status !== "succeeded" && parentAction.status !== "failed") throw new StateConflict(`operation parent action not finished: ${parentAction.status}`);
+ if (isUnsaved) {
+  // This module participates in settlement's import cycle; defer the route check until invocation.
+  const { unverifiedWriteOffHold } = await import("./studio/unverified-write-off.ts");
+  if (unverifiedWriteOffHold(operation, parentAction, null)?.route !== "F") throw new StateConflict("operation is not an unsaved synchronous route F");
+ }
  const reservation = await getter.get<Reservation>(reservationPath(accountId, operation.id));
  if (!reservation || reservation.actionId !== operation.id || reservation.productionId !== expectedProductionId || reservation.maximumMicros !== operation.maximumMicros) {
   throw new StateConflict("reservation missing, mismatch or invalid");
  }
- if (isResultReady) {
+ if (isResultReady || isUnsaved) {
   if (reservation.status !== "reserved" || reservation.actualMicros !== null || reservation.settlementEvidence !== null) throw new StateConflict("reservation not in reserved state");
  } else if (reservation.status !== "settled" || reservation.settlementEvidence !== operation.costEvidenceDigest) {
   throw new StateConflict("reservation does not mirror settled operation");
@@ -508,7 +557,7 @@ export async function reconcileHostedFalBilling(options: ReconcileHostedFalBilli
     credentialRevision: validation.operation.credentialRevision,
     dispatchNonce: validation.operation.dispatchNonce!,
     providerJobId: validation.operation.providerJobId!,
-    resultDigest: validation.operation.resultDigest!,
+    resultDigest: validation.operation.resultDigest,
     parentActionId: validation.operation.parentActionId,
     productionId: validation.operation.productionId,
    };
@@ -518,6 +567,7 @@ export async function reconcileHostedFalBilling(options: ReconcileHostedFalBilli
  }
  const isReconcilable =
   operation.state === "result_ready" ||
+  (operation.state === "acknowledged" && !!options.expectedProductionId && operation.endpointId === "fal.flux") ||
   (operation.state === "settled" && operation.accounting?.schema === 1 && operation.accounting.basis === "metered_list_price");
  if (!isReconcilable) {
   return { status: "held", operationId: operation.id, reason: `operation_state_${operation.state}` };
@@ -526,11 +576,41 @@ export async function reconcileHostedFalBilling(options: ReconcileHostedFalBilli
  if (endpoint !== "fal.flux" && endpoint !== "fal.video" && endpoint !== "fal.queue") {
   return { status: "held", operationId: operation.id, reason: "unsupported_provider" };
  }
- if (!operation.providerJobId || !operation.dispatchNonce || !operation.resultDigest) {
+ if (!operation.providerJobId || !operation.dispatchNonce || (!operation.resultDigest && operation.state !== "acknowledged")) {
   return { status: "held", operationId: operation.id, reason: "operation_identity_incomplete" };
  }
 
  const clock = options.clock ?? Date.now;
+ const account = async (charge: { evidenceDigest: string; micros: number }): Promise<ReconcileHostedFalBillingResult> => {
+  const operations = new OperationRepository(db, accountId, {
+   maxClockSkewMs: options.maxClockSkewMs ?? 0,
+   clock,
+   authority: {
+    quote: async () => { throw new StateConflict("billing reconciliation cannot quote"); },
+    dispatch: async () => { throw new StateConflict("billing reconciliation cannot dispatch"); },
+    cost: async (tx, op, digest, kind): Promise<VerifiedAccountingObservation> => {
+     if (options.expectedProductionId && snapshot) await validatePostActionFalOperation(tx, accountId, options.expectedProductionId, op.id, snapshot);
+     const micros = await verifyFalBillingCostInTransaction(tx, accountId, op, digest, kind);
+     return { basis: "provider_billed", micros, evidenceDigest: digest };
+    },
+   },
+  });
+  const permit = { operationId: operation.id, nonce: operation.dispatchNonce! };
+  if (operation.resultDigest) await operations.recordResultAndAccount(permit, operation.resultDigest, charge.evidenceDigest);
+  else await operations.accountUnsavedResult(permit, charge.evidenceDigest, {
+   guard: async (tx) => { await validatePostActionFalOperation(tx, accountId, options.expectedProductionId!, operationId, snapshot); },
+  });
+  return { status: "settled", operationId: operation.id, actualMicros: charge.micros, evidenceDigest: charge.evidenceDigest };
+ };
+ if (options.expectedProductionId && operation.endpointId !== undefined) {
+  try {
+   const recorded = await readFalBillingRecord(db, accountId, operation);
+   if (recorded) return await account(recorded);
+  } catch (error) {
+   if (error instanceof StateConflict) return { status: "held", operationId, reason: error.message };
+   throw error;
+  }
+ }
  const nowMs = clock();
  const parentAction = operation.parentActionId
   ? await db.get<Action>(hostedActionPath(accountId, operation.parentActionId))
@@ -595,6 +675,7 @@ export async function reconcileHostedFalBilling(options: ReconcileHostedFalBilli
   }
 
   if (response.status === 401 || response.status === 403) {
+   if (operation.state === "acknowledged") return { status: "held", operationId: operation.id, reason: "fal_billing_permission_denied" };
    if (options.expectedProductionId && snapshot) {
     const status = response.status;
     const digest = await db.transaction(async (tx) => {
@@ -659,6 +740,7 @@ export async function reconcileHostedFalBilling(options: ReconcileHostedFalBilli
 
  if (!matchingEvent) {
   if (!complete) return { status: "held", operationId: operation.id, reason: "fal_billing_pagination_incomplete" };
+  if (operation.state === "acknowledged") return { status: "pending", operationId: operation.id, reason: "billing_event_pending" };
   if (options.expectedProductionId && snapshot) {
    const digest = await db.transaction(async (tx) => {
     const { operation: current } = await validatePostActionFalOperation(tx, accountId, options.expectedProductionId!, operationId, snapshot);
@@ -747,45 +829,31 @@ export async function reconcileHostedFalBilling(options: ReconcileHostedFalBilli
   }
  }
 
- const evidenceDocPath = falBillingEvidencePath(accountId, evidenceDigest);
- await db.transaction(async tx => {
-  const existing = await tx.get<FalBillingEvidence>(evidenceDocPath);
-  if (existing && existing.digest !== evidenceDigest) throw new StateConflict("fal billing evidence conflict");
-  if (!existing) tx.create(evidenceDocPath, evidence);
- });
-
- const operations = new OperationRepository(db, accountId, {
-  maxClockSkewMs: options.maxClockSkewMs ?? 0,
-  clock,
-  authority: {
-   quote: async () => { throw new StateConflict("billing reconciliation cannot quote"); },
-   dispatch: async () => { throw new StateConflict("billing reconciliation cannot dispatch"); },
-   cost: async (tx, op, d, kind): Promise<VerifiedAccountingObservation> => {
-    if (options.expectedProductionId && snapshot) {
-     await validatePostActionFalOperation(tx, accountId, options.expectedProductionId, op.id, snapshot);
+ let charge: { evidenceDigest: string; micros: number };
+ try {
+  charge = await db.transaction(async tx => {
+   if (options.expectedProductionId && snapshot) {
+    const { operation: current } = await validatePostActionFalOperation(tx, accountId, options.expectedProductionId, operationId, snapshot);
+    if (current.endpointId !== undefined) {
+     const recorded = await readFalBillingRecord(tx, accountId, current);
+     if (recorded) return recorded;
     }
-    const micros = await verifyFalBillingCostInTransaction(tx, accountId, op, d, kind);
-    return {
-     basis: "provider_billed",
-     micros,
-     evidenceDigest: d,
-    };
-   },
-  },
- });
-
- await operations.recordResultAndAccount(
-  { operationId: operation.id, nonce: operation.dispatchNonce },
-  operation.resultDigest,
-  evidenceDigest
- );
-
- return {
-  status: "settled",
-  operationId: operation.id,
-  actualMicros,
-  evidenceDigest,
- };
+   }
+   const evidenceDocPath = falBillingEvidencePath(accountId, evidenceDigest);
+   const existing = await tx.get<FalBillingEvidence>(evidenceDocPath);
+   if (existing && existing.digest !== evidenceDigest) throw new StateConflict("fal billing evidence conflict");
+   if (!existing) tx.create(evidenceDocPath, evidence);
+   if (options.expectedProductionId && snapshot && operation.endpointId !== undefined) {
+    const record: FalBillingRecord = { format: "fal-billing-record-v1", accountId, operationId, providerJobId: operation.providerJobId!, dispatchNonce: operation.dispatchNonce!, evidenceDigest };
+    tx.create(falBillingRecordPath(accountId, operationId), record);
+   }
+   return { evidenceDigest, micros: actualMicros };
+  });
+ } catch (error) {
+  if (error instanceof StateConflict) return { status: "held", operationId, reason: error.message };
+  throw error;
+ }
+ return account(charge);
 }
 export async function reconcileHostedFalBillingForAction(options: {
  db: StateDatabase;

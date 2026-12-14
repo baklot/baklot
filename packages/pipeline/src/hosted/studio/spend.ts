@@ -9,7 +9,7 @@ import { savedInterpretationWriteOffEvidence } from "./change-quote.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID, studioLibraryAddress } from "./library.ts";
 import { readStudioLedger, type LedgerRow } from "./provider-views.ts";
-import { readStudioSettlementHold, STUDIO_SETTLEMENT_HOLD_LINES, verifyStudioProviderFailureInTransaction, type StudioProviderFailureSnapshot, type StudioSettlementHold } from "./settlement.ts";
+import { readStudioRecordedCharge, readStudioSettlementHold, STUDIO_SETTLEMENT_HOLD_LINES, verifyStudioProviderFailureInTransaction, type StudioProviderFailureSnapshot, type StudioSettlementHold } from "./settlement.ts";
 import { oxenWriteOffHeldBack, unverifiedWriteOffHold } from "./unverified-write-off.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioProductionSpend, studioMoney, studioStageFigures, type StageId, type StageLink, type StudioSpendView } from "./stage-view.ts";
@@ -203,6 +203,7 @@ async function pageFrom(db: StateDatabase, address: StudioAddress, failures: Rea
  const toSettle: StudioSpendPage["toSettle"][number][] = [];
  for (const row of eligible) {
   const operation = ledger.operations.get(row.operationId)?.op;
+  if (operation !== undefined && (row.state === "acknowledged" || row.state === "result_ready") && await readStudioRecordedCharge(db, address.accountId, operation) !== null) continue;
   const savedAnswer = operation === undefined ? null : await savedInterpretationWriteOffEvidence(db, address.accountId, operation);
   if (row.state === "acknowledged" && savedAnswer === null && (!failuresChecked || unverifiable.has(row.operationId))) continue;
   const hold = row.state === "unknown" ? null : await readStudioSettlementHold(db, address.accountId, row.operationId);
