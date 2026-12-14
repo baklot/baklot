@@ -824,7 +824,7 @@ function heldResult(route: (typeof UNVERIFIED_ROUTES)[number]): Json {
  return { outcome: "held", reason: ROUTE_REASON[route], detail: `held on route ${route}`, route };
 }
 
-async function addAcknowledgedHold(db: StateDatabase, id: string, parentStatus: Action["status"], result: Json, options: { readonly provider?: string; readonly model?: string; readonly endpointId?: string; readonly finishedAtMs?: number } = {}): Promise<void> {
+async function addAcknowledgedHold(db: StateDatabase, id: string, parentStatus: Action["status"], result: Json, options: { readonly provider?: string; readonly model?: string; readonly endpointId?: string; readonly operationClass?: OperationClass; readonly finishedAtMs?: number } = {}): Promise<void> {
  const actionId = `action-${id}`;
  const action: Action = {
   id: actionId, productionId: ADDRESS.productionId, kind: "studio.generate", paid: true,

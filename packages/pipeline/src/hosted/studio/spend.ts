@@ -50,7 +50,7 @@ export interface StudioSpendPage {
  readonly byStageRoundingNote: string | null;
  readonly byCategory: readonly StudioCategorySpendRow[];
  readonly byCategoryRoundingNote: string | null;
- readonly toSettle: readonly { readonly operationId: string; readonly what: string; readonly providerName: string; readonly reservedMicros: number; readonly reserved: string; readonly why: "submission_unknown" | "provider_failed" | "unverified" | "answer_saved" | "unreported" | "billing_pending" | "unrated"; readonly whyLine: string }[];
+ readonly toSettle: readonly { readonly operationId: string; readonly what: string; readonly providerName: string; readonly reservedMicros: number; readonly reserved: string; readonly why: "submission_unknown" | "provider_failed" | "unverified" | "result_unsaved" | "answer_saved" | StudioSettlementHold["reason"]; readonly whyLine: string }[];
  readonly note: string | null;
  readonly empty: string | null;
 }

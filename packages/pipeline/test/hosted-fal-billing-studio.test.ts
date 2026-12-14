@@ -105,6 +105,13 @@ async function admit(db: StateDatabase, budget: BudgetRepository, operation: Pro
  });
 }
 
+function refusedBilling(status: 401 | 403, before?: () => void | Promise<void>): typeof fetch {
+ return Object.assign(async () => {
+  await before?.();
+  return new Response("secret body", { status });
+ }, { preconnect() { throw new Error("billing fixtures never connect"); } });
+}
+
 /** A billing read that answers with the given events. The fal billing route is not in the wire fake, so this is the test's own fetch. */
 function billingFetch(events: readonly Record<string, unknown>[]): typeof fetch {
  return (async () => new Response(JSON.stringify({ billing_events: events, has_more: false }), { status: 200, headers: { "content-type": "application/json" } })) as unknown as typeof fetch;
@@ -311,7 +318,7 @@ describe("E11b: a studio fal still settles from its billing event or its operato
   const op = { ...stillOperation(FIRST, 50_000), endpointId: "fal.queue" };
   await admit(db, budget, op);
   const address = { accountId: ACCOUNT, productionId: PRODUCTION };
-  const options = { ...invoiceOptions([]), resolveCredential: async () => KEY, fetchImpl: (async () => new Response("secret body", { status: 401 })) as typeof fetch };
+  const options = { ...invoiceOptions([]), resolveCredential: async () => KEY, fetchImpl: refusedBilling(401) };
   expect(await settleStudioOperation(db, address, op.id, options)).toMatchObject({ status: "waiting", reason: "billing_access_refused" });
   const first = await readStudioSettlementHold(db, ACCOUNT, op.id);
   expect(first?.reason).toBe("billing_unreadable");
@@ -322,7 +329,7 @@ describe("E11b: a studio fal still settles from its billing event or its operato
   const old = await prepare();
   await settleStudioOperation(db, address, op.id, options);
   expect(await readStudioSettlementHold(db, ACCOUNT, op.id)).toEqual(first);
-  const refused403 = { ...options, fetchImpl: (async () => new Response(null, { status: 403 })) as typeof fetch };
+  const refused403 = { ...options, fetchImpl: refusedBilling(403) };
   await settleStudioOperation(db, address, op.id, refused403);
   expect(await readStudioSettlementHold(db, ACCOUNT, op.id)).not.toEqual(first);
   await expect(record(old.challengeId)).rejects.toMatchObject({ code: "moved" });
@@ -341,10 +348,10 @@ describe("E11b: a studio fal still settles from its billing event or its operato
   const address = { accountId: ACCOUNT, productionId: PRODUCTION };
   const entered = Promise.withResolvers<void>();
   const gate = Promise.withResolvers<void>();
-  const options = { ...invoiceOptions([]), resolveCredential: async () => KEY, fetchImpl: (async () => { entered.resolve(); await gate.promise; return new Response(null, { status: 401 }); }) as typeof fetch };
+  const options = { ...invoiceOptions([]), resolveCredential: async () => KEY, fetchImpl: refusedBilling(401, () => { entered.resolve(); return gate.promise; }) };
   const old = settleStudioOperation(db, address, op.id, options);
-  await entered.promise;
-  await settleStudioOperation(db, address, op.id, { ...options, fetchImpl: (async () => new Response(null, { status: 403 })) as typeof fetch });
+  await Promise.race([entered.promise, old.then(() => { throw new Error("settlement returned before reading billing"); })]);
+  await settleStudioOperation(db, address, op.id, { ...options, fetchImpl: refusedBilling(403) });
   const current = await readStudioSettlementHold(db, ACCOUNT, op.id);
   gate.resolve();
   await expect(old).rejects.toThrow("fal billing hold moved");
@@ -358,7 +365,7 @@ describe("E11b: a studio fal still settles from its billing event or its operato
   await admit(db, budget, op);
   const address = { accountId: ACCOUNT, productionId: PRODUCTION };
   let requests = 0;
-  const options = { ...invoiceOptions([]), resolveCredential: async () => KEY, fetchImpl: (async () => { requests++; return new Response(null, { status: 403 }); }) as typeof fetch };
+  const options = { ...invoiceOptions([]), resolveCredential: async () => KEY, fetchImpl: refusedBilling(403, () => { requests++; }) };
   await settleStudioOperation(db, address, op.id, options);
   const actor = { kind: "person", accountId: ACCOUNT } as const;
   const authority = personAccountAuthority;
@@ -376,7 +383,7 @@ describe("E11b: a studio fal still settles from its billing event or its operato
   const budget = await seed(db);
   const op = { ...stillOperation(FIRST, 50_000), endpointId: "fal.queue" };
   await admit(db, budget, op);
-  const options = { ...invoiceOptions([]), resolveCredential: async () => KEY, fetchImpl: (async () => new Response(null, { status: 403 })) as typeof fetch };
+  const options = { ...invoiceOptions([]), resolveCredential: async () => KEY, fetchImpl: refusedBilling(403) };
   await settleStudioOperation(db, { accountId: ACCOUNT, productionId: PRODUCTION }, op.id, options);
   const hold = await readStudioSettlementHold(db, ACCOUNT, op.id);
   const path = `hostedAccounts/${hostedAccountKey(ACCOUNT)}/falBillingRefusedEvidence/${hold!.evidenceDigest.slice(7)}`;
@@ -399,7 +406,7 @@ describe("E11b: a studio fal still settles from its billing event or its operato
   let keys = 0;
   let requests = 0;
   const address = { accountId: ACCOUNT, productionId: PRODUCTION };
-  const options = { ...invoiceOptions([]), resolveCredential: async () => { keys++; return KEY; }, fetchImpl: (async () => { requests++; return new Response(null, { status: 403 }); }) as typeof fetch };
+  const options = { ...invoiceOptions([]), resolveCredential: async () => { keys++; return KEY; }, fetchImpl: refusedBilling(403, () => { requests++; }) };
   expect(await settleStudioOperation(db, address, first.id, options)).toMatchObject({ status: "waiting", reason: "fal_request_id_absent" });
   expect(keys).toBe(0);
   expect(requests).toBe(0);
@@ -453,7 +460,7 @@ describe("E11b: a studio fal still settles from its billing event or its operato
   await admit(db, budget, first);
   await admit(db, budget, second);
   const address = { accountId: ACCOUNT, productionId: PRODUCTION };
-  const options = { ...invoiceOptions([]), resolveCredential: async () => KEY, fetchImpl: (async () => new Response(null, { status: 403 })) as typeof fetch };
+  const options = { ...invoiceOptions([]), resolveCredential: async () => KEY, fetchImpl: refusedBilling(403) };
   await settleStudioOperation(db, address, first.id, options);
   await settleStudioOperation(db, address, first.id, { ...options, fetchImpl: billingFetch([]) });
   expect(await readStudioSettlementHold(db, ACCOUNT, first.id)).toMatchObject({ reason: "billing_pending" });

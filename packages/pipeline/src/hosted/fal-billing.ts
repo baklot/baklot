@@ -396,7 +396,7 @@ export async function validatePostActionFalOperation(
 
 /** A studio fal still (L42, L48, L51). Routed here by the operation's endpoint, which only studio operations carry. The
  * production is studio-v1, and the parent action is a finished studio action, so no outbox operation index applies. */
-async function validateStudioFalOperation(getter: { get<T>(path: string): Promise<T | null>; transaction?: StateDatabase["transaction"] }, accountId: string, expectedProductionId: string, operationId: string, snapshot?: PostActionV2ValidationSnapshot): Promise<{ operation: ProviderOperation }> {
+async function validateStudioFalOperation(getter: { get<T>(path: string): Promise<T | null>; transaction?: StateDatabase["transaction"] }, accountId: string, expectedProductionId: string, operationId: string, snapshot?: PostActionV2ValidationSnapshot, requestId: "required" | "absent" = "required"): Promise<{ operation: ProviderOperation }> {
  if (typeof getter.transaction === "function") {
   return getter.transaction((tx) => validateStudioFalOperation(tx, accountId, expectedProductionId, operationId, snapshot, requestId));
  }
