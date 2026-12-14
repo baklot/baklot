@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { STUDIO_INSTRUMENTS, type StudioInstrumentEntry } from "../../src/hosted/studio/instruments/index.ts";
 import type { StageCall } from "../../../core/src/studio/stage-call.ts";
 import { hostedActionId } from "../../src/hosted/controller.ts";
 import type { WorkflowEvidence } from "../../src/hosted/workflow-graph.ts";
@@ -16,6 +15,7 @@ import { STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "..
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
 import { studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
+import { STUDIO_INSTRUMENTS, type StudioInstrumentEntry } from "../../src/hosted/studio/instruments/index.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
 import { studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
