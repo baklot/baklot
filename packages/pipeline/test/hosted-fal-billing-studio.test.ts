@@ -489,7 +489,7 @@ describe("E11b: a studio fal still settles from its billing event or its operato
   const fetch = (async () => {
    await recordOwnerAct(db, ACCOUNT, { actor, challengeId: prepared.challengeId, response: "passkey-ok" }, { authority, clock: () => CLOCK_MS, verifier: { verify: async () => ({ credentialId: "key" }) } });
    return new Response(JSON.stringify({ billing_events: [{ request_id: REQUEST_ID, cost_total: 0.035 }] }));
-  }) as unknown as typeof fetch;
+  }) as unknown as typeof globalThis.fetch;
   expect(await reconcile(db, op.id, fetch)).toMatchObject({ status: "held" });
   expect(await db.get(falBillingRecordPath(ACCOUNT, op.id))).toBeNull();
   expect(await db.get<Reservation>(reservationPath(ACCOUNT, op.id))).toMatchObject({ status: "settled", actualMicros: 50_000 });
