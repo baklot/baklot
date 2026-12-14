@@ -41,7 +41,7 @@ import { parseStudioIndex, STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } fro
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../../packages/pipeline/src/hosted/studio/title.ts";
 import type { StudioSpendPage } from "../../../../packages/pipeline/src/hosted/studio/spend.ts";
 import type { StudioStageView } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
-import { readStudioOpenWork, sweepStudioWork } from "../../../../packages/pipeline/src/hosted/studio/work-index.ts";
+import { readStudioOpenWork } from "../../../../packages/pipeline/src/hosted/studio/work-index.ts";
 import { createAtlasWireFake, type AtlasWireFake } from "../../../../packages/providers/test/wire-fakes/atlas.ts";
 import { createElevenLabsWireFake, ELEVENLABS_FAKE_API_KEY, type ElevenLabsWireFake } from "../../../../packages/providers/test/wire-fakes/elevenlabs.ts";
 import { createFalWireFake, type FalWireFake } from "../../../../packages/providers/test/wire-fakes/fal.ts";
@@ -54,11 +54,17 @@ import { STUDIO_FAKE_HOSTS } from "../../../../packages/providers/test/wire-fake
 import { studioRuntimeOf } from "../../server/app.ts";
 import type { StudioProviderIo, StudioServerDeps, VendorFetchMount } from "../../server/deps.ts";
 import { studioModelPortOf } from "../../server/model-port.ts";
-import { studioFetchPolicy, studioWorkRuntime } from "../../server/runtime.ts";
+import { settleStudioProviderWork, studioFetchPolicy, studioWorkRuntime } from "../../server/runtime.ts";
 import { studioVault } from "../../server/vault.ts";
 import fetchPolicies from "../../server/media-fetch-policies.json";
 import type { LaneStack } from "../lanes.ts";
 import { addVirtualPasskey } from "../review-helpers.ts";
+import { ensureStudioIndexEntry, ensureStudioTitle } from "../../../../packages/pipeline/src/hosted/studio/commission.ts";
+import { loadStudioBindingState, readStudioProductionView } from "../../../../packages/pipeline/src/hosted/studio/controller.ts";
+import { graphStateOf } from "../../../../packages/pipeline/src/hosted/studio/evaluation.ts";
+import { studioArtifactInputDigest } from "../../../../packages/pipeline/src/hosted/studio/graph.ts";
+import { F3_CUE_IDS, F3_SHOT_IDS, f3Documents, seedF3 } from "../../../../packages/pipeline/test/studio/fixtures/produce-production.ts";
+import { clock as fixtureClock, FLOW_TAKE_FRAMES, judgeStillGate, lockIntent, MemoryArtifacts, person, reviewStills, runtimeOf } from "../../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 
 export const name = "l-prov";
 const exec = promisify(execFile);
@@ -313,14 +319,26 @@ async function requireIdle(db: StateDatabase, address: StudioAddress, step: stri
   if (actions.length > 0) throw new Error(`${step} at ${address.productionId} cannot start; outstanding actions: ${JSON.stringify(actions)}`);
 }
 
-export async function inputImage(stack: LaneStack): Promise<StudioInputRef> {
+export async function seedProviderPictures(stack: LaneStack, address: StudioAddress) {
   const { db, media } = stack.local.deps;
   if (!media) throw new Error("local media store unavailable");
-  const address = { accountId: stack.accountId, productionId: stack.productionId };
-  const stored = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => media.store.put({ ...address, unitId: "provider-proof-input", operation: "fixture" }, syntheticPng(320, 180), "image/png"));
-  const artifactId = "shot-still/provider-proof-input/1";
-  await writeStudioArtifact(db, { ...address, artifactId, type: "shot-still", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "provider-proof" }, origin: "transform", summary: "Local still-edit input", inputs: [], inputDigest: studioDigest({ input: artifactId }) , lineage: { from: "no_recording_content" }});
-  return { artifactId, revision: 1, digest: stored.digest, mediaType: "image/png", durationSeconds: null };
+  const seeded = await seedF3(db, {
+    clock: fixtureClock, ownerAccountId: address.accountId, skipAccountSetup: true,
+    custom: { address, documents: f3Documents({ generatedTakeFrames: FLOW_TAKE_FRAMES }), shotIds: F3_SHOT_IDS, cueIds: F3_CUE_IDS, mediaDigest: async () => null },
+  });
+  await ensureStudioTitle(db, address, "Provider proof");
+  await ensureStudioIndexEntry(db, address.accountId, address.productionId, new Date(fixtureClock()).toISOString());
+  await lockIntent(db, seeded.release, person(address.accountId), address);
+  const study = await readStudioArtifact(db, { ...address, artifactId: "board-study/SH02" });
+  if (!study) throw new Error("approved board study missing");
+  const ref = { artifactId: study.revision.artifactId, revision: study.revision.revision, digest: study.revision.digest };
+  const artifactId = "shot-still/SH02/1";
+  const binding = studioArtifactInputDigest(await loadStudioBindingState(db, address, seeded.release), artifactId);
+  if (!binding.ok) throw new Error(`still inputs unavailable: ${binding.reasons.join("; ")}`);
+  const bytes = syntheticPng(320, 180);
+  const stored = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => media.store.put({ ...address, unitId: "shot/SH02", operation: "fixture-still" }, bytes, "image/png"));
+  await writeStudioArtifact(db, { ...address, artifactId, type: "shot-still", baseRevision: null, content: null, digest: stored.digest, author: { kind: "system", component: "provider-proof" }, origin: "transform", summary: "Still from the approved board study", lineage: { from: "sources", refs: [ref] }, inputs: [ref], inputDigest: binding.digest }, { clock: fixtureClock });
+  return { release: seeded.release, image: { artifactId, revision: 1, digest: stored.digest, mediaType: "image/png", durationSeconds: null } satisfies StudioInputRef };
 }
 
 async function libraryInputImage(stack: LaneStack, address: StudioAddress, expectedDigest: string): Promise<StudioInputRef> {
@@ -333,12 +351,12 @@ async function libraryInputImage(stack: LaneStack, address: StudioAddress, expec
   return { artifactId, revision: 1, digest: stored.digest, mediaType: "image/png", durationSeconds: null };
 }
 
-export function stillEditInput(base: StudioInputRef, id: string): StudioMediaJobInput {
+export function shotEditInput(base: StudioInputRef, id: string, ordinal: number): StudioMediaJobInput {
   return {
     operationClass: "still-edit", unit: { kind: "test", id }, stationId: "sources", scope: null,
     draft: { kind: "image_edit", base, instruction: "Change the light", area: null },
     technique: "edit-by-note", pin: { provider: "fal", model: "fal-ai/flux-pro/kontext" }, attempt: 1,
-    result: { artifactId: `shot-still/provider-proof-${id}/1`, type: "shot-still", summary: "Local still edit", inputs: [] },
+    result: { artifactId: `shot-still/SH02/${ordinal}`, type: "shot-still", summary: "Local still edit", inputs: [] },
   };
 }
 
@@ -399,14 +417,18 @@ export async function drive(stack: LaneStack, address: StudioAddress, input: Stu
   const db = stack.local.deps.db;
   const step = `media ${input.operationClass}/${input.unit.id}`;
   await requireIdle(db, address, step);
-  const queued = await enqueueStudioMediaJob(db, address, input, { spendBudgetId: await proofMediaBudget(db, address, input) }).catch(async (error: unknown) => {
+  const studio = studioRuntimeOf(stack.local.deps);
+  const release = studio.release;
+  if (!release) throw new Error("the provider proof requires the fixture's gate release");
+  const queued = await enqueueStudioMediaJob(db, address, input, { spendBudgetId: await proofMediaBudget(db, address, input), release }).catch(async (error: unknown) => {
     const actions = await outstandingDetails(db, address);
     throw new Error(`${step} at ${address.productionId} enqueue failed: ${error instanceof Error ? error.message : String(error)}; outstanding actions: ${JSON.stringify(actions)}`, { cause: error });
   });
   const log: string[] = [];
-  const work = studioWorkRuntime(stack.local.deps, studioRuntimeOf(stack.local.deps), { log: (line) => log.push(line) });
+  // Advance this request only. Sweeping every production would also start unrelated work on the approved fixture.
+  const work = studioWorkRuntime(stack.local.deps, studio, { log: (line) => log.push(line) });
   for (let step = 0; step < 12; step++) {
-    await sweepStudioWork(work, { budgetMs: 60_000 });
+    await work.stepMedia(address, queued.actionId, stack.local.deps.clock.now() + 60_000);
     const result = await readStudioMediaJob(db, address, queued.actionId);
     if (result.state === "done" || result.state === "held" || result.state === "failed") return { result, work, log };
   }
@@ -464,13 +486,27 @@ async function refusedAtEnqueue(db: StateDatabase, address: StudioAddress, input
 }
 
 export async function run(initial: LaneStack): Promise<readonly string[]> {
-  const { page } = initial.session;
-  const { origin, deps } = initial.local;
-  const { db } = deps;
-  const starterActions = await outstandingDetails(db, { accountId: initial.accountId, productionId: initial.productionId });
-  const address = await commissionProviderProof(db, initial.accountId, `provider-proof-${randomUUID()}`, deps.clock.now());
+  const starterActions = await outstandingDetails(initial.local.deps.db, { accountId: initial.accountId, productionId: initial.productionId });
+  const address = { accountId: initial.accountId, productionId: `provider-proof-${randomUUID()}` };
   const stack: LaneStack = { ...initial, productionId: address.productionId };
-  stack.providers.setAddress(address);
+  const pictures = await seedProviderPictures(stack, address);
+  const restoreRelease = stack.local.setRelease(pictures.release);
+  try {
+    stack.providers.setAddress(address);
+    const lines = await proveProviderRequests(stack, address, pictures, starterActions);
+    const starterAfter = await outstandingDetails(initial.local.deps.db, { accountId: initial.accountId, productionId: initial.productionId });
+    requireThat(JSON.stringify(starterAfter) === JSON.stringify(starterActions), `starter actions changed: before ${JSON.stringify(starterActions)}, after ${JSON.stringify(starterAfter)}`);
+    return lines;
+  } finally {
+    restoreRelease();
+    stack.providers.setAddress({ accountId: initial.accountId, productionId: initial.productionId });
+  }
+}
+
+async function proveProviderRequests(stack: LaneStack, address: StudioAddress, pictures: Awaited<ReturnType<typeof seedProviderPictures>>, starterActions: Awaited<ReturnType<typeof outstandingDetails>>): Promise<readonly string[]> {
+  const { page } = stack.session;
+  const { origin, deps } = stack.local;
+  const { db } = deps;
   const root = `${origin}/studio/${encodeURIComponent(stack.productionId)}`;
   const api = `/api/studio/productions/${encodeURIComponent(stack.productionId)}`;
   const lines: string[] = [`starter outstanding: ${JSON.stringify(starterActions)}; provider jobs use a separate commissioned production`];
@@ -552,13 +588,13 @@ export async function run(initial: LaneStack): Promise<readonly string[]> {
   requireThat(limits.fields.production === 2_000_000 && classes.every((item) => limits.fields.caps.find((cap) => cap.operationClass === item)?.maxMicros === 1_000_000) && limits.fields.stages.every((phase) => phase.stages.every((stage) => stage.limitMicros === null)), "production budget, request caps or optional stage budgets differ");
   requireThat(await db.get(legacyAccountBudgetPath(stack.accountId)) === null, "local proof unexpectedly created an account budget");
   lines.push(`limits: production $2.00 and ${classes.length} request caps saved by passkey; no stage or account budget`);
-  const image = await inputImage(stack);
+  const image = pictures.image;
 
   await visit(page, `${origin}/account/limits?${new URLSearchParams({ productionId: stack.productionId })}`, "limits");
   await page.fill("#limits-production-budget", "0.000001");
   await page.click('form[data-action="save-limits"] button[type="submit"]');
   await page.waitForFunction(() => document.querySelector("#limits-status")?.textContent === "Limits saved.");
-  const budgetControl = stillEditInput(image, "budget-control");
+  const budgetControl = shotEditInput(image, "budget-control", 2);
   const budgetSends = stack.providers.fal.jobs.length;
   const budgetLedger = (await readOperationLedger(db, stack.accountId, stack.productionId)).length;
   const budgetRequests = stack.providers.fal.requests.filter((item) => item.method === "POST").length;
@@ -590,7 +626,7 @@ export async function run(initial: LaneStack): Promise<readonly string[]> {
   await page.fill("#limits-cap-still-edit", "0.000001");
   await page.click('form[data-action="save-limits"] button[type="submit"]');
   await page.waitForFunction(() => document.querySelector("#limits-status")?.textContent === "Limits saved.");
-  const capControl = stillEditInput(image, "cap-control");
+  const capControl = shotEditInput(image, "cap-control", 3);
   const capSends = stack.providers.fal.jobs.length;
   const capRequests = stack.providers.fal.requests.filter((item) => item.method === "POST").length;
   const capLedger = (await readOperationLedger(db, stack.accountId, stack.productionId)).length;
@@ -622,7 +658,7 @@ export async function run(initial: LaneStack): Promise<readonly string[]> {
   await ensureStudioLibrary(db, stack.accountId);
   const library = studioLibraryAddress(stack.accountId);
   const libraryImage = await libraryInputImage(stack, library, image.digest);
-  const shared: StudioMediaJobInput = { ...stillEditInput(libraryImage, "library-control"), stationId: null, scope: { kind: "client", id: "provider-proof" } };
+  const shared: StudioMediaJobInput = { ...shotEditInput(libraryImage, "library-control", 1), stationId: null, scope: { kind: "client", id: "provider-proof" } };
   const sendsBeforeShared = stack.providers.fal.requests.filter((item) => item.method === "POST").length;
   const jobsBeforeShared = stack.providers.fal.jobs.length;
   const refusal = await enqueueStudioMediaJob(db, library, shared).then(() => null, (error: unknown) => error instanceof Error ? error.message : String(error));
@@ -637,24 +673,46 @@ export async function run(initial: LaneStack): Promise<readonly string[]> {
   lines.push("3D: held before send until a safe mesh consumer is available");
 
   // Each route below has no fetch-policy row, so prepare holds it before any submit. Atlas quote reads are allowed; submits are not.
-  const take = await localMediaInput(stack, { unitId: "provider-proof-take", artifactId: "take/provider-proof-take/1", type: "take", bytes: stack.providers.video, mediaType: "video/mp4" });
+  const gateArtifacts = new MemoryArtifacts();
+  await gateArtifacts.put(syntheticPng(320, 180), "image/png");
+  const gateRuntime = { ...runtimeOf(pictures.release, async (run) => run(), undefined, address.accountId), artifacts: gateArtifacts };
+  await judgeStillGate(db, gateRuntime, pictures.release, "SH02", address);
+  await reviewStills(db, pictures.release, ["SH02"], { SH02: "approve" }, "Fixture", address);
+  const takeId = "take/SH02/1";
+  const takeBinding = studioArtifactInputDigest(graphStateOf((await readStudioProductionView(db, address, pictures.release)).state), takeId);
+  if (!takeBinding.ok) throw new Error(`take inputs unavailable: ${takeBinding.reasons.join("; ")}`);
+  if (!stack.local.deps.media) throw new Error("local media store unavailable");
+  const takeStored = await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => stack.local.deps.media!.store.put({ ...address, unitId: "shot/SH02", operation: "fixture-take" }, stack.providers.video, "video/mp4"));
+  const stillRef = { artifactId: image.artifactId, revision: image.revision, digest: image.digest };
+  await writeStudioArtifact(db, { ...address, artifactId: takeId, type: "take", baseRevision: null, content: null, digest: takeStored.digest, author: { kind: "system", component: "provider-proof" }, origin: "transform", summary: "Take from the approved still", lineage: { from: "sources", refs: [stillRef] }, inputs: [stillRef], inputDigest: takeBinding.digest }, { clock: fixtureClock });
+  const take: StudioInputRef = { artifactId: takeId, revision: 1, digest: takeStored.digest, mediaType: "video/mp4", durationSeconds: takeStored.durationSeconds };
   const voice = await localMediaInput(stack, { unitId: "provider-proof-voice", artifactId: "voice/provider-proof-voice/1", type: "voice-take", bytes: stack.providers.lipSyncAudio, mediaType: "audio/mpeg" });
   const atlasSubmits: SubmitCount = { jobs: () => stack.providers.atlasCloud.jobs.length, posts: () => submitPosts(stack.providers.atlasCloud.requests, "/api/v1/model/calculate") };
   const kieSubmits: SubmitCount = { jobs: () => stack.providers.kie.jobs().length, posts: () => submitPosts(stack.providers.kie.requests, null) };
   lines.push(await refuseUnroutedJob(stack, address, { operationClass: "poc-study", unit: { kind: "test", id: "atlas-poc" }, stationId: "proof-of-concept", scope: null, draft: STILL_DRAFT, technique: null, pin: { provider: "atlasCloud", model: "atlas:black-forest-labs/flux-dev" }, attempt: 1, result: { artifactId: "poc-study/2", type: "poc-study", summary: "Local Atlas study", inputs: [] } }, atlasSubmits));
   lines.push(await refuseUnroutedJob(stack, address, { operationClass: "shot-still", unit: { kind: "technique", id: "atlas-mark" }, stationId: "sources", scope: null, draft: STILL_DRAFT, technique: "place-the-mark", pin: { provider: "atlasCloud", model: "atlas:black-forest-labs/flux-dev" }, attempt: 1, result: { artifactId: "technique-image/atlas-mark/1", type: "source", summary: "Local Atlas place-the-mark image", inputs: [] } }, atlasSubmits));
-  lines.push(await refuseUnroutedJob(stack, address, { ...stillEditInput(image, "atlas-still-edit"), pin: { provider: "atlasCloud", model: "black-forest-labs/flux-2-pro/edit" } }, atlasSubmits));
-  lines.push(await refuseUnroutedJob(stack, address, { operationClass: "shot-edit", unit: { kind: "test", id: "atlas-shot-edit" }, stationId: "takes", scope: null, draft: { kind: "video_edit", base: take, instruction: "Change the light", area: null }, technique: "edit-by-note", pin: { provider: "atlasCloud", model: "alibaba/wan-2.7/video-edit" }, attempt: 1, result: { artifactId: "take/provider-proof-atlas-edit/1", type: "take", summary: "Local Atlas shot edit", inputs: [] } }, atlasSubmits));
+  lines.push(await refuseUnroutedJob(stack, address, { ...shotEditInput(image, "atlas-still-edit", 4), pin: { provider: "atlasCloud", model: "black-forest-labs/flux-2-pro/edit" } }, atlasSubmits));
+  lines.push(await refuseUnroutedJob(stack, address, { operationClass: "shot-edit", unit: { kind: "test", id: "atlas-shot-edit" }, stationId: "takes", scope: null, draft: { kind: "video_edit", base: take, instruction: "Change the light", area: null }, technique: "edit-by-note", pin: { provider: "atlasCloud", model: "alibaba/wan-2.7/video-edit" }, attempt: 1, result: { artifactId: "take/SH02/2", type: "take", summary: "Local Atlas shot edit", inputs: [] } }, atlasSubmits));
+  await refuseUnroutedJob(stack, address, { operationClass: "lip-sync", unit: { kind: "test", id: "kie-lip-sync" }, stationId: "takes", scope: null, draft: { kind: "lip_sync", video: take, audio: voice }, technique: null, pin: { provider: "kie", model: LIP_SYNC_MODEL }, attempt: 1, result: { artifactId: "take/SH02/3", type: "take", summary: "Local KIE lip sync", inputs: [] } }, kieSubmits);
+  lines.push("lip-sync: no row; refused before send (route_unavailable); 0 submits, 0 operations; unproven: a completed KIE poll cannot be verified by the settlement store (storage_unavailable from storageCall in media-store.ts, reached from artifact-registry-v2.ts get via settleMetered), so no settlement is proven.");
+  const kieEditJobs = kieSubmits.jobs(), kieEditPosts = kieSubmits.posts();
+  const kieEdit = await drive(stack, address, {
+    operationClass: "shot-edit", unit: { kind: "test", id: "kie-shot-edit" }, stationId: "takes", scope: null, draft: { kind: "video_edit", base: take, instruction: "Change the light", area: null }, technique: "edit-by-note",
+    pin: { provider: "kie", model: "happyhorse/video-edit" }, attempt: 1, result: { artifactId: "take/SH02/4", type: "take", summary: "Local KIE shot edit", inputs: [] },
+  });
+  const kieEditHeld = kieEdit.result.outcome?.outcome === "held" && kieEdit.result.outcome.reason === "route_unavailable" && kieEdit.result.outcome.detail.includes("result route is not yet verified") && kieEdit.result.operationId === null && kieSubmits.jobs() === kieEditJobs && kieSubmits.posts() === kieEditPosts;
+  requireThat(kieEditHeld, `KIE shot-edit was not refused before its submit: ${JSON.stringify(kieEdit.result.outcome)}`);
+  lines.push(`shot-edit: no row, KIE happyhorse/video-edit refused before send, reason route_unavailable: ${kieEdit.result.outcome?.outcome === "held" ? kieEdit.result.outcome.detail : ""}; 0 submits, 0 operations`);
   lines.push(await refuseUnroutedJob(stack, address, { operationClass: "model-3d", unit: { kind: "test", id: "atlas-mesh" }, stationId: "sources", scope: null, draft: { kind: "mesh", images: [image], textured: true }, technique: null, pin: { provider: "atlasCloud", model: "hi3d/v3.0-master/image-to-3d" }, attempt: 1, result: { artifactId: "source/provider-proof-atlas-mesh/1", type: "source", summary: "Local Atlas mesh request", inputs: [] } }, atlasSubmits, "mesh_delivery"));
   lines.push(await refuseUnroutedJob(stack, address, { operationClass: "scratch-narration", unit: { kind: "test", id: "atlas-speech" }, stationId: "animatic", scope: null, draft: { kind: "speech", text: "A spoken line.", voice: { provider: "atlasCloud", id: "voice-1" }, languageCode: null, settings: null }, technique: null, pin: { provider: "atlasCloud", model: "elevenlabs/v3/text-to-speech" }, attempt: 1, result: { artifactId: "voice/provider-proof-atlas-speech/1", type: "voice-take", summary: "Local Atlas spoken line", inputs: [] } }, atlasSubmits));
   lines.push(await refuseUnroutedJob(stack, address, { operationClass: "final-voice", unit: { kind: "test", id: "atlas-final" }, stationId: "voice", scope: null, draft: { kind: "speech", text: "A spoken line.", voice: { provider: "atlasCloud", id: "voice-1" }, languageCode: null, settings: null }, technique: null, pin: { provider: "atlasCloud", model: "elevenlabs/v3/text-to-speech" }, attempt: 1, result: { artifactId: "voice/provider-proof-atlas-final/1", type: "voice-take", summary: "Local Atlas final voice", inputs: [] } }, atlasSubmits));
   lines.push(await refuseUnroutedJob(stack, address, { operationClass: "temp-score", unit: { kind: "test", id: "atlas-temp-score" }, stationId: "animatic", scope: null, draft: { kind: "music", brief: "Slow strings", title: "Scene", durationSeconds: 10, instrumental: true }, technique: null, pin: { provider: "atlasCloud", model: "suno/chirp-v6" }, attempt: 1, result: { artifactId: "score/provider-proof-atlas-temp/1", type: "score-take", summary: "Local Atlas temporary score", inputs: [] } }, atlasSubmits));
   lines.push(await refuseUnroutedJob(stack, address, { operationClass: "score", unit: { kind: "test", id: "atlas-score" }, stationId: "score", scope: null, draft: { kind: "music", brief: "Slow strings", title: "Scene", durationSeconds: 10, instrumental: true }, technique: null, pin: { provider: "atlasCloud", model: "suno/chirp-v6" }, attempt: 1, result: { artifactId: "score/provider-proof-atlas-score/1", type: "score-take", summary: "Local Atlas score", inputs: [] } }, atlasSubmits));
   lines.push(await refuseUnroutedJob(stack, address, { operationClass: "score", unit: { kind: "test", id: "kie-score" }, stationId: "score", scope: null, draft: { kind: "music", brief: "Slow strings", title: "Scene", durationSeconds: 10, instrumental: true }, technique: null, pin: { provider: "kie", model: "suno/v6" }, attempt: 1, result: { artifactId: "score/provider-proof-kie-score/1", type: "score-take", summary: "Local KIE score", inputs: [] } }, kieSubmits));
-  const edit = stillEditInput(image, "still-edit");
+  const edit = shotEditInput(image, "still-edit", 5);
   const edited = await drive(stack, address, edit);
   requireThat(edited.result.outcome?.outcome === "result" && edited.result.outcome.provider === "fal" && edited.result.quotedMicros !== null && stack.providers.fal.jobs.some((job) => job.model === "fal-ai/flux-pro/kontext"), `fal edit did not complete: ${JSON.stringify(edited.result)} ${edited.log.join("; ")}`);
-  await sweepStudioWork(edited.work, { budgetMs: 60_000 });
+  await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => settleStudioProviderWork(stack.local.deps, db, address, () => deps.clock.now(), studioRuntimeOf(deps).maxClockSkewMs));
   let ledger = await readStudioLedger(db, address);
   const editedRow = ledger.rows.find((row) => row.operationId === edited.result.operationId);
   requireThat(editedRow?.basis === "actual" && editedRow.settledMicros === BILL_MICROS && editedRow.maximumMicros === edited.result.quotedMicros && stack.providers.billingReads() > 0, "fal edit did not settle from its matching fake billing event");
@@ -663,7 +721,7 @@ export async function run(initial: LaneStack): Promise<readonly string[]> {
   const speech: StudioMediaJobInput = { operationClass: "scratch-narration", unit: { kind: "test", id: "speech" }, stationId: "animatic", scope: null, draft: { kind: "speech", text: "A spoken line.", voice: { provider: "elevenLabs", id: "voice-1" }, languageCode: null, settings: null }, technique: null, pin: { provider: "elevenLabs", model: "eleven_v4" }, attempt: 1, result: { artifactId: "voice/provider-proof/1", type: "voice-take", summary: "Local spoken line", inputs: [] } };
   const spoken = await drive(stack, address, speech);
   requireThat(spoken.result.outcome?.outcome === "result" && spoken.result.outcome.provider === "elevenLabs", `speech did not complete: ${JSON.stringify(spoken.result)} ${spoken.log.join("; ")}`);
-  await sweepStudioWork(spoken.work, { budgetMs: 60_000 });
+  await withArtifactScope({ untilMs: Date.now() + 60_000 }, () => settleStudioProviderWork(stack.local.deps, db, address, () => deps.clock.now(), studioRuntimeOf(deps).maxClockSkewMs));
   ledger = await readStudioLedger(db, address);
   const speechRow = ledger.rows.find((row) => row.operationId === spoken.result.operationId);
   requireThat(speechRow?.basis === "provisional" && speechRow.settledMicros !== null && stack.providers.elevenLabs.generations.some((entry) => entry.route === "elevenlabs.tts"), "speech was not provisionally settled from the fake receipt");
@@ -675,10 +733,12 @@ export async function run(initial: LaneStack): Promise<readonly string[]> {
   stack.providers.fal.inject("queue.submit", { kind: "network_after_accept" });
   const beforeUnknown = stack.providers.fal.jobs.length;
   const beforeUnknownRequests = stack.providers.fal.requests.filter((item) => item.method === "POST").length;
-  const unknown = await drive(stack, address, stillEditInput(image, "unknown"));
+  const unknown = await drive(stack, address, shotEditInput(image, "unknown", 6));
   const unknownRow = (await readStudioLedger(db, address)).rows.find((row) => row.operationId === unknown.result.operationId);
   requireThat(unknown.result.outcome?.outcome === "held" && unknown.result.outcome.reason === "submission_unknown" && unknown.result.operationId !== null && unknown.result.quotedMicros === budgetQuoteFromRate && unknownRow?.provider === "fal" && unknownRow.state === "unknown" && unknownRow.reservedMicros === unknown.result.quotedMicros && stack.providers.fal.jobs.length === beforeUnknown + 1 && stack.providers.fal.requests.filter((item) => item.method === "POST").length === beforeUnknownRequests + 1, `lost fal response did not create one unknown held operation: ${JSON.stringify({ result: unknown.result, unknownRow })}`);
-  for (let i = 0; i < 2; i++) await sweepStudioWork(unknown.work, { budgetMs: 60_000 });
+  for (let i = 0; i < 2; i++) {
+    await unknown.work.stepMedia(address, unknown.result.actionId, deps.clock.now() + 60_000);
+  }
   requireThat(stack.providers.fal.jobs.length === beforeUnknown + 1 && stack.providers.fal.requests.filter((item) => item.method === "POST").length === beforeUnknownRequests + 1, "the unknown fal request was sent again");
   const before = await view<StudioSpendPage>(page, `${api}/spend`);
   requireThat(before.headline.spentMicros > 0 && before.headline.reservedMicros > 0 && before.toSettle.some((item) => item.operationId === unknown.result.operationId), "spent and unknown held amounts are not distinct on Keys & spend");
@@ -716,16 +776,6 @@ export async function run(initial: LaneStack): Promise<readonly string[]> {
   const falFlux: SubmitCount = { jobs: () => stack.providers.fal.jobs.length, posts: () => requestCount(stack.providers.fal.requests, "POST", "/fal-ai/flux/dev") + requestCount(stack.providers.fal.requests, "POST", "/fal-ai/flux/schnell") };
   lines.push(await refuseUnroutedJob(stack, address, { operationClass: "poc-study", unit: { kind: "test", id: "fal-poc" }, stationId: "proof-of-concept", scope: null, draft: STILL_DRAFT, technique: null, pin: { provider: "fal", model: "fal-ai/flux/dev" }, attempt: 1, result: { artifactId: "poc-study/1", type: "poc-study", summary: "Local fal study", inputs: [] } }, falFlux, "result route is not yet verified", "fal.flux is synchronous, and its synchronous route has no request id the vendor documents, so billing cannot bind a send"));
   lines.push(await refuseUnroutedJob(stack, address, { operationClass: "shot-still", unit: { kind: "technique", id: "fal-mark" }, stationId: "sources", scope: null, draft: STILL_DRAFT, technique: "place-the-mark", pin: { provider: "fal", model: "fal-ai/flux/schnell" }, attempt: 1, result: { artifactId: "technique-image/fal-mark/1", type: "source", summary: "Local fal place-the-mark image", inputs: [] } }, falFlux, "result route is not yet verified", "the place-the-mark image on fal.flux is synchronous, and its synchronous route has no request id the vendor documents, so billing cannot bind a send"));
-  await refuseUnroutedJob(stack, address, { operationClass: "lip-sync", unit: { kind: "test", id: "kie-lip-sync" }, stationId: "takes", scope: null, draft: { kind: "lip_sync", video: take, audio: voice }, technique: null, pin: { provider: "kie", model: LIP_SYNC_MODEL }, attempt: 1, result: { artifactId: "take/provider-proof-lip-sync/1", type: "take", summary: "Local KIE lip sync", inputs: [] } }, kieSubmits);
-  lines.push("lip-sync: no row; refused before send (route_unavailable); 0 submits, 0 operations; unproven: a completed KIE poll cannot be verified by the settlement store (storage_unavailable from storageCall in media-store.ts, reached from artifact-registry-v2.ts get via settleMetered), so no settlement is proven.");
-  const kieEditJobs = kieSubmits.jobs(), kieEditPosts = kieSubmits.posts();
-  const kieEdit = await drive(stack, address, {
-    operationClass: "shot-edit", unit: { kind: "test", id: "kie-shot-edit" }, stationId: "takes", scope: null, draft: { kind: "video_edit", base: take, instruction: "Change the light", area: null }, technique: "edit-by-note",
-    pin: { provider: "kie", model: "happyhorse/video-edit" }, attempt: 1, result: { artifactId: "take/provider-proof-kie-edit/1", type: "take", summary: "Local KIE shot edit", inputs: [] },
-  });
-  const kieEditHeld = kieEdit.result.outcome?.outcome === "held" && kieEdit.result.outcome.reason === "route_unavailable" && kieEdit.result.outcome.detail.includes("result route is not yet verified") && kieEdit.result.operationId === null && kieSubmits.jobs() === kieEditJobs && kieSubmits.posts() === kieEditPosts;
-  requireThat(kieEditHeld, `KIE shot-edit was not refused before its submit: ${JSON.stringify(kieEdit.result.outcome)}`);
-  lines.push(`shot-edit: no row, KIE happyhorse/video-edit refused before send, reason route_unavailable: ${kieEdit.result.outcome?.outcome === "held" ? kieEdit.result.outcome.detail : ""}; 0 submits, 0 operations`);
   const kieVideoPolicy = studioFetchPolicy({ provider: "kie", model: "kling-3.0/video", operationClass: "shot-video" }, "kie.video");
   requireThat(kieVideoPolicy === null, "KIE shot-video unexpectedly has a fetch-policy row");
   lines.push("shot-video (KIE kling-3.0/video): no row, not run. It needs an approved start still, and its settlement shares the KIE credit path, which is unproven on the fake here. studioFetchPolicy is null; 0 submits");
@@ -734,15 +784,14 @@ export async function run(initial: LaneStack): Promise<readonly string[]> {
   const videoRefusal = await refusedAtEnqueue(db, address, { operationClass: "shot-video", unit: { kind: "test", id: "atlas-shot-video" }, stationId: "takes", scope: null, draft: { kind: "video_edit", base: take, instruction: "Move the light", area: null }, technique: null, pin: { provider: "atlasCloud", model: "kwaivgi/kling-v3.0-pro/image-to-video" }, attempt: 1, result: { artifactId: "take/provider-proof-shot-video/1", type: "take", summary: "Local shot video", inputs: [] } });
   lines.push(`shot-video (Atlas Cloud, atlas.video): no row, not run. studioFetchPolicy is null because no Atlas result host is documented. Shot video is not a media job: enqueueStudioMediaJob refused it ("${videoRefusal}") with no route check, send or ledger row; 0 submits`);
   const boardRefusal = await refusedAtEnqueue(db, address, { operationClass: "board-study", unit: { kind: "test", id: "fal-board" }, stationId: "storyboard", scope: null, draft: STILL_DRAFT, technique: null, pin: { provider: "fal", model: "fal-ai/flux/dev" }, attempt: 1, result: { artifactId: "board-study/provider-proof-shot", type: "board-study", summary: "Local board study", inputs: [] } });
-  lines.push(`board-study: not run; enqueueStudioMediaJob refused it before any route check ("${boardRefusal}"), because a storyboard study binds to a shot in the production's shot plan and this commissioned production has none`);
+  lines.push(`board-study: not run; enqueueStudioMediaJob refused the non-shot fixture before any route check ("${boardRefusal}"); the production has approved board studies`);
   const atlasBoardPolicy = studioFetchPolicy({ provider: "atlasCloud", model: "atlas:black-forest-labs/flux-dev", operationClass: "board-study" }, "atlas.image");
   requireThat(atlasBoardPolicy === null, "Atlas board-study unexpectedly has a fetch-policy row");
-  lines.push("board-study (Atlas Cloud, atlas.image): no row, not run. studioFetchPolicy is null because no Atlas result host is documented. The lane cannot drive it as a media job: a storyboard study binds to a shot in an accepted shot plan, and this commissioned production has none; 0 sends");
-  const external = initial.session.nonLoopbackRequests();
-  const refused = initial.local.vendor.refused();
+  lines.push("board-study (Atlas Cloud, atlas.image): no row, not run. studioFetchPolicy is null because no Atlas result host is documented; 0 sends");
+  const external = stack.session.nonLoopbackRequests();
+  const refused = stack.local.vendor.refused();
   requireThat(external.length === 0 && refused === 0, `lane proof made non-loopback requests: ${external.join(", ")}; refused vendor requests ${refused}`);
   lines.push(`network: ${external.length} non-loopback requests, ${refused} refused vendor requests`);
-  lines.push("limits: shot video needs an approved still, which this lane does not grant; no video was generated in this proof");
-  stack.providers.setAddress({ accountId: initial.accountId, productionId: initial.productionId });
+  lines.push("limits: an approved fixture still and take exercise edit routing; no video was generated in this proof");
   return lines;
 }
