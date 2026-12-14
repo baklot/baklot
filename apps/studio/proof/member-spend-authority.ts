@@ -6,7 +6,7 @@ import { hostedProductionPath, type Production, type StateDatabase } from "../..
 import { studioAccessOf, studioInvitationPath, studioMemberIndexPath, type StudioAccess } from "../../../packages/pipeline/src/hosted/studio/access.ts";
 import { readStudioCallBudget, studioCallBudgetId } from "../../../packages/pipeline/src/hosted/studio/call-budget.ts";
 import { INTENT_UNIT, studioDigest, studioPolicyPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
-import { openStudioIntentReview } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
+import { openStudioIntentReview, readStudioWorkflow } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
 import { outstandingStudioActions } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
 import { readStudioDecisionPrice } from "../../../packages/pipeline/src/hosted/studio/decision-price.ts";
 import { studioPrepareStageDecision } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
@@ -20,6 +20,7 @@ import { readStudioStageCallView, studioExactMoney, type StudioStageView } from 
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/title.ts";
 import { ACCOUNT, ADDRESS, APPROVER, OPTIONS, RoutedTransport, SCREENER, clock, decide, opening, runGate, runtimeOf, seedWorld } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import { DEPS, WORK, acceptStage, payloadOf, runAction, spend, studioRuntime, variedStills } from "../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
+import { F3_SHOT_IDS } from "../../../packages/pipeline/test/studio/fixtures/produce-production.ts";
 import { writeIdentity } from "../server/identity.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
 import { assertPasskey, openBrowserSession } from "./browser.ts";
@@ -176,11 +177,15 @@ export async function proveMemberSpendAuthority(stack: LaneStack): Promise<reado
       `screening record failed: ${JSON.stringify(result)}`);
     const budgetId = studioCallBudgetId("decision", challengeId);
     requireThat(await readStudioDecisionPrice(db, ADDRESS, "screening", "accept") === null, "screening did not consume its price");
-    // Recording over HTTP may already have queued the first still. Advance only when there is no job to claim.
+    const workflow = await readStudioWorkflow(db, ADDRESS, { release });
+    const shots = workflow.graph?.stations.find((station) => station.id === "produce")?.units.map((unit) => unit.id) ?? [];
+    requireThat(F3_SHOT_IDS.every((id) => shots.includes(`shot/${id}`)), "screening approval did not lock intent for every shot");
+    // The HTTP decision itself must have queued the first still. Only drive follow-on work after it finishes.
     for (let turn = 0; turn < 24; turn++) {
       const pending = (await outstandingStudioActions(db, ADDRESS)).filter((action) => action.kind === "studio.generate");
       if (pending.length === 0) {
-        const stepped = await advanceStudioProduction(rt, ADDRESS, turn === 0 ? { kind: "decision", stageId: "screening", decisionIds } : WORK, DEPS);
+        requireThat(turn > 0, "the accepted screening queued no still");
+        const stepped = await advanceStudioProduction(rt, ADDRESS, WORK, DEPS);
         if (stepped.enqueued.length === 0 && !stepped.opened.some((entry) => entry.startsWith("gate:"))) break;
         continue;
       }
@@ -232,7 +237,7 @@ export async function proveMemberSpendAuthority(stack: LaneStack): Promise<reado
     requireThat(screenerSession.nonLoopbackRequests().length === 0 && approverSession.nonLoopbackRequests().length === 0 && local.vendor.refused() === 0, "the member price proof made a non-loopback request");
     return [
       `screening: the screener was refused (409 price_unconfirmed) with 0 still requests; the owner confirmed ${studioExactMoney(screeningCeiling)}; the screener approved with a passkey; ${sent} still ${sent === 1 ? "request" : "requests"} reserved ${studioExactMoney(budget.committedMicros)} of ${studioExactMoney(screeningCeiling)} under ${budgetId}`,
-      "screening proof: refusal, owner price confirmation and the invited screener's passkey decision used HTTP on the armed local fixture with a fixture review copy",
+      "screening proof: refusal, owner price confirmation and the invited screener's passkey decision used HTTP. The decision locked intent and queued the first still on the armed local fixture with a fixture review copy.",
       `an approver's Sources call was refused until the owner confirmed ${studioExactMoney(sourcesCeiling)}; that confirmation funded one decision`,
       "Sources proof: owner confirmation and two prepared challenges used HTTP; the first recorded, the second was refused, and the confirmation was consumed",
     ];
