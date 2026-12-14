@@ -15,6 +15,7 @@ import type { StudioOperationExtras } from "./admission.ts";
 import { readStudioAssetFee } from "./asset-fee-record.ts";
 import { readStudioAssetMaking, type StudioAssetMaking } from "./asset-new.ts";
 import { studioArtifactRevisionPath, studioDigest, type StudioArtifactSnapshot, type StudioPerson, type StudioRuntime } from "./contract.ts";
+import { PLAN_ARTIFACT } from "./controller-core.ts";
 import { effectiveStudioArtifacts, loadStudioLayers, studioAssetVersionRefs, type StudioLayers } from "./effective.ts";
 import { STUDIO_LIBRARY_PRODUCTION_ID } from "./library.ts";
 import { readStudioProjects, studioProjectUsers } from "./projects.ts";
@@ -593,11 +594,15 @@ async function verifiedUses(rt: StudioRuntime, accountId: string, projects: Stud
     }
     const set = uses.get(ref.version) ?? new Set<string>();
     set.add(placement.productionId); uses.set(ref.version, set);
+    // Compiling the Shot list records citations on the derived plan, outside the editable shot patterns.
+    const registry = loadStudioStageRegistry();
     const parts = snapshot.artifactId.split("/");
-    const stage = loadStudioStageRegistry().inPhaseOrder.find((candidate) => candidate.artifacts.patterns.some((pattern) => {
-     const expected = pattern.split("/");
-     return expected.length === parts.length && expected.every((part, index) => part === "*" || part === parts[index]);
-    }));
+    const stage = snapshot.artifactId === PLAN_ARTIFACT && checked.value.type === PLAN_ARTIFACT
+     ? registry.byId["shot-plan"]
+     : registry.inPhaseOrder.find((candidate) => candidate.artifacts.patterns.some((pattern) => {
+      const expected = pattern.split("/");
+      return expected.length === parts.length && expected.every((part, index) => part === "*" || part === parts[index]);
+     }));
     if (stage !== undefined) {
      const identity = JSON.stringify([placement.productionId, ref.version, stage.id]);
      links.set(identity, { productionId: placement.productionId, title, version: ref.version, stage: { id: stage.id, label: stage.label } });
