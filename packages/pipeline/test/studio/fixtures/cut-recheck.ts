@@ -15,16 +15,26 @@ import { readStudioResumeHold, studioResumeActPath } from "../../../src/hosted/s
 import { spend } from "./l-prod-spend-setup.ts";
 import { movedPins } from "./moved-pins.ts";
 import { pauseProduction, resumedHold } from "./hold.ts";
-import { F3_PRODUCTION_ID, F3_SHOT_IDS, f3SoundEdit, f3Timeline, seedF3 } from "./produce-production.ts";
+import { F3_ACCOUNT_ID, F3_CUE_IDS, F3_PRODUCTION_ID, F3_SHOT_IDS, f3Documents, f3MediaDigest, f3SoundEdit, f3Timeline, seedF3 } from "./produce-production.ts";
 import { claimAction, clock, FLOW_TAKE_FRAMES, lockIntent, OPTIONS, passAllShots, passAudio, person, runtimeOf, takeRefs } from "./produce-flow.ts";
 import type { MemoryStateDatabase } from "../../../src/hosted/memory-state.ts";
 
 /** Creates a current cut and a prior free check, entirely in the supplied local test database. */
 export async function seedRecheckableCut(db: MemoryStateDatabase, options: { readonly ownerAccountId?: string; readonly hold: "resumed" | "held" | "none"; readonly prior: boolean }) {
-  const accountId = options.ownerAccountId ?? "f3-account";
+  const accountId = options.ownerAccountId ?? F3_ACCOUNT_ID;
   const address = { accountId, productionId: F3_PRODUCTION_ID };
   const owner = person(accountId);
-  const { release: releaseA } = await seedF3(db, { clock, address, ownerAccountId: accountId, generatedTakeFrames: FLOW_TAKE_FRAMES });
+  const { release: releaseA } = await seedF3(db, {
+    clock,
+    ownerAccountId: accountId,
+    custom: {
+      address,
+      documents: f3Documents({ generatedTakeFrames: FLOW_TAKE_FRAMES }),
+      shotIds: F3_SHOT_IDS,
+      cueIds: F3_CUE_IDS,
+      mediaDigest: async (id) => f3MediaDigest(id),
+    },
+  });
   await lockIntent(db, releaseA, owner, address);
   const worker = runtimeOf(releaseA, spend, undefined, accountId);
   await passAllShots(db, worker, releaseA, { address });
