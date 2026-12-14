@@ -58,6 +58,80 @@ function pendingEvidenceDigest(evidence: FalBillingPendingEvidence): string {
 function pendingEvidencePath(accountId: string, digest: string): string {
  return `hostedAccounts/${hostedAccountKey(accountId)}/falBillingPendingEvidence/${digest.slice(7)}`;
 }
+interface FalHoldEvidence {
+ readonly format: "fal-billing-refused-v1" | "fal-no-request-id-v1";
+ readonly accountId: string;
+ readonly productionId: string;
+ readonly operationId: string;
+ readonly endpointId: string;
+ readonly provider: string;
+ readonly model: string;
+ readonly credentialRevision: number;
+ readonly dispatchNonce: string;
+ readonly providerJobId: string | null;
+ readonly resultDigest: string;
+ readonly httpStatus?: 401 | 403;
+}
+
+function holdEvidence(accountId: string, operation: ProviderOperation, status?: 401 | 403): FalHoldEvidence {
+ return {
+  format: status === undefined ? "fal-no-request-id-v1" : "fal-billing-refused-v1",
+  accountId, productionId: operation.productionId, operationId: operation.id,
+  endpointId: operation.endpointId!, provider: operation.provider, model: operation.model,
+  credentialRevision: operation.credentialRevision, dispatchNonce: operation.dispatchNonce!,
+  providerJobId: operation.providerJobId, resultDigest: operation.resultDigest!,
+  ...(status === undefined ? {} : { httpStatus: status }),
+ };
+}
+
+function holdEvidenceDigest(evidence: FalHoldEvidence): string {
+ return `sha256:${createHash("sha256").update(JSON.stringify([evidence.format, evidence.accountId, evidence.productionId, evidence.operationId, evidence.endpointId, evidence.provider, evidence.model, evidence.credentialRevision, evidence.dispatchNonce, evidence.providerJobId, evidence.resultDigest, evidence.httpStatus ?? null])).digest("hex")}`;
+}
+
+function holdEvidencePath(accountId: string, digest: string, kind: FalHoldEvidence["format"]): string {
+ const collection = kind === "fal-billing-refused-v1" ? "falBillingRefusedEvidence" : "falNoRequestIdEvidence";
+ return `hostedAccounts/${hostedAccountKey(accountId)}/${collection}/${digest.slice(7)}`;
+}
+
+async function verifyHoldEvidence(reader: Pick<StateDatabase, "get">, accountId: string, operation: ProviderOperation, digest: string, kind: FalHoldEvidence["format"]): Promise<boolean> {
+ if (!/^sha256:[a-f0-9]{64}$/.test(digest) || operation.dispatchConsumed !== true || !operation.dispatchNonce ||
+  typeof operation.resultDigest !== "string" || !/^sha256:[a-f0-9]{64}$/.test(operation.resultDigest) ||
+  (operation.endpointId !== "fal.flux" && operation.endpointId !== "fal.queue")) return false;
+ const evidence = await reader.get<FalHoldEvidence>(holdEvidencePath(accountId, digest, kind));
+ if (!evidence || evidence.format !== kind) return false;
+ if (kind === "fal-no-request-id-v1" && (operation.endpointId !== "fal.flux" || operation.providerJobId !== null)) return false;
+ if (kind === "fal-billing-refused-v1" && (!operation.providerJobId || (evidence.httpStatus !== 401 && evidence.httpStatus !== 403))) return false;
+ const expected = holdEvidence(accountId, operation, kind === "fal-billing-refused-v1" ? evidence.httpStatus : undefined);
+ return holdEvidenceDigest(evidence) === digest && holdEvidenceDigest(expected) === digest;
+}
+
+export async function verifyFalBillingRefusedEvidence(reader: Pick<StateDatabase, "get">, accountId: string, operation: ProviderOperation, digest: string): Promise<boolean> {
+ return verifyHoldEvidence(reader, accountId, operation, digest, "fal-billing-refused-v1");
+}
+
+export async function verifyFalNoRequestIdEvidence(reader: Pick<StateDatabase, "get">, accountId: string, operation: ProviderOperation, digest: string): Promise<boolean> {
+ return verifyHoldEvidence(reader, accountId, operation, digest, "fal-no-request-id-v1");
+}
+
+export async function validateFalNoRequestIdOperation(reader: Pick<StateDatabase, "get">, accountId: string, productionId: string, operationId: string): Promise<void> {
+ const { operation } = await validateStudioFalOperation(reader, accountId, productionId, operationId, undefined, "absent");
+ if (operation.state !== "result_ready") throw new StateConflict("fal billing operation moved");
+}
+
+export async function recordFalNoRequestIdEvidence(db: StateDatabase, accountId: string, productionId: string, operationId: string): Promise<string> {
+ return db.transaction(async (tx) => {
+  const { operation } = await validateStudioFalOperation(tx, accountId, productionId, operationId, undefined, "absent");
+  if (operation.state !== "result_ready") throw new StateConflict("fal billing operation moved");
+  const evidence = holdEvidence(accountId, operation);
+  const digest = holdEvidenceDigest(evidence);
+  const path = holdEvidencePath(accountId, digest, evidence.format);
+  const existing = await tx.get<FalHoldEvidence>(path);
+  if (existing && holdEvidenceDigest(existing) !== digest) throw new StateConflict("fal no-request-id evidence conflict");
+  if (!existing) tx.create(path, evidence);
+  return digest;
+ });
+}
+
 /** A pending hold is backed by a complete, successful billing read bound to this operation. */
 export async function verifyFalBillingPendingEvidence(reader: Pick<StateDatabase, "get">, accountId: string, operation: ProviderOperation, digest: string): Promise<boolean> {
  if (!/^sha256:[a-f0-9]{64}$/.test(digest)) return false;
@@ -324,7 +398,7 @@ export async function validatePostActionFalOperation(
  * production is studio-v1, and the parent action is a finished studio action, so no outbox operation index applies. */
 async function validateStudioFalOperation(getter: { get<T>(path: string): Promise<T | null>; transaction?: StateDatabase["transaction"] }, accountId: string, expectedProductionId: string, operationId: string, snapshot?: PostActionV2ValidationSnapshot): Promise<{ operation: ProviderOperation }> {
  if (typeof getter.transaction === "function") {
-  return getter.transaction((tx) => validateStudioFalOperation(tx, accountId, expectedProductionId, operationId, snapshot));
+  return getter.transaction((tx) => validateStudioFalOperation(tx, accountId, expectedProductionId, operationId, snapshot, requestId));
  }
  const production = await getter.get<Production>(hostedProductionPath(accountId, expectedProductionId));
  if (!production || production.id !== expectedProductionId || (!isStudioLibrary(production) && (!isJsonObject(production.state) || production.state.hostedAdmission !== STUDIO_ADMISSION))) {
@@ -336,7 +410,8 @@ async function validateStudioFalOperation(getter: { get<T>(path: string): Promis
  }
  if (operation.id !== expectedHostedOperationId(operation)) throw new StateConflict("operation deterministic id mismatch");
  if (operation.endpointId !== "fal.flux" && operation.endpointId !== "fal.queue") throw new StateConflict("operation endpoint is not a studio fal route");
- if (!operation.dispatchConsumed || !operation.dispatchNonce || !operation.providerJobId || !operation.resultDigest) {
+ if (!operation.dispatchConsumed || !operation.dispatchNonce || !operation.resultDigest ||
+  (requestId === "required" ? !operation.providerJobId : operation.endpointId !== "fal.flux" || operation.providerJobId !== null || !/^sha256:[a-f0-9]{64}$/.test(operation.resultDigest))) {
   throw new StateConflict("operation dispatch incomplete or missing digests");
  }
  const isResultReady = operation.state === "result_ready" && operation.actualMicros === null && operation.costEvidenceDigest === null;
@@ -520,6 +595,22 @@ export async function reconcileHostedFalBilling(options: ReconcileHostedFalBilli
   }
 
   if (response.status === 401 || response.status === 403) {
+   if (options.expectedProductionId && snapshot) {
+    const status = response.status;
+    const digest = await db.transaction(async (tx) => {
+     const { operation: current } = await validatePostActionFalOperation(tx, accountId, options.expectedProductionId!, operationId, snapshot);
+     if (current.endpointId === undefined) return null;
+     if (current.state !== "result_ready") throw new StateConflict("fal billing operation moved");
+     const evidence = holdEvidence(accountId, current, status);
+     const digest = holdEvidenceDigest(evidence);
+     const path = holdEvidencePath(accountId, digest, evidence.format);
+     const existing = await tx.get<FalHoldEvidence>(path);
+     if (existing && holdEvidenceDigest(existing) !== digest) throw new StateConflict("fal billing refused evidence conflict");
+     if (!existing) tx.create(path, evidence);
+     return digest;
+    });
+    if (digest !== null) return { status: "pending", operationId: operation.id, reason: "billing_access_refused", evidenceDigest: digest };
+   }
    return { status: "held", operationId: operation.id, reason: "fal_billing_permission_denied" };
   }
   if (!response.ok) {

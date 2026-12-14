@@ -16,7 +16,7 @@ import type { FetchImpl } from "../../../../core/src/spend-authority.ts";
 import { reservationPath, type Reservation } from "../budget-state.ts";
 import { CostAttestationRepository, type SignedCostAttestation } from "../cost-attestation.ts";
 import { markStudioShotReadSlotsSettled } from "./call-budget.ts";
-import { reconcileHostedFalBilling, validatePostActionFalOperation, verifyFalBillingCostInTransaction, verifyFalBillingPendingEvidence } from "../fal-billing.ts";
+import { reconcileHostedFalBilling, recordFalNoRequestIdEvidence, validateFalNoRequestIdOperation, validatePostActionFalOperation, verifyFalBillingCostInTransaction, verifyFalBillingPendingEvidence, verifyFalBillingRefusedEvidence, verifyFalNoRequestIdEvidence } from "../fal-billing.ts";
 import { hostedAccountKey, hostedActionPath, hostedProductionPath, StateConflict, type Action, type Json, type Production, type StateDatabase, type StateTransaction } from "../production-state.ts";
 import { OperationRepository, hostedOperationPath, type ProviderOperation, type VerifiedAccountingObservation } from "../operation-state.ts";
 import { ledgerAmounts, readOperationLedger } from "../operation-ledger.ts";
@@ -123,21 +123,25 @@ export async function captureStudioSynchronousReceipt(db: StateDatabase, account
  });
 }
 
-export interface StudioSettlementHold { readonly reason: "unreported" | "billing_pending" | "unrated"; readonly evidenceDigest: string }
+export interface StudioSettlementHold { readonly reason: "unreported" | "billing_pending" | "billing_unreadable" | "unrated"; readonly evidenceDigest: string }
 
 /** Complete server-written reason and action lines for settlement holds. */
 export const STUDIO_SETTLEMENT_HOLD_LINES: Readonly<Record<StudioSettlementHold["reason"], string>> = {
  unreported: "The provider does not report what it charged. It records the reserved amounts as spent.",
  billing_pending: "The provider has not reported a charge yet. It records the reserved amounts as spent.",
+ billing_unreadable: "The studio could not read the provider's charge with this key. It records the reserved amounts as spent.",
  unrated: "The provider reported its usage, but the studio could not price it. It records the reserved amounts as spent.",
 };
 
-/** The routes an owner may write off without provider proof. Each names one hold site in media-jobs.ts. */
-export type UnverifiedHoldRoute = "A" | "B" | "C" | "D" | "E";
-/** A: unattested terminal failure (library). B: fetch refused while polling. C: poll answers unusable past the limit. D: fetch refused after the provider acknowledged the submit. E: a send that reported failure after the provider returned a job id. */
+/** The routes an owner may write off without provider proof. */
+export type UnverifiedHoldRoute = "A" | "B" | "C" | "D" | "E" | "F";
+/** A: unattested terminal failure. B: fetch refused while polling. C: unusable polls past the limit.
+ * D: fetch refused after acknowledgement. E: send failed after acknowledgement. F: synchronous result not saved. */
 export const UNVERIFIED_HOLD_REASON: Readonly<Record<UnverifiedHoldRoute, "submission_unknown" | "route_unavailable">> = {
- A: "submission_unknown", B: "route_unavailable", C: "submission_unknown", D: "route_unavailable", E: "submission_unknown",
+ A: "submission_unknown", B: "route_unavailable", C: "submission_unknown", D: "route_unavailable", E: "submission_unknown", F: "submission_unknown",
 };
+
+export const UNSAVED_RESULT_DETAIL = "The provider accepted this job, but its result was not saved. The reservation remains until it is resolved.";
 
 export interface UnverifiedHold { readonly route: UnverifiedHoldRoute; readonly reason: "submission_unknown" | "route_unavailable"; readonly detail: string }
 
@@ -185,7 +189,7 @@ export async function prepareStudioSettlementHold(
  operation: ProviderOperation,
  input: { readonly reason: StudioSettlementHold["reason"]; readonly evidenceDigest: string; readonly resultDigest: string; readonly guard: (tx: StateTransaction, current: ProviderOperation) => Promise<void>; readonly acknowledgement?: { readonly providerJobId: string; readonly acknowledgementDigest: string } },
 ): Promise<() => void> {
- if (!["unreported", "billing_pending", "unrated"].includes(input.reason) || !isSha256Digest(input.evidenceDigest) || !isSha256Digest(input.resultDigest) || typeof input.guard !== "function") throw new StateConflict("invalid studio settlement hold");
+ if (!["unreported", "billing_pending", "billing_unreadable", "unrated"].includes(input.reason) || !isSha256Digest(input.evidenceDigest) || !isSha256Digest(input.resultDigest) || typeof input.guard !== "function") throw new StateConflict("invalid studio settlement hold");
  const path = hostedOperationPath(accountId, operation.id);
  const current = await tx.get<ProviderOperation & { settlementHold?: StudioSettlementHold }>(path);
  const reservation = await tx.get<Reservation>(reservationPath(accountId, operation.id));
@@ -205,9 +209,9 @@ export async function prepareStudioSettlementHold(
  await input.guard(tx, current);
  const hold: StudioSettlementHold = { reason: input.reason, evidenceDigest: input.evidenceDigest };
  if (current.settlementHold !== undefined) {
-  if (current.state !== "result_ready" || current.settlementHold.reason !== hold.reason || current.resultDigest !== input.resultDigest) throw new StateConflict("studio settlement hold conflict");
-  if (current.settlementHold.evidenceDigest === hold.evidenceDigest) return () => {};
-  if (hold.reason !== "billing_pending") throw new StateConflict("studio settlement hold conflict");
+  if (current.state !== "result_ready" || current.resultDigest !== input.resultDigest) throw new StateConflict("studio settlement hold conflict");
+  if (current.settlementHold.reason === hold.reason && current.settlementHold.evidenceDigest === hold.evidenceDigest) return () => { };
+  if (!["billing_pending", "billing_unreadable"].includes(current.settlementHold.reason) || !["billing_pending", "billing_unreadable"].includes(hold.reason)) throw new StateConflict("studio settlement hold conflict");
  }
  return () => tx.set(path, { ...current, ...(acknowledgement === undefined ? {} : acknowledgement), state: "result_ready", resultDigest: input.resultDigest, settlementHold: hold });
 }
@@ -217,7 +221,12 @@ export async function readStudioSettlementHold(reader: Pick<StateDatabase, "get"
  const operation = await reader.get<ProviderOperation & { settlementHold?: StudioSettlementHold }>(hostedOperationPath(accountId, operationId));
  const hold = operation?.settlementHold;
  if (operation?.state !== "result_ready" || !hold || !isSha256Digest(hold.evidenceDigest)) return null;
- if (hold.reason === "billing_pending" && (operation.endpointId === "fal.flux" || operation.endpointId === "fal.queue") && await verifyFalBillingPendingEvidence(reader, accountId, operation, hold.evidenceDigest)) return hold;
+ if (operation.endpointId === "fal.flux" || operation.endpointId === "fal.queue") {
+  if (hold.reason === "billing_pending" && await verifyFalBillingPendingEvidence(reader, accountId, operation, hold.evidenceDigest)) return hold;
+  if (hold.reason === "billing_unreadable" && await verifyFalBillingRefusedEvidence(reader, accountId, operation, hold.evidenceDigest)) return hold;
+  if (hold.reason === "unreported" && await verifyFalNoRequestIdEvidence(reader, accountId, operation, hold.evidenceDigest)) return hold;
+  return null;
+ }
  if ((hold.reason === "unreported" || hold.reason === "unrated") && (operation.endpointId === "openai.responses" || operation.endpointId === "gemini.generate-content")) {
   const evidence = await reader.get<StudioModelUsageEvidence>(studioModelUsageEvidencePath(accountId, hold.evidenceDigest));
   if (evidence === null || evidence.format !== "studio-model-usage-evidence-v1" || evidence.accountId !== accountId || evidence.productionId !== operation.productionId ||
@@ -757,6 +766,26 @@ export async function settleStudioOperation(db: StateDatabase, address: { readon
  }
  if (operation.state !== "result_ready") return { status: "waiting", operationId: operation.id, reason: `operation is ${operation.state}, not result_ready` };
  if (endpointId === "fal.flux" || endpointId === "fal.queue") {
+  if (endpointId === "fal.flux" && operation.providerJobId === null) {
+   let evidenceDigest: string;
+   try {
+    evidenceDigest = await recordFalNoRequestIdEvidence(db, accountId, productionId, operation.id);
+   } catch (error) {
+    if (!(error instanceof StateConflict)) throw error;
+    return { status: "waiting", operationId: operation.id, reason: error.message };
+   }
+   await db.transaction(async (tx) => {
+    const commit = await prepareStudioSettlementHold(tx, accountId, operation, {
+     reason: "unreported", evidenceDigest, resultDigest: operation.resultDigest ?? "",
+     guard: async (guardTx, current) => {
+      await validateFalNoRequestIdOperation(guardTx, accountId, productionId, current.id);
+      if (!(await verifyFalNoRequestIdEvidence(guardTx, accountId, current, evidenceDigest))) throw new StateConflict("fal no-request-id evidence changed");
+     },
+    });
+    commit();
+   });
+   return { status: "waiting", operationId: operation.id, reason: "fal_request_id_absent" };
+  }
   const result = await reconcileHostedFalBilling({
    db,
    accountId,
@@ -768,14 +797,19 @@ export async function settleStudioOperation(db: StateDatabase, address: { readon
    ...(options.maxClockSkewMs === undefined ? {} : { maxClockSkewMs: options.maxClockSkewMs }),
   });
   if (result.status === "settled") return { status: "settled", operationId: operation.id, basis: "provider_billed", micros: result.actualMicros, evidenceDigest: result.evidenceDigest };
-  if (result.status === "pending" && result.evidenceDigest !== undefined) {
+  if (result.status === "pending" && result.evidenceDigest !== undefined && (result.reason === "billing_access_refused" || result.reason === "billing_event_pending")) {
    const evidenceDigest = result.evidenceDigest;
+   const refused = result.reason === "billing_access_refused";
    await db.transaction(async (tx) => {
     const commit = await prepareStudioSettlementHold(tx, accountId, operation, {
-     reason: "billing_pending", evidenceDigest, resultDigest: operation.resultDigest ?? "",
+     reason: refused ? "billing_unreadable" : "billing_pending", evidenceDigest, resultDigest: operation.resultDigest ?? "",
      guard: async (guardTx, current) => {
+      const previousHold = (operation as ProviderOperation & { settlementHold?: StudioSettlementHold }).settlementHold;
+      const currentHold = (current as ProviderOperation & { settlementHold?: StudioSettlementHold }).settlementHold;
+      if (previousHold?.reason !== currentHold?.reason || previousHold?.evidenceDigest !== currentHold?.evidenceDigest) throw new StateConflict("fal billing hold moved");
       const validated = await validatePostActionFalOperation(guardTx, accountId, productionId, current.id);
-      if (validated.operation.state !== "result_ready" || !(await verifyFalBillingPendingEvidence(guardTx, accountId, current, evidenceDigest))) throw new StateConflict("fal billing pending evidence changed");
+      const verified = refused ? await verifyFalBillingRefusedEvidence(guardTx, accountId, current, evidenceDigest) : await verifyFalBillingPendingEvidence(guardTx, accountId, current, evidenceDigest);
+      if (validated.operation.state !== "result_ready" || !verified) throw new StateConflict("fal billing evidence changed");
      },
     });
     commit();

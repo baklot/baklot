@@ -54,7 +54,8 @@ import { bindStudioMediaFetch, checkedStudioSpooledFile, type StudioMediaFetchBi
 import { captureStudioOperationResult, readStudioOperationResult, type StudioOperationResultReceipt } from "./operation-result.ts";
 import { readStudioPolicy } from "./production.ts";
 import { publishStudioProviderInput, type StudioArtifactSigner } from "./provider-asset.ts";
-import { captureStudioSynchronousReceipt, recordStudioCapturedProviderFailure, type UnverifiedHoldRoute } from "./settlement.ts";
+import { captureStudioSynchronousReceipt, recordStudioCapturedProviderFailure, UNSAVED_RESULT_DETAIL, type UnverifiedHoldRoute } from "./settlement.ts";
+import { isSynchronousStudioOperation } from "./unverified-write-off.ts";
 import { STUDIO_POLL_UNUSABLE_LIMIT_MS } from "./poll-limits.ts";
 import { readStageCalls, readStageCallsHead, readStageSourceFence, readStudioShotAcceptanceForCall, stageCallState } from "./stage-calls.ts";
 import { markStudioOpenWork, prepareStudioOpenWork } from "./open-work-index.ts";
@@ -1603,6 +1604,11 @@ function isUnusableAnswer(error: unknown): boolean {
 async function poll(db: StateDatabase, address: StudioAddress, lease: Lease, revision: number, runtime: StudioMediaRuntime, payload: StudioMediaActionPayload, operation: ProviderOperation): Promise<StudioMediaStep> {
  const existing = await readStudioArtifact(db, { ...address, artifactId: payload.result.artifactId });
  if (existing?.revision.operationId === operation.id) return resumeResult(db, address, lease, revision, runtime, payload, operation);
+ if (operation.operationClass === payload.operationClass && isSynchronousStudioOperation(operation)) {
+  const receipt = await readStudioOperationResult(db, address, operation);
+  if (receipt !== null) return finishResult(db, address, lease, revision, runtime, payload, operation, null, receipt.mediaType, undefined, receipt);
+  return finish(db, address, lease, revision, runtime, { outcome: "held", reason: "submission_unknown", detail: UNSAVED_RESULT_DETAIL, route: "F" });
+ }
  const key = await runtime.credentials.forOperation(operation);
  if (key === null || runtime.transport.poll === undefined || operation.providerJobId === null) return release(db, address, lease, revision, runtime, "nothing");
  const pollState = await db.get<StudioMediaPollState>(pollStatePath(address, operation));

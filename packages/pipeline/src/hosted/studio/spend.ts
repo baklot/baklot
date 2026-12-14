@@ -9,7 +9,7 @@ import { savedInterpretationWriteOffEvidence } from "./change-quote.ts";
 import type { StudioAddress } from "./controller-core.ts";
 import { STUDIO_CHECKS_PRODUCTION_ID, STUDIO_LIBRARY_PRODUCTION_ID, studioLibraryAddress } from "./library.ts";
 import { readStudioLedger, type LedgerRow } from "./provider-views.ts";
-import { readStudioSettlementHold, STUDIO_SETTLEMENT_HOLD_LINES, verifyStudioProviderFailureInTransaction, type StudioProviderFailureSnapshot } from "./settlement.ts";
+import { readStudioSettlementHold, STUDIO_SETTLEMENT_HOLD_LINES, verifyStudioProviderFailureInTransaction, type StudioProviderFailureSnapshot, type StudioSettlementHold } from "./settlement.ts";
 import { oxenWriteOffHeldBack, unverifiedWriteOffHold } from "./unverified-write-off.ts";
 import { loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioProductionSpend, studioMoney, studioStageFigures, type StageId, type StageLink, type StudioSpendView } from "./stage-view.ts";
@@ -206,10 +206,10 @@ async function pageFrom(db: StateDatabase, address: StudioAddress, failures: Rea
   const savedAnswer = operation === undefined ? null : await savedInterpretationWriteOffEvidence(db, address.accountId, operation);
   if (row.state === "acknowledged" && savedAnswer === null && (!failuresChecked || unverifiable.has(row.operationId))) continue;
   const hold = row.state === "unknown" ? null : await readStudioSettlementHold(db, address.accountId, row.operationId);
- // Unknown Oxen rows wait the same six hours: with the Oxen target repo set, the reconcile adopts a job by transport digest, then polls it.
- 
- const parent = operation === undefined || (row.state !== "unknown" && row.state !== "acknowledged") ? null : await db.get<Action>(hostedActionPath(address.accountId, operation.parentActionId));
- if (row.state === "unknown" && (parent === null || (operation !== undefined && oxenWriteOffHeldBack(operation, parent.updatedAtMs, nowMs)))) continue;
+  // Unknown Oxen rows wait the same six hours: with the Oxen target repo set, the reconcile adopts a job by transport digest, then polls it.
+
+  const parent = operation === undefined || (row.state !== "unknown" && row.state !== "acknowledged") ? null : await db.get<Action>(hostedActionPath(address.accountId, operation.parentActionId));
+  if (row.state === "unknown" && (parent === null || (operation !== undefined && oxenWriteOffHeldBack(operation, parent.updatedAtMs, nowMs)))) continue;
   let why: StudioSpendPage["toSettle"][number]["why"] | null = row.state === "unknown" ? "submission_unknown" : hold?.reason ?? null;
   const failure = row.state === "acknowledged" ? failures.get(row.operationId) : undefined;
   if (savedAnswer !== null) {
@@ -218,8 +218,9 @@ async function pageFrom(db: StateDatabase, address: StudioAddress, failures: Rea
    if (failure.accountId !== address.accountId || failure.productionId !== address.productionId || failure.operationId !== row.operationId) continue;
    try { await verifyStudioProviderFailureInTransaction(db, failure); why = "provider_failed"; }
    catch (error) { if (!(error instanceof StateConflict)) throw error; continue; }
-  } else if (row.state === "acknowledged") {
-  if (operation !== undefined && unverifiedWriteOffHold(operation, parent, nowMs) !== null) why = "unverified";
+  } else if (row.state === "acknowledged" && operation !== undefined) {
+   const unverified = unverifiedWriteOffHold(operation, parent, nowMs);
+   if (unverified !== null) why = unverified.route === "F" ? "result_unsaved" : "unverified";
   }
   if (why === null) continue;
   toSettle.push({
@@ -227,8 +228,11 @@ async function pageFrom(db: StateDatabase, address: StudioAddress, failures: Rea
    reservedMicros: row.reservedMicros, reserved: studioMoney(row.reservedMicros), why,
    whyLine: why === "submission_unknown" ? "It may have reached the provider; nothing came back." :
     why === "unverified" ? UNVERIFIED_SETTLE_LINE :
-    why === "answer_saved" ? "The answer was saved, but the cost is not settled. Settling it records the reserved amount as spent." :
-    why === "provider_failed" ? `The provider reported this job ${failure?.status === "cancelled" ? "was cancelled" : "failed"}. Settling it records the reserved amount as spent.` : STUDIO_SETTLEMENT_HOLD_LINES[why],
+     why === "result_unsaved" ? "The provider accepted this job, but its result was not saved. You can write it off at the full reserved amount." :
+      why === "unreported" && operation?.endpointId === "fal.flux" && operation.providerJobId === null
+       ? "The provider returned a result without a request ID. Settling it records the reserved amount as spent." :
+       why === "answer_saved" ? "The answer was saved, but the cost is not settled. Settling it records the reserved amount as spent." :
+        why === "provider_failed" ? `The provider reported this job ${failure?.status === "cancelled" ? "was cancelled" : "failed"}. Settling it records the reserved amount as spent.` : STUDIO_SETTLEMENT_HOLD_LINES[why],
   });
  }
  return {

@@ -848,6 +848,38 @@ describe("studio media jobs", () => {
   return { w, operationId: (await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).operationId! };
  }
 
+ for (const [operationClass, provider] of [["poc-study", "fal"], ["scratch-narration", "elevenLabs"]] as const) {
+  test(`a lost ${provider} ${operationClass} result recovers to route F and settles at the reservation`, async () => {
+   const w = await world(operationClass, [provider]);
+   const queued = await enqueueStudioMediaJob(w.db, ADDRESS, await inputFor(w, operationClass));
+   let sends = 0;
+   let polls = 0;
+   const transport: StudioMediaTransport = {
+    ...w.runtime.transport,
+    async send(prepared, context) {
+     sends++;
+     const answer = await w.runtime.transport.send(prepared, context);
+     if (!("result" in answer)) throw new Error("expected result");
+     return { ...answer, providerJobId: "accepted-job" };
+    },
+    async poll() { polls++; return { state: "pending" }; },
+   };
+   class FailingArtifacts extends MemoryArtifacts {
+    override async put(): Promise<never> { throw new Error("store unavailable"); }
+   }
+   await expect(advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...w.runtime, transport, artifacts: new FailingArtifacts() })).rejects.toThrow("store unavailable");
+   w.setNow(NOW + 1001);
+   expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...w.runtime, transport })).kind).toBe("held");
+   const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
+   expect(view.outcome).toMatchObject({ outcome: "held", reason: "submission_unknown", route: "F" });
+   expect(sends).toBe(1);
+   expect(polls).toBe(0);
+   await ownerWriteOffSettles(w, view.operationId!);
+   expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, { ...w.runtime, transport })).kind).toBe("nothing");
+   expect(sends).toBe(1);
+  });
+ }
+
  test("an owner write-off of a held route E operation settles it at its maximum under owner_unverified, and a replayed or second act is refused", async () => {
   const { w, operationId } = await heldRouteE();
   const prepared = await prepareOwnerAct(w.db, ACCOUNT, { actor: OWNER_PRINCIPAL, act: { kind: "write_off", operationId } }, ownerPrepareOptions);

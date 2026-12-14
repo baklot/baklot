@@ -1043,6 +1043,34 @@ describe("recovery, retries and fences: a provider answer is never lost or resen
     expect((await operationOf(w.db, "shot/SH02/still/1"))!.state).toBe("acknowledged");
   });
 
+  test("an acknowledged synchronous still with an unsaved result resumes as route F without resending", async () => {
+    const w = await world();
+    const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+    const first = await claim(w.db, enqueued.actionId, enqueued.production.revision);
+    const crashing = new RecordingTransport();
+    const prepare = crashing.prepare.bind(crashing);
+    crashing.prepare = async (request) => {
+      const prepared = await prepare(request);
+      return { ...prepared, transport: { ...prepared.transport, endpointId: "fal.flux" } };
+    };
+    const falQuotes: StudioQuoteSource = {
+      async quote({ candidate }) {
+        return candidate.provider === "fal" && candidate.model === "fal-ai/flux/dev"
+          ? { ...candidate, ref: "fal", accountId: ACCOUNT, maximumMicroUsd: 100_000, source: "provider_facts", current: true } : null;
+      },
+    };
+    const runtime = { ...w.runtime, quotes: falQuotes, transport: crashing };
+    await expect(executeStudioGeneration(w.db, ADDRESS, first, { ...runtime, artifacts: new FailingArtifacts() })).rejects.toThrow("store unavailable");
+    const later = () => CLOCK_MS + LEASE_MS + 1_000;
+    const fresh = await new ProductionRepository(w.db, ACCOUNT, { maxClockSkewMs: 0, clock: later }).claim(PRODUCTION, enqueued.actionId, first.expectedRevision, "worker", "claim-2", LEASE_MS);
+    if (fresh === null) throw new Error("the fresh claim failed");
+    const finished = await executeStudioGeneration(w.db, ADDRESS, { lease: fresh, expectedRevision: first.expectedRevision }, { ...runtime, clock: later });
+    expect(finished.outcome).toMatchObject({ outcome: "held", reason: "submission_unknown", route: "F" });
+    expect(crashing.sent).toHaveLength(1);
+    expect((await attemptsOf(w.db)).map((item) => item.outcome)).toEqual(["held"]);
+    expect((await w.db.get<Action>(hostedActionPath(ACCOUNT, enqueued.actionId)))!.status).toBe("succeeded");
+  });
+
   test("a reserved operation resumes and dispatches under its own claim instead of holding", async () => {
     const w = await world();
     const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
@@ -1193,6 +1221,33 @@ describe("recovery, retries and fences: a provider answer is never lost or resen
     // L45: admission prepares each eligible candidate; the one bound is the one sent.
     expect(nonced.prepared.length).toBeGreaterThanOrEqual(1);
     expect(nonced.sent).toHaveLength(1);
+  });
+
+  test("an acknowledged download refusal records route D and an acknowledged send failure records route E", async () => {
+    for (const kind of ["download", "failed"] as const) {
+      const w = await world();
+      let sends = 0;
+      const transport: StudioMediaTransport = {
+        ...w.runtime.transport,
+        prepare: (request, context) => w.runtime.transport.prepare(request, context),
+        async send(_prepared, context) {
+          sends++;
+          if (kind === "download") {
+            if (context === undefined) throw new Error("missing send context");
+            await context.downloadMedia(context.operation.endpointId, "https://files.test.invalid/still.png").catch(() => undefined);
+          }
+          return { providerJobId: "accepted", failed: "provider failed" };
+        },
+      };
+      const runtime: StudioGenerationRuntime = { ...w.runtime, transport, downloadMedia: async () => { throw new StudioMediaFetchRefused("Result unavailable."); } };
+      const enqueued = await enqueueStudioGeneration(w.db, ADDRESS, STILL, { release: w.seeded.release, clock });
+      const result = await executeStudioGeneration(w.db, ADDRESS, await claim(w.db, enqueued.actionId, enqueued.production.revision), runtime);
+      expect(result.outcome).toMatchObject(kind === "download"
+        ? { outcome: "held", reason: "route_unavailable", route: "D" }
+        : { outcome: "held", reason: "submission_unknown", route: "E" });
+      expect((await operationOf(w.db, "shot/SH02/still/1"))?.state).toBe("acknowledged");
+      expect(sends).toBe(1);
+    }
   });
 
   test("a synchronous still download refusal is held without a revision or a second send", async () => {
