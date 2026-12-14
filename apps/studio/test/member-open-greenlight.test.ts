@@ -4,7 +4,7 @@ import { ensureStudioIndexEntry, ensureStudioTitle } from "../../../packages/pip
 import { audioRecordingFixture, AUDIO_CLOCK, AUDIO_NOW } from "../../../packages/pipeline/test/studio/fixtures/audio-recording.ts";
 import { gateReleaseFor } from "../../../packages/pipeline/test/studio/fixtures/synthetic-production.ts";
 import { readStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
-import { studioHeadPath, studioReviewHeadPath, studioReviewVersionPath, studioReviewVersionStatePath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { studioArtifactPointerPath, studioHeadPath, studioReviewHeadPath, studioReviewVersionPath, studioReviewVersionStatePath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { recompileStudioPlan, startStudioIntent } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
 import { hostedProductionPath } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { openStudioGreenlightForMember } from "../../../packages/pipeline/src/hosted/studio/greenlight.ts";
@@ -12,9 +12,11 @@ import { STUDIO_OPEN_WORK_INDEX_PATH, studioOpenWorkKey, studioOpenWorkMemberPat
 import { studioReviewNoticePath, studioReviewNoticePendingPath } from "../../../packages/pipeline/src/hosted/studio/review-notice-record.ts";
 import { loadStudioReviewState } from "../../../packages/pipeline/src/hosted/studio/review.ts";
 import { studioResumeHoldPath } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
+import { readStageSourceFence } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import type { Json, Production, StateDatabase, StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { assertionFor } from "./greenlight-support.ts";
 import { greenlightClock, greenlightReadyWorld } from "./greenlight-ready-world.ts";
+import { addGeneratedRevision } from "./ledger-support.ts";
 import { changedBetween, closeMemberWorlds, prepareCall, recordCall, serveMemberWorld, stagePath, storeOf, viewOf } from "./member-support.ts";
 import { send } from "./integration-change-support.ts";
 
@@ -76,6 +78,66 @@ test("concurrent first visits open exactly one version", async () => {
   const versions = (await loadStudioReviewState(w.db, w.address)).versions;
   expect(versions).toHaveLength(1);
   expect(changedBetween(before, storeOf(w.db))).toEqual(permittedOpenPaths(w.address, versions[0]!.version.version));
+});
+
+test("a visit that already checked for reuse cannot replace the board another visit just opened", async () => {
+  const w = await world();
+  const access = await studioAccessOf(w.db, { accountId: w.member.accountId, email: "approver@example.test" }, w.address.productionId);
+  const head = studioReviewHeadPath(w.address.accountId, w.address.productionId);
+  const hold = studioResumeHoldPath(w.address);
+  const before = storeOf(w.db);
+  let sawEmpty = false;
+  let opened = false;
+  const delayed: StateDatabase = {
+    listActions: w.db.listActions.bind(w.db),
+    transaction: w.db.transaction.bind(w.db),
+    async get<V>(path: string) {
+      // Interleave at the opening work fence, after reuse but before the opening transaction.
+      if (path === hold && sawEmpty && !opened) {
+        opened = true;
+        await viewOf(w, w.member, "storyboard");
+      }
+      const value = await w.db.get<V>(path);
+      if (path === head && value === null) sawEmpty = true;
+      return value;
+    },
+  };
+  await expect(openStudioGreenlightForMember(delayed, w.address, { access, release: w.release }, { clock: greenlightClock }))
+    .rejects.toThrow("the greenlight changed before the review opened");
+  expect(opened).toBe(true);
+  const { versions } = await loadStudioReviewState(w.db, w.address);
+  expect(versions).toHaveLength(1);
+  expect(changedBetween(before, storeOf(w.db))).toEqual(permittedOpenPaths(w.address, versions[0]!.version.version));
+});
+
+test("an edit after the board checks cannot open a review of the new board or expose the script", async () => {
+  const w = await world();
+  const access = await studioAccessOf(w.db, { accountId: w.member.accountId, email: "approver@example.test" }, w.address.productionId);
+  const source = await readStageSourceFence(w.db, w.address);
+  const plan = studioArtifactPointerPath(w.address.accountId, w.address.productionId, "production-plan");
+  const head = studioReviewHeadPath(w.address.accountId, w.address.productionId);
+  let readHead = false;
+  let afterEdit: Map<string, string> | undefined;
+  const delayed: StateDatabase = {
+    listActions: w.db.listActions.bind(w.db),
+    transaction: w.db.transaction.bind(w.db),
+    async get<V>(path: string) {
+      const value = await w.db.get<V>(path);
+      if (path === head) readHead = true;
+      if (path === plan && readHead && !afterEdit) {
+        await addGeneratedRevision(w.db, { ...w.address, now: greenlightClock() });
+        afterEdit = storeOf(w.db);
+      }
+      return value;
+    },
+  };
+  await expect(openStudioGreenlightForMember(delayed, w.address, { access, release: w.release, source }, { clock: greenlightClock }))
+    .rejects.toThrow("the greenlight changed before the review opened");
+  expect(afterEdit).toBeDefined();
+  expect(changedBetween(afterEdit!, storeOf(w.db))).toEqual([]);
+  expect((await loadStudioReviewState(w.db, w.address)).versions).toHaveLength(0);
+  const pages = await send(w.stack, "GET", stagePath(w, "pages"), { cookie: w.member.cookie });
+  expect(pages.status).toBe(404);
 });
 
 for (const role of ["screener", "delegate"] as const) {

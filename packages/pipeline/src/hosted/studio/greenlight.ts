@@ -24,7 +24,7 @@ import { canonicalStateJson } from "../state-values.ts";
 import type { WorkflowBinding, WorkflowEvidence } from "../workflow-graph.ts";
 import { assertStudioAccessCurrent, StudioAccessRefused, type StudioAccess } from "./access.ts";
 import { candidateNotes, readStudioAgentCandidate } from "./agent-candidates.ts";
-import { loadStudioArtifacts, studioArtifactFence } from "./artifact-store.ts";
+import { loadStudioArtifacts } from "./artifact-store.ts";
 import { INTENT_UNIT, studioDigest, studioReviewConsumedPath, studioSubjectKey, type StudioAssertionVerifier, type StudioRunValue } from "./contract.ts";
 import { loadStudioBindingState, openStudioIntentReview, readStudioLiveReviewBindings, readStudioProductionView, type StudioBindingState } from "./controller.ts";
 import { loadStudioRun, readStudioHead, readStudioPlanPointer, type StudioAddress, type StudioClockOptions, type StudioReader } from "./controller-core.ts";
@@ -37,7 +37,7 @@ import { STUDIO_DEPENDENCY_GRAPH, type StudioEvidenceNode } from "./dependency-g
 import { loadStudioCheckCalls, studioAuthorityDecides, studioAuthorityUnarmed, studioCheckArming, studioInstrumentCost, type StudioConfirmedChecks, type StudioJudgeCatalogOffer } from "./control-standing.ts";
 import { STUDIO_INSTRUMENTS } from "./instruments/index.ts";
 import { readStudioPolicy } from "./production.ts";
-import { assertStageNotesCanAccept, noteStates, readStageNotes, readStageNoteSends, StudioStageCallRefused } from "./stage-calls.ts";
+import { assertStageNotesCanAccept, noteStates, readStageNotes, readStageNoteSends, readStageSourceFence, StudioStageCallRefused, type StudioStageSourceFence } from "./stage-calls.ts";
 import { studioShownDocuments } from "./shown-documents.ts";
 import {
  loadStudioReviewState,
@@ -285,6 +285,27 @@ function eligibleReviewersOf(policy: StudioPolicySnapshot, accountId: string): S
  return byRole;
 }
 
+/** Check the release confirmations used by this view in the same transaction as the version or decision. */
+async function assertGreenlightConfirmations(reader: StudioReader, view: StudioGreenlightView, release: StudioGateRelease): Promise<void> {
+ const standing = [
+  ...(view.plan.confirmationStanding ?? []).map((item) => ({ ...item, gate: "plan" as const })),
+  ...(view.board?.confirmationStanding ?? []).map((item) => ({ ...item, gate: "board" as const })),
+ ];
+ if (standing.length === 0) return;
+ const catalog = loadProviderCatalog().entries;
+ const instruments: Record<string, StudioGateRelease["instruments"][string]> = {};
+ for (const item of standing) instruments[item.instrument] = release.instruments[item.instrument]!;
+ const confirmed = await loadStudioCheckCalls(reader, { ...release, instruments }, catalog);
+ const nodes = STUDIO_DEPENDENCY_GRAPH().evidence as unknown as readonly StudioEvidenceNode[];
+ for (const item of standing) {
+  const node = nodes.find((candidate) => candidate.unitKind === INTENT_UNIT.kind && candidate.gate === item.gate
+   && candidate.instrument === item.instrument && candidate.authority === item.authority);
+  if (node === undefined || (studioCheckArming({ node, medium: item.medium, release, confirmed, catalog }) !== null) !== item.confirmed) {
+   throw new StudioGreenlightRefused("view_changed", "a check's confirmation changed since the greenlight was shown");
+  }
+ }
+}
+
 /**
  * The board version the greenlight is decided on: the current one when its currency keys equal the live binding's, otherwise
  * a new one opened over the live binding (L55). The release digests are informational for a human decision (phase C2 L23),
@@ -293,15 +314,14 @@ function eligibleReviewersOf(policy: StudioPolicySnapshot, accountId: string): S
 async function greenlightVersion(
  db: StateDatabase,
  address: StudioAddress,
- input: { readonly release: StudioGateRelease; readonly digest: string; readonly eligibleReviewersByRole: StudioReviewVersion["eligibleReviewersByRole"]; readonly binding: WorkflowBinding; readonly access: StudioAccess | null },
+ input: { readonly release: StudioGateRelease; readonly digest: string; readonly eligibleReviewersByRole: StudioReviewVersion["eligibleReviewersByRole"]; readonly view: StudioGreenlightView; readonly access: StudioAccess | null; readonly source: StudioStageSourceFence },
  options: StudioClockOptions & { readonly expectedEpoch: string | null },
 ): Promise<StudioReviewVersion> {
- const fence = await studioArtifactFence(db, address);
  const medium = (await readStudioCommission(db, address))?.medium ?? "picture";
  const stage = studioGreenlightStage(medium);
  const documents = studioShownDocuments(stage, await loadStudioArtifacts(db, address));
  const current = studioCurrentVersion(await loadStudioReviewState(db, address), stage, { kind: "production" });
- if (current !== null && HUMAN_CURRENCY_KEYS.every((key) => current.version.binding[key] === input.binding[key])
+ if (current !== null && HUMAN_CURRENCY_KEYS.every((key) => current.version.binding[key] === input.view.greenlight[key])
   && canonicalStateJson(current.version.workingDocumentsShown) === canonicalStateJson(documents)) return current.version;
  // The version commits with its notice record, as every opening of a production's review does: the approvers are owed the mail.
  const noticed = withReviewNoticeRecord(db, address, { stage, notice: greenlightNoteStage(medium), eligible: input.eligibleReviewersByRole, now: options.clock ?? Date.now });
@@ -310,7 +330,10 @@ async function greenlightVersion(
   listActions: noticed.listActions.bind(noticed),
   transaction: (body) => noticed.transaction(async (tx) => {
    if (input.access !== null) await assertStudioAccessCurrent(tx, input.access);
-   if (await studioArtifactFence(tx, address) !== fence) throw new StateConflict("the shown documents changed before the review opened");
+   // The source predates readiness and the reuse check. A later read could adopt another visit's new head.
+   const source = await readStageSourceFence(tx, address, input.source.series?.id ?? null);
+   if (studioDigest(source) !== studioDigest(input.source)) throw new StateConflict("the greenlight changed before the review opened");
+   await assertGreenlightConfirmations(tx, input.view, input.release);
    return body(tx);
   }),
  };
@@ -319,7 +342,7 @@ async function greenlightVersion(
   address,
   stage,
   { release: input.release, eligibleReviewersByRole: input.eligibleReviewersByRole, viewingDigests: [input.digest], workingDocumentsShown: documents },
-  { ...options, expectedEpoch: options.expectedEpoch },
+  options,
  );
 }
 
@@ -370,7 +393,7 @@ function greenlightMemberAccess(address: StudioAddress, actor: Principal, access
 export async function openStudioGreenlightForMember(
  db: StateDatabase,
  address: StudioAddress,
- input: { readonly access: StudioAccess; readonly release: StudioGateRelease },
+ input: { readonly access: StudioAccess; readonly release: StudioGateRelease; readonly source?: StudioStageSourceFence },
  options: StudioClockOptions = {},
 ): Promise<StudioReviewVersion | null> {
  const access = input.access;
@@ -380,6 +403,7 @@ export async function openStudioGreenlightForMember(
  greenlightMemberAccess(address, access.person, access);
  const workEpoch = options.expectedEpoch !== undefined ? options.expectedEpoch : (await readStudioWorkFence(db, address)).epoch;
  await db.transaction((tx) => assertStudioAccessCurrent(tx, access));
+ const source = input.source ?? await readStageSourceFence(db, address);
  const policy = await readStudioPolicy(db, address);
  const medium = (await readStudioCommission(db, address))?.medium ?? "picture";
  if (medium !== "picture" || studioEligibility(policy, access.person, studioGreenlightStage(medium), address.accountId) === null) return null;
@@ -387,7 +411,7 @@ export async function openStudioGreenlightForMember(
  if (!read.ok) return null;
  return greenlightVersion(db, address, {
   release: input.release, digest: read.digest, eligibleReviewersByRole: eligibleReviewersOf(policy, address.accountId),
-  binding: read.view.greenlight, access,
+  view: read.view, source, access,
  }, { ...options, expectedEpoch: workEpoch });
 }
 
@@ -402,6 +426,7 @@ export async function prepareStudioGreenlight(db: StateDatabase, address: Studio
  if (decision.value === "reject" && (decision.reason ?? "").trim() === "") throw new StudioGreenlightRefused("invalid_payload", "a reject carries its reason");
  const access = greenlightMemberAccess(address, input.actor, input.access);
  if (access !== null) await db.transaction((tx) => assertStudioAccessCurrent(tx, access));
+ const source = await readStageSourceFence(db, address);
  const policy = await readStudioPolicy(db, address);
  const eligibleReviewersByRole = eligibleReviewersOf(policy, address.accountId);
  const medium: StudioMedium = (await readStudioCommission(db, address))?.medium ?? "picture";
@@ -414,7 +439,7 @@ export async function prepareStudioGreenlight(db: StateDatabase, address: Studio
  if (read.digest !== input.viewingDigest) throw new StudioGreenlightRefused("view_changed", "the greenlight changed since the view was shown");
  await assertGreenlightNotes(db, address, decision, input.candidateBinding);
 
- const version = await greenlightVersion(db, address, { release: input.release, digest: read.digest, eligibleReviewersByRole, binding: read.view.greenlight, access }, { ...options, expectedEpoch: workEpoch });
+ const version = await greenlightVersion(db, address, { release: input.release, digest: read.digest, eligibleReviewersByRole, view: read.view, source, access }, { ...options, expectedEpoch: workEpoch });
  const decisionInput = decision.reason === undefined ? { value: decision.value } : { value: decision.value, reason: decision.reason };
  const prepared = await prepareStudioDecision(withGreenlightNoteGuard(db, address, decisionInput, access, input.candidateBinding), address, { actor: input.actor, version: version.version, decision: decisionInput, viewDigest: read.digest, ...(input.candidateBinding === undefined ? {} : { candidateBinding: input.candidateBinding }) }, { ...options, expectedEpoch: workEpoch });
  return {
@@ -459,11 +484,6 @@ export async function recordStudioGreenlight(db: StateDatabase, address: StudioA
  if (unmoved && (challenge.viewDigest === undefined || shown.digest !== challenge.viewDigest)) {
   throw new StudioGreenlightRefused("view_changed", "the greenlight changed since the view was shown");
  }
- const standing = [
-  ...(shown.view.plan.confirmationStanding ?? []).map((item) => ({ ...item, gate: "plan" as const })),
-  ...(shown.view.board?.confirmationStanding ?? []).map((item) => ({ ...item, gate: "board" as const })),
- ];
- const catalog = loadProviderCatalog().entries;
  if (challenge.challenge.decision === undefined) throw new StudioDecisionRefused("invalid_payload", "a greenlight needs a decision");
  const decision = challenge.reason === undefined ? { value: challenge.challenge.decision } : { value: challenge.challenge.decision, reason: challenge.reason };
  return recordStudioDecision(
@@ -475,19 +495,8 @@ export async function recordStudioGreenlight(db: StateDatabase, address: StudioA
    // An audio greenlight accepts the plan and the board, which no recording feeds, so its fence covers no recording lineage. A picture greenlight
    // needs no fence: its medium mints the inert clearance.
    ...(medium === "audio" ? { consent: await prepareStudioConsentFence({ db }, address, { refs: [], digests: [] }) } : {}),
-   verifier: options.verifier, live, ...(options.clock === undefined ? {} : { clock: options.clock }), guard: async (tx) => {
-    const instruments: Record<string, StudioGateRelease["instruments"][string]> = {};
-    for (const item of standing) instruments[item.instrument] = options.release.instruments[item.instrument]!;
-    const confirmed = await loadStudioCheckCalls(tx, { ...options.release, instruments }, catalog);
-    const nodes = STUDIO_DEPENDENCY_GRAPH().evidence as unknown as readonly StudioEvidenceNode[];
-    for (const item of standing) {
-     const node = nodes.find((candidate) => candidate.unitKind === INTENT_UNIT.kind && candidate.gate === item.gate
-      && candidate.instrument === item.instrument && candidate.authority === item.authority);
-     if (node === undefined || (studioCheckArming({ node, medium: item.medium, release: options.release, confirmed, catalog }) !== null) !== item.confirmed) {
-      throw new StudioGreenlightRefused("view_changed", "a check's confirmation changed while the decision was recorded");
-     }
-    }
-   }
+   verifier: options.verifier, live, ...(options.clock === undefined ? {} : { clock: options.clock }),
+   guard: (tx) => assertGreenlightConfirmations(tx, shown.view, options.release),
   },
  );
 }

@@ -1,11 +1,15 @@
 import { afterAll, expect, test } from "bun:test";
-import { ACCOUNT, ADDRESS } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
+import candidateFixture from "../../../contracts/studio/agent-candidate/valid-made.json";
+import { ACCOUNT, ADDRESS, opening, person } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
+import { agentCandidateHeadPath, agentCandidatePath } from "../../../packages/pipeline/src/hosted/studio/agent-records.ts";
+import { openStudioTakeRound } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
+import { studioWebAuthnChallenge } from "../../../packages/pipeline/src/hosted/studio/greenlight.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/title.ts";
 import { acceptedWorld } from "../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
-import { closeMemberWorlds, changedBetween, fetchCurrentPlayerMedia, prepareCall, recordCall, serveMemberWorld, storeOf, viewOf } from "./member-support.ts";
-import { loadStudioReviewState, readStudioReviewChallenge } from "../../../packages/pipeline/src/hosted/studio/review.ts";
+import { closeMemberWorlds, changedBetween, counterOf, errorOf, fetchCurrentPlayerMedia, prepareCall, recordCall, serveMemberWorld, storeOf, viewOf } from "./member-support.ts";
+import { loadStudioReviewState, prepareStudioDecision, readStudioReviewChallenge } from "../../../packages/pipeline/src/hosted/studio/review.ts";
 import { assertionFor } from "./greenlight-support.ts";
-import { studioReviewHeadPath, studioReviewVersionPath, studioReviewVersionStatePath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
+import { studioDigest, studioReviewHeadPath, studioReviewVersionPath, studioReviewVersionStatePath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { hostedProductionPath } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { STUDIO_OPEN_WORK_INDEX_PATH, studioOpenWorkKey, studioOpenWorkMemberPath } from "../../../packages/pipeline/src/hosted/studio/open-work-index.ts";
 import { studioReviewNoticePath } from "../../../packages/pipeline/src/hosted/studio/review-notice-record.ts";
@@ -67,6 +71,79 @@ test("a ready cut opens for the invited approver", async () => {
   expect(recorded.status, recorded.body).toBe(200);
   expect(JSON.parse(recorded.body).decisionIds.length).toBeGreaterThan(0);
 }, 75000);
+
+test("a ready Cut review refuses the same member's signed take challenge before verification", async () => {
+  const w = await readyWorld();
+  const { db, address, member, memberAuth } = w;
+  const actor = person(member.accountId);
+  const clock = () => w.stack.deps.clock.now();
+  const take = await openStudioTakeRound(db, address, {
+    ...opening(w.release), eligibleReviewersByRole: { owner: [person(address.accountId)], approver: [actor] }, shotIds: ["SH02"],
+  }, { clock });
+  const prepared = await prepareStudioDecision(db, address, {
+    actor, version: take.version, vector: [{ shotId: "SH02", decision: "approve" }],
+  }, { clock });
+  expect(prepared.challenge.stage).toBe("take");
+  const response = assertionFor(w.stack, memberAuth, studioWebAuthnChallenge(prepared.challenge));
+  expect((await viewOf(w, member, "cut-review")).call.kind).toBe("decide");
+  const before = storeOf(db);
+  const counter = await counterOf(w, member, memberAuth);
+  const refused = await recordCall(w, member, "cut-review", prepared.challengeId, response);
+  expect(refused.status, refused.body).toBe(404);
+  expect(errorOf(refused)).toBe("not_found");
+  expect(await counterOf(w, member, memberAuth)).toBe(counter);
+  expect(changedBetween(before, storeOf(db))).toEqual([]);
+}, 75000);
+
+for (const change of ["resume", "cut", "sound-edit"] as const) {
+  test(`a ${change} change during readiness prevents a stale Cut review opening`, async () => {
+    const w = await readyWorld();
+    const { db, address } = w;
+    const access = await studioAccessOf(db, { accountId: w.member.accountId, email: "approver@example.test" }, address.productionId);
+    const stage = change === "resume" ? "cut" : change;
+    const head = agentCandidateHeadPath(address, stage);
+    let changed = false;
+    let afterChange: Map<string, string> | undefined;
+    const delayed: StateDatabase = {
+      listActions: db.listActions.bind(db),
+      transaction: db.transaction.bind(db),
+      async get<V>(path: string) {
+        const value = await db.get<V>(path);
+        if (path !== head || changed) return value;
+        changed = true;
+        if (change === "resume") {
+          const holdId = "047e5e6b-60ab-45cb-a9fb-c643b700c78b";
+          const actor = person(address.accountId);
+          const at = new Date(w.stack.deps.clock.now()).toISOString();
+          const hold = { format: "studio-resume-hold-v1", holdId, archivedAt: at, archivedBy: actor, source: { kind: "pause_act", id: "pause-control" } };
+          await db.transaction(async (tx) => tx.set(studioResumeHoldPath(address), { ...hold, state: "held" }));
+          await db.transaction(async (tx) => tx.set(studioResumeHoldPath(address), {
+            ...hold, state: "released", release: { previewDigest: studioDigest({ preview: holdId }), at, by: actor }, wake: "done",
+          }));
+        } else {
+          const candidate = {
+            ...candidateFixture, productionId: address.productionId, stageId: stage,
+            role: stage === "cut" ? "editor" : "sound-reviewer",
+            documents: (stage === "cut" ? ["timeline", "sound-edit"] : ["sound-edit"]).map((artifactId) => ({ ...candidateFixture.documents[0]!, artifactId })),
+          };
+          await db.transaction(async (tx) => {
+            tx.set(agentCandidatePath(address, candidate.candidateId), candidate);
+            tx.set(head, { schemaVersion: 1, format: "studio-agent-candidate-head-v1", candidateId: candidate.candidateId });
+          });
+        }
+        afterChange = storeOf(db);
+        return value;
+      },
+    };
+    const rt = { ...w.stack.composition().runtime, db: delayed };
+    const opening = openStudioCutReviewForMember(rt, address, access, w.release);
+    if (change === "resume") await expect(opening).rejects.toThrow("work_epoch_changed");
+    else await expect(opening).rejects.toMatchObject({ code: "not_ready" });
+    expect(changed).toBe(true);
+    expect(changedBetween(afterChange!, storeOf(db))).toEqual([]);
+    expect((await loadStudioReviewState(db, address)).versions.some(({ version }) => version.stage === "cut")).toBe(false);
+  }, 75000);
+}
 
 test("paused cut visits leave the review unchanged", async () => {
   const world = await readyWorld();

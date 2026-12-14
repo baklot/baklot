@@ -7,6 +7,7 @@ import { StudioRoundRefused } from "./rounds.ts";
 import { assertStudioWorkActive } from "./resume-hold.ts";
 import { StudioStageCallRefused, type StageId } from "./stage-calls.ts";
 import { readStudioStageCallView, type StudioStageViewOptions } from "./stage-view.ts";
+import { openStudioCutReviewForMember } from "./stages/cut-review.ts";
 
 /** Member access excludes imports. A first visit can open a version, never a challenge or decision. */
 export async function openStudioMemberReview(rt: StudioRuntime, access: StudioAccess, stageId: StageId, options: StudioStageViewOptions): Promise<void> {
@@ -20,9 +21,8 @@ export async function openStudioMemberReview(rt: StudioRuntime, access: StudioAc
       const owner = { kind: "person" as const, accountId: address.accountId };
       const stage = await readStudioStageCallView(rt, address, owner, stageId, { ...options, includeCandidate: false });
       if (!stage.waiting || stage.notReadyLine !== undefined) return;
-      await openStudioGreenlightForMember(rt.db, address, { access, release }, { clock: rt.clock ?? Date.now, expectedEpoch: epoch });
+      await openStudioGreenlightForMember(rt.db, address, { access, release, source: stage.fence.source }, { clock: rt.clock ?? Date.now, expectedEpoch: epoch });
     } else if (stageId === "cut-review") {
-      const { openStudioCutReviewForMember } = await import("./stages/cut-review.ts");
       await openStudioCutReviewForMember(rt, access.address, access, release);
     }
   } catch (error) {
