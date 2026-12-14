@@ -65,7 +65,7 @@ import { readCurrentStudioSharedFreeze } from "./shared-freeze.ts";
 import { readStudioShareOffer } from "./share-offer.ts";
 import { readStudioPlacement, type StudioPlacementView } from "./projects.ts";
 import {
-  assertStageBindingSourceCurrent, loadStageBindingSource, stageBindingFrom, studioStageBindingOf, noteStates, readStageCalls,
+  assertStageBindingSourceCurrent, loadStageBindingSource, stageBindingFrom, studioStageBindingOf, noteStates, pendingPlayerCheckLine, readStageCalls,
   readStageCallsHead, readStageNotes, readStageNotesHead, readStageNoteSends, readStagePinsFence, stageCallFence, stageCallState, stageViewDigest, studioStageAudioSourcesDigest,
   STUDIO_PLAYER_CALL_NOT_READY, StudioStageCallRefused, type StudioDecisionCall, type StudioNoteState, type StudioStageBinding, type StudioStageBindingSource,
   type StudioStageCallView, type StudioStageCallsHead, type StudioStageNotesHead, type StudioStagePinsFence, type StudioStageReviewMediaFence, type StudioStageSourceFence,
@@ -1234,6 +1234,10 @@ const startsMedia = studioStartsMedia;
 async function currentCallView(rt: StudioRuntime, address: StudioAddress, medium: StudioStageScope["medium"], stage: StageProjection, made: StudioStageMade | null = null, pins: StudioStagePinsFence | null = null, detail: StudioStageStartsDetail | null = null, repair?: StudioJoinRepair): Promise<StudioStageCallView> {
   if (stage.binding === null || stage.source === null) throw new StateValueIntegrityError("the selected stage has no binding");
   const reviewMedia = playerReviewMediaFence(made);
+  const acceptNotReadyLine = !stage.decisionStage && stage.status.stamp === "waiting_human"
+    && stage.engine?.status === "pending" && stage.engine.reason === "not_started"
+    && made?.kind === "player" && made.player.state === "ready"
+    ? await pendingPlayerCheckLine(rt.db, address, stage.definition.id, made.player) : undefined;
   const startsDigest = detail === null ? null : studioStartsDigest(detail);
   const audioSources = medium === "audio" ? await studioStageAudioSourcesDigest(rt, address, stage.binding, stage.definition.artifacts.primary) : null;
   const callDigest = stageViewDigest({
@@ -1251,6 +1255,7 @@ async function currentCallView(rt: StudioRuntime, address: StudioAddress, medium
     fence: stageCallFence(stage.binding, stage.callsHead, stage.notesHead, stage.source), ...(pins === null ? {} : { pins }),
     ...(reviewMedia === undefined ? {} : { reviewMedia }),
     ...(repair === undefined ? {} : { joinRepair: { joinId: repair.joinId, words: repair.words } }),
+    ...(acceptNotReadyLine === undefined ? {} : { acceptNotReadyLine }),
     ...(made?.callReadiness?.ready === false ? { notReadyLine: made.callReadiness.line } : {}),
     ...(made?.callReadiness?.ready === true && made.callReadiness.requiresPlayer !== undefined ? { playerRequired: made.callReadiness.requiresPlayer } : {}),
   };
@@ -2784,6 +2789,9 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   // The owner confirms the price of what a member's decision starts, first: each paid call says whether this owner has confirmed it.
   if (call.kind === "decide") call = { ...call, priceConfirmation: await studioPriceConfirmations(rt, address, stageId, startsDetail, call.choices, options.reads) };
   const callView = await currentCallView(rt, address, projection.scope.medium, selected, madeResult, sourceFence, startsDetail, repair);
+  if (call.kind === "decide" && call.accept.enabled && candidatePreview === null && callView.acceptNotReadyLine !== undefined) {
+    call = { ...call, accept: { ...call.accept, enabled: false, why: callView.acceptNotReadyLine, whyLinks: [] } };
+  }
   if ((call.kind === "decide" || call.kind === "made") && callView.startsDigest !== undefined && call.starts != null) call = { ...call, startsDigest: callView.startsDigest };
   const cost = stageCosts(ledger, stageId);
   const listedSpent = cost.reduce((sum, row) => sum + (row.exact.spentMicros ?? 0), 0);

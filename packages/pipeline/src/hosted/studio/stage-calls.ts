@@ -166,6 +166,8 @@ export interface StudioStageCallView {
  /** The decision handler's own digest as this view was read, when the stage has one. The view digest covers it. */
  readonly decisionViewDigest?: string | null;
  readonly notReadyLine?: string;
+ /** The media can be watched and sent back before its checks are ready to bind an acceptance. */
+ readonly acceptNotReadyLine?: string;
  readonly joinRepair?: { readonly joinId: string; readonly words: string };
  readonly pins?: StudioStagePinsFence;
  readonly reviewMedia?: StudioStageReviewMediaFence;
@@ -627,8 +629,7 @@ export async function stageBindingFrom(db: StateDatabase, address: StudioAddress
  const shown = stage.decision === null ? undefined : STUDIO_SHOWN_DOCUMENTS.only[stage.decision.humanStage];
  const artifacts = snapshots.filter((item) => shown?.includes(item.artifactId) === true || item.artifactId === stage.artifacts.primary || stage.artifacts.patterns.some((pattern) => matchesPattern(item.artifactId, pattern))).map((item) => ({ artifactId: item.artifactId, revision: item.revision, digest: item.digest }));
  const evidence: { id: string; inputDigest: string }[] = [];
- const hasPlacedChecks = includePlacedChecks && Object.values(STUDIO_INSTRUMENTS()).some((entry) => Object.values(entry.stages ?? {}).some((stages) => stages.includes(stage.id)));
- if (artifacts.length === 0 || hasPlacedChecks) {
+ if (artifacts.length === 0 || (includePlacedChecks && hasPlacedChecks(stage.id))) {
   const view = await loaded.productionView();
   const nodes = studioEvidenceNodes(view.state, scope?.medium);
   const items = await Promise.allSettled([...(view.run?.evidence ?? []), ...view.human.evidence].map(async (item) => {
@@ -785,6 +786,7 @@ function checkWaiting(view: StudioStageCallView, calls: readonly StageCall[], ac
  const reopen = (view.stageId === "sound-edit" || view.stageId === "bridges") && !view.decisionStage && view.reopenable === true && current?.call === "accept" && action !== "accept";
  const acceptWithdrawn = view.stageId === "bridges" && !view.decisionStage && current?.call === "send_back" && action === "accept" && view.waiting;
  if ((view.binding.artifacts.length === 0 && view.binding.evidence.length === 0) || (!reopen && !acceptWithdrawn && (!view.waiting || (!view.decisionStage && current !== null)))) refuse("not_waiting", "There is nothing to make a call on yet.");
+ if (action === "accept" && view.acceptNotReadyLine !== undefined) throw new StudioStageCallRefused("not_ready", view.acceptNotReadyLine, view.acceptNotReadyLine);
 }
 
 /** Refuses a call while its stage's review media is being prepared. */
@@ -793,6 +795,19 @@ export function assertStageCallReady(view: StudioStageCallView): void {
 }
 export const STUDIO_PLAYER_CALL_NOT_READY =
  "It is still being prepared. You can make the call when it plays.";
+
+function hasPlacedChecks(stageId: StageId): boolean {
+ return Object.values(STUDIO_INSTRUMENTS()).some((entry) => Object.values(entry.stages ?? {}).some((stages) => stages.includes(stageId)));
+}
+
+/** The copy and its wake are committed together. Accepting before the wake runs can immediately supersede the call's binding. */
+export async function pendingPlayerCheckLine(reader: StudioReader, address: StudioAddress, stageId: StageId,
+ player: Pick<StudioStageReviewMediaFence, "stageId" | "current">): Promise<string | undefined> {
+ if (stageId !== player.stageId || !hasPlacedChecks(stageId)) return undefined;
+ const journal = await readStudioActJournal(reader, address);
+ if (journal?.entries[studioDigest({ kind: "media_ready", stageId, version: player.current })] === undefined) return undefined;
+ return "Wait for the checks on this version before accepting it.";
+}
 
 export async function assertStageCallReviewMediaCurrent(
  reader: Pick<StateTransaction, "get">,
