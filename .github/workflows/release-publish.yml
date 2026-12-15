@@ -55,7 +55,15 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.4
-      - run: bun install --frozen-lockfile && bun run studio:build
+      # Dependencies and the release artifact must be produced in this runner.
+      - run: bun install --frozen-lockfile
+      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
+        with:
+          scope: release-studio-build
+      - shell: stoop sh {0}
+        env:
+          STOOP_FULL: '1'
+        run: bun run studio:build
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         id: upload
         with:

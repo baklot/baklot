@@ -20,6 +20,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      id-token: write # No cloud authentication workflow trusts this repository.
     outputs:
       scope: ${{ steps.scope.outputs.scope }}
     steps:
@@ -36,7 +37,11 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
-      - run: bun scripts/ci/public-boundary.ts
+      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
+        with:
+          scope: public-boundary
+      - shell: stoop sh {0}
+        run: bun scripts/ci/public-boundary.ts
   workflow-lint:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -49,10 +54,11 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
-      - uses: jwaldrip/stoop@f2ab95ad580f942b5666125c54469ccce980796d # v0.6.1
+      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
         with:
           scope: workflow-lint
-      - run: stoop run -- bun test scripts/ci/workflows.test.ts scripts/ci/pr-scope.test.ts
+      - shell: stoop sh {0}
+        run: bun test scripts/ci/workflows.test.ts scripts/ci/pr-scope.test.ts
   typecheck:
     needs: boundary
     if: ${{ !cancelled() && needs.boundary.outputs.scope != 'license-only' }}
@@ -67,10 +73,11 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
-      - uses: jwaldrip/stoop@f2ab95ad580f942b5666125c54469ccce980796d # v0.6.1
+      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
         with:
           scope: typecheck
-      - run: stoop run -- bunx tsc -p tsconfig.json
+      - shell: stoop sh {0}
+        run: bunx tsc -p tsconfig.json
   test:
     needs: boundary
     if: ${{ !cancelled() && needs.boundary.outputs.scope != 'license-only' }}
@@ -99,12 +106,13 @@ jobs:
         with:
           bun-version: 1.4.4
       - uses: ./.github/actions/native-setup
-      - uses: jwaldrip/stoop@f2ab95ad580f942b5666125c54469ccce980796d # v0.6.1
+      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
         with:
           scope: test-${{ matrix.shard }}
-      # The browser tests start loopback servers. macOS runs untraced by stoop default.
+      # The browser tests start loopback servers.
       - name: Test Linux shard
         if: runner.os == 'Linux'
+        shell: stoop sh --allow-network {0}
         env:
           SHARD: ${{ matrix.shard }}
         run: |
@@ -114,9 +122,11 @@ jobs:
             path="${path%%[[:space:]]*}"
             if [ -n "$path" ] && [ -f "$path" ]; then args+=("--path-ignore-patterns=$path"); fi
           done < scripts/ci/mac-tests.txt
-          stoop run --allow-network -- bun scripts/run-deterministic-tests.ts --timeout=75000 --parallel=1 --shard="$SHARD/4" "${args[@]}"
+          bun scripts/run-deterministic-tests.ts --timeout=75000 --parallel=1 --shard="$SHARD/4" "${args[@]}"
+      # These tests start loopback servers; macOS may run without recording.
       - name: Test macOS files
         if: runner.os == 'macOS'
+        shell: stoop sh --allow-network {0}
         run: |
           files=()
           while IFS= read -r line; do
@@ -125,7 +135,7 @@ jobs:
             if [ -n "$path" ] && [ -f "$path" ]; then files+=("$path"); fi
           done < scripts/ci/mac-tests.txt
           test "${#files[@]}" -gt 0
-          stoop run --allow-network -- bun scripts/run-deterministic-tests.ts --timeout=75000 --parallel=1 "${files[@]}"
+          bun scripts/run-deterministic-tests.ts --timeout=75000 --parallel=1 "${files[@]}"
   pack-verify:
     needs: boundary
     if: ${{ !cancelled() && needs.boundary.outputs.scope != 'license-only' }}
@@ -140,14 +150,21 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
-      - uses: jwaldrip/stoop@f2ab95ad580f942b5666125c54469ccce980796d # v0.6.1
+      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
         with:
           scope: pack-verify
-      - run: stoop run -- bun packs/starter/release.ts --check
-      - run: stoop run -- bun scripts/catalog/lock.ts packs/starter --check
-      - run: stoop run -- bun scripts/studio/change-refusals.ts --check
-      - run: stoop run -- bun scripts/studio/gate-release.ts --check
-      - run: BACKLOT_TEST_STARTER=1 stoop run -- bun scripts/run-deterministic-tests.ts packages/pipeline/test/studio/pack-seam.test.ts packs/starter/test
+      - shell: stoop sh {0}
+        run: bun packs/starter/release.ts --check
+      - shell: stoop sh {0}
+        run: bun scripts/catalog/lock.ts packs/starter --check
+      - shell: stoop sh {0}
+        run: bun scripts/studio/change-refusals.ts --check
+      - shell: stoop sh {0}
+        run: bun scripts/studio/gate-release.ts --check
+      - shell: stoop sh {0}
+        env:
+          BACKLOT_TEST_STARTER: '1'
+        run: bun scripts/run-deterministic-tests.ts packages/pipeline/test/studio/pack-seam.test.ts packs/starter/test
   path:
     needs: boundary
     if: ${{ !cancelled() && needs.boundary.outputs.scope != 'license-only' }}
@@ -162,13 +179,17 @@ jobs:
         with:
           bun-version: 1.4.4
       - uses: ./.github/actions/native-setup
-      - uses: jwaldrip/stoop@f2ab95ad580f942b5666125c54469ccce980796d # v0.6.1
+      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
         with:
           scope: path
       # Builds produce files needed by later steps, so always build on this runner.
-      - run: STOOP_FULL=1 stoop run -- bun run studio:build
+      - shell: stoop sh {0}
+        env:
+          STOOP_FULL: '1'
+        run: bun run studio:build
       # The path starts a loopback server.
-      - run: stoop run --allow-network -- bun run studio:path
+      - shell: stoop sh --allow-network {0}
+        run: bun run studio:path
   images:
     needs: boundary
     if: ${{ !cancelled() && needs.boundary.outputs.scope != 'license-only' }}
@@ -184,17 +205,27 @@ jobs:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - uses: jwaldrip/stoop@f2ab95ad580f942b5666125c54469ccce980796d # v0.6.1
+      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
         with:
           scope: images
-      - run: STOOP_FULL=1 stoop run -- bun run studio:build
-      # Base images are unpinned external inputs: force every build, without recording network-dependent proofs.
-      - run: |
+      # The Docker builds consume the generated bundle on this runner.
+      - shell: stoop sh {0}
+        env:
+          STOOP_FULL: '1'
+        run: bun run studio:build
+      # Base images are unpinned and Docker's local image cache is an external output.
+      - shell: stoop sh {0}
+        env:
+          STOOP_FULL: '1'
+        run: |
           for file in apps/studio/Dockerfile packages/bridge/inspection-worker.Dockerfile packages/bridge/render-worker.Dockerfile packages/bridge/assembly-worker.Dockerfile packages/bridge/media-fetch-broker/Dockerfile; do
-            STOOP_FULL=1 stoop run -- docker build -f "$file" .
+            docker build -f "$file" .
           done
-      # Exercise the installed pack and worker paths; Docker's image cache is not a proof.
-      - run: STOOP_FULL=1 stoop run --allow-network -- bash scripts/pack/test-images.sh
+      # Docker containers and their image state are external to the trace, so always run.
+      - shell: stoop sh {0}
+        env:
+          STOOP_FULL: '1'
+        run: bash scripts/pack/test-images.sh
   verify:
     if: always()
     needs: [boundary, workflow-lint, typecheck, test, pack-verify, path, images]
