@@ -13,7 +13,7 @@ import { enqueueStudioGateAction, finishStudioGateAction, readStudioProductionVi
 import { effectiveStudioArtifacts, loadStudioLayers } from "../../src/hosted/studio/effective.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT, STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
-import { readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
+import { prepareStudioActJournal, readStudioActJournal } from "../../src/hosted/studio/act-journal-store.ts";
 import { studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentEntry } from "../../src/hosted/studio/instruments/index.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
@@ -29,6 +29,7 @@ import {
  loadStageBindingSource,
  noteStates,
  openNoteBodies,
+ pendingPlayerCheckLine,
  pinStageNote,
  readStageBinding,
  readStageCalls,
@@ -101,6 +102,39 @@ function recordingWrites(db: StateDatabase): { readonly db: StateDatabase; reado
  return { db: recorded, writes };
 }
 describe("ordinary stage calls and immutable notes", () => {
+ test("the exact pending media wake holds only Accept, without writing a call or consuming the wake", async () => {
+  const db = await startedProduction();
+  await db.transaction(async (tx) => {
+   const journal = await prepareStudioActJournal(tx, ADDRESS, clock());
+   journal.append({ kind: "media_ready", stageId: "brief", version: 1 });
+   journal.write();
+  });
+  const player = { stageId: "brief", current: 1 } as const;
+  const before = await readStudioActJournal(db, ADDRESS);
+  const registry = STUDIO_INSTRUMENTS() as Record<string, StudioInstrumentEntry>;
+  const original = registry["basic-plan-schema"]!;
+  expect(await pendingPlayerCheckLine(db, ADDRESS, "brief", player)).toBeUndefined();
+  try {
+   registry["basic-plan-schema"] = { ...original, stages: { valid: ["brief"] } };
+   expect(await pendingPlayerCheckLine(db, ADDRESS, "brief", { ...player, current: 2 })).toBeUndefined();
+   expect(await pendingPlayerCheckLine(db, ADDRESS, "brief", { ...player, stageId: "animatic" })).toBeUndefined();
+   const line = await pendingPlayerCheckLine(db, ADDRESS, "brief", player);
+   if (!line) throw new Error("the current version has a check waiting");
+   const view = { ...await briefView(db), acceptNotReadyLine: line };
+   const rt = runtimeOver(db, null);
+   await expect(recordStageCall(rt, ADDRESS, { person: OWNER, call: "accept", clientViewDigest: view.viewDigest, view }))
+    .rejects.toMatchObject({ code: "not_ready" });
+   expect(await readStageCalls(db, ADDRESS, "brief")).toEqual([]);
+   expect(await readStudioActJournal(db, ADDRESS)).toEqual(before);
+   await pinStageNote(rt, ADDRESS, { expectedEpoch: null, person: OWNER, clientViewDigest: view.viewDigest, view, body: "Change the opening." });
+   const noted = { ...await briefView(db), acceptNotReadyLine: line };
+   await recordStageCall(rt, ADDRESS, { person: OWNER, call: "send_back", clientViewDigest: noted.viewDigest, view: noted });
+   expect((await readStageCalls(db, ADDRESS, "brief")).map((call) => call.call)).toEqual(["send_back"]);
+  } finally {
+   registry["basic-plan-schema"] = original;
+  }
+ });
+
  test("a crash after a stage call commits retains its exact continuation", async () => {
   const db = await startedProduction(); const view = await briefView(db);
   const crashed: StateDatabase = {

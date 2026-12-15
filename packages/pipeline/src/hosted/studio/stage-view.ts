@@ -65,7 +65,7 @@ import { readCurrentStudioSharedFreeze } from "./shared-freeze.ts";
 import { readStudioShareOffer } from "./share-offer.ts";
 import { readStudioPlacement, type StudioPlacementView } from "./projects.ts";
 import {
-  assertStageBindingSourceCurrent, loadStageBindingSource, stageBindingFrom, studioStageBindingOf, noteStates, readStageCalls,
+  assertStageBindingSourceCurrent, loadStageBindingSource, stageBindingFrom, studioStageBindingOf, noteStates, pendingPlayerCheckLine, readStageCalls,
   readStageCallsHead, readStageNotes, readStageNotesHead, readStageNoteSends, readStagePinsFence, stageCallFence, stageCallState, stageViewDigest, studioStageAudioSourcesDigest,
   STUDIO_PLAYER_CALL_NOT_READY, StudioStageCallRefused, type StudioDecisionCall, type StudioNoteState, type StudioStageBinding, type StudioStageBindingSource,
   type StudioStageCallView, type StudioStageCallsHead, type StudioStageNotesHead, type StudioStagePinsFence, type StudioStageReviewMediaFence, type StudioStageSourceFence,
@@ -1237,11 +1237,18 @@ function releaseOffersDecision(stage: StageProjection): boolean {
 
 const startsMedia = studioStartsMedia;
 
-async function currentCallView(rt: StudioRuntime, address: StudioAddress, medium: StudioStageScope["medium"], stage: StageProjection, made: StudioStageMade | null = null, pins: StudioStagePinsFence | null = null, detail: StudioStageStartsDetail | null = null, repair?: StudioJoinRepair): Promise<StudioStageCallView> {
+async function currentCallView(rt: StudioRuntime, address: StudioAddress, projection: StudioProjection, stage: StageProjection, made: StudioStageMade | null = null, pins: StudioStagePinsFence | null = null, detail: StudioStageStartsDetail | null = null, repair?: StudioJoinRepair): Promise<StudioStageCallView> {
   if (stage.binding === null || stage.source === null) throw new StateValueIntegrityError("the selected stage has no binding");
   const reviewMedia = playerReviewMediaFence(made);
+  // Only a measured animatic has render checks to bind. An uploaded clip has a player and a media_ready act too.
+  const measured = stage.definition.id === "animatic" ? projection.production.state.artifacts.get("animatic") : undefined;
+  const acceptNotReadyLine = measured?.animatic !== undefined && !stage.decisionStage && stage.status.stamp === "waiting_human"
+    && stage.engine?.status === "pending" && stage.engine.reason === "not_started"
+    && made?.kind === "player" && made.player.state === "ready" && made.player.current === measured.revision
+    && !stage.notes.some((note) => note.state === "open" || note.state === "sent")
+    ? await pendingPlayerCheckLine(rt.db, address, stage.definition.id, made.player) : undefined;
   const startsDigest = detail === null ? null : studioStartsDigest(detail);
-  const audioSources = medium === "audio" ? await studioStageAudioSourcesDigest(rt, address, stage.binding, stage.definition.artifacts.primary) : null;
+  const audioSources = projection.scope.medium === "audio" ? await studioStageAudioSourcesDigest(rt, address, stage.binding, stage.definition.artifacts.primary) : null;
   const callDigest = stageViewDigest({
     binding: stage.binding, status: stage.status, notes: stage.notes, current: stage.current,
     decisionViewDigest: stage.decisionView?.viewDigest ?? null, player: playerDigest(made, pins), starts: startsDigest, audioSources
@@ -1257,6 +1264,7 @@ async function currentCallView(rt: StudioRuntime, address: StudioAddress, medium
     fence: stageCallFence(stage.binding, stage.callsHead, stage.notesHead, stage.source), ...(pins === null ? {} : { pins }),
     ...(reviewMedia === undefined ? {} : { reviewMedia }),
     ...(repair === undefined ? {} : { joinRepair: { joinId: repair.joinId, words: repair.words } }),
+    ...(acceptNotReadyLine === undefined ? {} : { acceptNotReadyLine }),
     ...(made?.callReadiness?.ready === false ? { notReadyLine: made.callReadiness.line } : {}),
     ...(made?.callReadiness?.ready === true && made.callReadiness.requiresPlayer !== undefined ? { playerRequired: made.callReadiness.requiresPlayer } : {}),
   };
@@ -1283,11 +1291,11 @@ export async function readStudioStageCallView(rt: StudioRuntime, address: Studio
       const page = await viewOnce(rt, address, person, stageId, normalizedOptions, projection);
       const pins = page.made.kind === "player" && page.made.player.stageId !== stageId
         ? await readStagePinsFence(rt.db, address, page.made.player.stageId) : null;
-      const view = await currentCallView(rt, address, projection.scope.medium, selected, page.made, pins, starts, stageId === "bridges" ? studioJoinRepairs(projection.production.state)[0] : undefined);
+      const view = await currentCallView(rt, address, projection, selected, page.made, pins, starts, stageId === "bridges" ? studioJoinRepairs(projection.production.state)[0] : undefined);
       if (view.viewDigest !== page.viewDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
       return view;
     }
-    if (!hasMedia) return currentCallView(rt, address, projection.scope.medium, selected, null, null, starts, stageId === "bridges" ? studioJoinRepairs(projection.production.state)[0] : undefined);
+    if (!hasMedia) return currentCallView(rt, address, projection, selected, null, null, starts, stageId === "bridges" ? studioJoinRepairs(projection.production.state)[0] : undefined);
     const { made, module, context } = stageMadeOf(rt, address, person, normalizedOptions, selected, projection);
     let result = await made;
     if (result.kind === "player" || (selected.notApplicable === null && module.callReadiness !== undefined)) {
@@ -1297,7 +1305,7 @@ export async function readStudioStageCallView(rt: StudioRuntime, address: Studio
     }
     const pins = result.kind === "player" && result.player.stageId !== stageId
       ? await readStagePinsFence(rt.db, address, result.player.stageId) : null;
-    return currentCallView(rt, address, projection.scope.medium, selected, result, pins, starts, stageId === "bridges" ? studioJoinRepairs(projection.production.state)[0] : undefined);
+    return currentCallView(rt, address, projection, selected, result, pins, starts, stageId === "bridges" ? studioJoinRepairs(projection.production.state)[0] : undefined);
   });
 }
 
@@ -2789,7 +2797,10 @@ async function viewOnce(rt: StudioRuntime, address: StudioAddress, person: Studi
   }
   // The owner confirms the price of what a member's decision starts, first: each paid call says whether this owner has confirmed it.
   if (call.kind === "decide") call = { ...call, priceConfirmation: await studioPriceConfirmations(rt, address, stageId, startsDetail, call.choices, options.reads) };
-  const callView = await currentCallView(rt, address, projection.scope.medium, selected, madeResult, sourceFence, startsDetail, repair);
+  const callView = await currentCallView(rt, address, projection, selected, madeResult, sourceFence, startsDetail, repair);
+  if (call.kind === "decide" && call.accept.enabled && candidatePreview === null && callView.acceptNotReadyLine !== undefined) {
+    call = { ...call, accept: { ...call.accept, enabled: false, why: callView.acceptNotReadyLine, whyLinks: [] } };
+  }
   if ((call.kind === "decide" || call.kind === "made") && callView.startsDigest !== undefined && call.starts != null) call = { ...call, startsDigest: callView.startsDigest };
   const cost = stageCosts(ledger, stageId);
   const listedSpent = cost.reduce((sum, row) => sum + (row.exact.spentMicros ?? 0), 0);
