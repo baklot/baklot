@@ -2,15 +2,16 @@ import { createHash } from "node:crypto";
 import type { Page } from "playwright";
 import { withArtifactScope } from "../../../packages/core/src/gcs-store.ts";
 import type { StudioPolicySnapshot } from "../../../packages/core/src/studio/policy.ts";
-import { hostedActionPath, hostedProductionPath, type Action, type Json, type Production, type StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
+import { hostedProductionPath, type Production, type StateDatabase } from "../../../packages/pipeline/src/hosted/production-state.ts";
 import { studioAccessOf, studioInvitationPath, studioMemberIndexPath, type StudioAccess } from "../../../packages/pipeline/src/hosted/studio/access.ts";
 import { readStudioCallBudget, studioCallBudgetId } from "../../../packages/pipeline/src/hosted/studio/call-budget.ts";
 import { INTENT_UNIT, studioDigest, studioPolicyPath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
-import { openStudioIntentReview } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
-import { confirmStudioDecisionPrice, readStudioDecisionPrice } from "../../../packages/pipeline/src/hosted/studio/decision-price.ts";
-import { studioPrepareStageDecision, studioRecordStageDecision } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
-import { studioWebAuthnChallenge } from "../../../packages/pipeline/src/hosted/studio/greenlight.ts";
+import { openStudioIntentReview, readStudioWorkflow } from "../../../packages/pipeline/src/hosted/studio/controller.ts";
+import { outstandingStudioActions } from "../../../packages/pipeline/src/hosted/studio/controller-core.ts";
+import { readStudioDecisionPrice } from "../../../packages/pipeline/src/hosted/studio/decision-price.ts";
+import { studioPrepareStageDecision } from "../../../packages/pipeline/src/hosted/studio/front-door.ts";
 import { planStudioInvitation, studioInvitationIndexPath, studioInviteeIndexPath } from "../../../packages/pipeline/src/hosted/studio/invitations.ts";
+import { upgradeStudioCutPolicy } from "../../../packages/pipeline/src/hosted/studio/production-policy.ts";
 import { advanceStudioProduction } from "../../../packages/pipeline/src/hosted/studio/production-work.ts";
 import { readScopedStudioStageView } from "../../../packages/pipeline/src/hosted/studio/scope.ts";
 import { openStudioScreening } from "../../../packages/pipeline/src/hosted/studio/screening.ts";
@@ -19,9 +20,9 @@ import { readStudioStageCallView, studioExactMoney, type StudioStageView } from 
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/title.ts";
 import { ACCOUNT, ADDRESS, APPROVER, OPTIONS, RoutedTransport, SCREENER, clock, decide, opening, runGate, runtimeOf, seedWorld } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import { DEPS, WORK, acceptStage, payloadOf, runAction, spend, studioRuntime, variedStills } from "../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
+import { F3_SHOT_IDS } from "../../../packages/pipeline/test/studio/fixtures/produce-production.ts";
 import { writeIdentity } from "../server/identity.ts";
 import { startStudioLocalStack, type StudioLocalStack } from "../server/local-stack.ts";
-import { createStudioAssertionVerifier, relyingPartyOf } from "../server/passkeys.ts";
 import { assertPasskey, openBrowserSession } from "./browser.ts";
 import type { LaneStack } from "./lanes.ts";
 import { addVirtualPasskey } from "./review-helpers.ts";
@@ -81,6 +82,8 @@ async function inviteReviewer(db: StateDatabase, role: "approver" | "screener"):
 /** Armed F3 checks and a fixture review copy; passkeys are verified by the real local server verifier. */
 export async function proveMemberSpendAuthority(stack: LaneStack): Promise<readonly string[]> {
   const { db, release } = await seedWorld({ ownerAccountId: ACCOUNT });
+  // Finish the fixture's legacy policy upgrade while idle, before the HTTP decision queues a still.
+  await upgradeStudioCutPolicy(db, ADDRESS, null, clock);
   await db.transaction(async (tx) => {
     writeIdentity(tx, "owner@example.test", ACCOUNT, Date.now());
     writeIdentity(tx, "screener@example.test", SCREENER.accountId, Date.now());
@@ -134,13 +137,6 @@ export async function proveMemberSpendAuthority(stack: LaneStack): Promise<reado
     const shown = await readScopedStudioStageView(rt, access, stageId, options, noGrants);
     return studioPrepareStageDecision(rt, ADDRESS, { person: access.person, stageId, call: "accept", viewDigest: shown.viewDigest, access, ownerAgentGrants: noGrants }, options);
   };
-  const confirm = async (stageId: "screening" | "sources") => {
-    const view = await readStudioStageCallView(rt, ADDRESS, owner, stageId, options);
-    requireThat(view.startsDigest !== undefined && typeof view.startsCeilings?.accept === "number", `${stageId} has no visible finite price`);
-    const price = await confirmStudioDecisionPrice(rt, ADDRESS, { person: owner, stageId, call: "accept", choice: null, viewDigest: view.viewDigest, startsDigest: view.startsDigest, options });
-    requireThat(price.ceilingMicros === view.startsCeilings.accept, `${stageId} price differed from its page`);
-    return price.ceilingMicros;
-  };
   let localNow = Date.now();
   const local = await startStudioLocalStack({ db, release, accounts: ["owner@example.test", "screener@example.test", "approver@example.test"], wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io, pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates, clock: { now: () => localNow } });
   const screenerSession = await openBrowserSession();
@@ -159,30 +155,52 @@ export async function proveMemberSpendAuthority(stack: LaneStack): Promise<reado
     const before = requests();
     const refused = await prepare(screener, "screening").then(() => null, (error: unknown) => error);
     requireThat(httpRefused.status === 409 && httpRefused.body.error === "price_unconfirmed" && refused instanceof Error && "code" in refused && refused.code === "price_unconfirmed" && before === 0, `screening refusal: ${JSON.stringify(httpRefused)} ${String(refused)}; still requests ${before}`);
-    const screeningCeiling = await confirm("screening");
-    const screened = await prepare(screener, "screening");
-    const assertion = await assertPasskey(screenerSession.page, studioWebAuthnChallenge(screened.challenge));
-    const verifier = createStudioAssertionVerifier({ db, rp: relyingPartyOf(local.deps.config), person: SCREENER });
-    const result = await studioRecordStageDecision(rt, ADDRESS, { person: SCREENER, stageId: "screening", challengeId: screened.challengeId, response: assertion as Json, access: screener }, { verifier });
-    const budgetId = studioCallBudgetId("decision", screened.challengeId);
-    requireThat(result.decisionIds.length > 0 && await readStudioDecisionPrice(db, ADDRESS, "screening", "accept") === null, "screening did not consume its price");
+    await stack.session.context.clearCookies();
+    await signIn(stack.session.page, local, "owner@example.test", ACCOUNT);
+    const screening = `${api}/stages/screening`;
+    const ownerScreen = await stageJson<StudioStageView>(stack.session.page, screening);
+    requireThat(ownerScreen.call.kind === "decide" && typeof ownerScreen.call.startsDigest === "string", `Screening has no owner price: ${JSON.stringify(ownerScreen.call)}`);
+    const price = await post(stack.session.page, `${screening}/price`, { viewDigest: ownerScreen.viewDigest, startsDigest: ownerScreen.call.startsDigest, call: "accept" });
+    const screeningCeiling = price.body.ceilingMicros;
+    const offered = await readStudioStageCallView(rt, ADDRESS, owner, "screening", options);
+    requireThat(price.status === 200 && typeof screeningCeiling === "number" && screeningCeiling === offered.startsCeilings?.accept,
+      `screening price differed from its page: ${JSON.stringify(price)}`);
+    const current = await stageJson<StudioStageView>(screenerSession.page, screening);
+    const prepared = await post(screenerSession.page, `${screening}/calls/prepare`, { viewDigest: current.viewDigest, call: "accept" });
+    const { challengeId, webAuthnChallenge } = prepared.body;
+    requireThat(prepared.status === 200 && typeof challengeId === "string" && typeof webAuthnChallenge === "string",
+      `screening prepare failed: ${JSON.stringify(prepared)}`);
+    const assertion = await assertPasskey(screenerSession.page, webAuthnChallenge);
+    const result = await post(screenerSession.page, `${screening}/calls/record`, { challengeId, response: assertion });
+    const decisionIds = result.body.decisionIds;
+    requireThat(result.status === 200 && Array.isArray(decisionIds) && decisionIds.length === 1 && typeof decisionIds[0] === "string",
+      `screening record failed: ${JSON.stringify(result)}`);
+    const budgetId = studioCallBudgetId("decision", challengeId);
+    requireThat(await readStudioDecisionPrice(db, ADDRESS, "screening", "accept") === null, "screening did not consume its price");
+    const workflow = await readStudioWorkflow(db, ADDRESS, { release });
+    const shots = workflow.graph?.stations.find((station) => station.id === "produce")?.units.map((unit) => unit.id) ?? [];
+    requireThat(F3_SHOT_IDS.every((id) => shots.includes(`shot/${id}`)), "screening approval did not lock intent for every shot");
+    // The HTTP decision itself must have queued the first still. Only drive follow-on work after it finishes.
     for (let turn = 0; turn < 24; turn++) {
-      const stepped = await advanceStudioProduction(rt, ADDRESS, turn === 0 ? { kind: "decision", stageId: "screening", decisionIds: result.decisionIds } : WORK, DEPS);
-      for (const actionId of stepped.enqueued) {
-        const action = await db.get<Action>(hostedActionPath(ACCOUNT, actionId));
-        const payload = await payloadOf(db, actionId);
-        if (payload.artifact === "shot-still" && payload.shotId !== "SH01") requireThat(action?.spendBudgetId === budgetId, `still ${payload.shotId} did not name ${budgetId}`);
-        const completed = await runAction(db, runtime, actionId);
+      const pending = (await outstandingStudioActions(db, ADDRESS)).filter((action) => action.kind === "studio.generate");
+      if (pending.length === 0) {
+        requireThat(turn > 0, "the accepted screening queued no still");
+        const stepped = await advanceStudioProduction(rt, ADDRESS, WORK, DEPS);
+        if (stepped.enqueued.length === 0 && !stepped.opened.some((entry) => entry.startsWith("gate:"))) break;
+        continue;
+      }
+      for (const action of pending) {
+        const payload = await payloadOf(db, action.id);
+        requireThat(payload.artifact === "shot-still", `unexpected screening output: ${payload.artifact}`);
+        if (payload.shotId !== "SH01") requireThat(action.spendBudgetId === budgetId, `still ${payload.shotId} did not name ${budgetId}`);
+        const completed = await runAction(db, runtime, action.id);
         requireThat(completed.outcome.outcome === "result", `still ended ${JSON.stringify(completed.outcome)}`);
       }
-      if (stepped.enqueued.length === 0 && !stepped.opened.some((entry) => entry.startsWith("gate:"))) break;
     }
     const sent = requests() - before;
     const budget = await readStudioCallBudget(db, ADDRESS, budgetId);
     requireThat(sent > 0 && budget?.ceilingMicros === screeningCeiling && budget.committedMicros > 0 && budget.committedMicros <= screeningCeiling, `screening did not fund stills: ${JSON.stringify({ sent, budget })}`);
 
-    await stack.session.context.clearCookies();
-    await signIn(stack.session.page, local, "owner@example.test", ACCOUNT);
     await signIn(approverSession.page, local, "approver@example.test", APPROVER.accountId);
     await addVirtualPasskey(approverSession.page);
     const memberView = await stageJson<StudioStageView>(approverSession.page, `${api}/stages/sources`);
@@ -218,8 +236,8 @@ export async function proveMemberSpendAuthority(stack: LaneStack): Promise<reado
     requireThat(recorded.status === 200 && rejected.status === 409 && rejected.body.error === "view_changed" && sourcesBudget?.ceilingMicros === sourcesCeiling && secondBudget === null && await readStudioDecisionPrice(db, ADDRESS, "sources", "accept") === null, `Sources did not consume exactly one owner price: ${JSON.stringify({ recorded, rejected, sourcesBudget, secondBudget })}`);
     requireThat(screenerSession.nonLoopbackRequests().length === 0 && approverSession.nonLoopbackRequests().length === 0 && local.vendor.refused() === 0, "the member price proof made a non-loopback request");
     return [
-      `screening: the screener was refused (409 price_unconfirmed) with 0 still requests; the owner confirmed ${studioExactMoney(screeningCeiling)}; the screener approved with a passkey; ${sent} stills reserved ${studioExactMoney(budget.committedMicros)} of ${studioExactMoney(screeningCeiling)} under ${budgetId}`,
-      "screening proof: the refusal used HTTP on an armed F3 fixture; owner confirmation and the screener's passkey decision used the engine, with a fixture review copy",
+      `screening: the screener was refused (409 price_unconfirmed) with 0 still requests; the owner confirmed ${studioExactMoney(screeningCeiling)}; the screener approved with a passkey; ${sent} still ${sent === 1 ? "request" : "requests"} reserved ${studioExactMoney(budget.committedMicros)} of ${studioExactMoney(screeningCeiling)} under ${budgetId}`,
+      "screening proof: refusal, owner price confirmation and the invited screener's passkey decision used HTTP. The decision locked intent and queued the first still on the armed local fixture with a fixture review copy.",
       `an approver's Sources call was refused until the owner confirmed ${studioExactMoney(sourcesCeiling)}; that confirmation funded one decision`,
       "Sources proof: owner confirmation and two prepared challenges used HTTP; the first recorded, the second was refused, and the confirmation was consumed",
     ];
