@@ -27,7 +27,17 @@ export function sampleCompileDocuments(): StudioCompileDocument[] {
     if (content === null || typeof content !== "object" || Array.isArray(content) || typeof content.id !== "string") throw new Error(`sample shot ${name} has no id`);
     docs.push({ artifactId: `shot-contract/${content.id}`, type: "shot-contract", content });
   }
-  return docs.map((doc) => ({ ...doc, revision: 1, digest: studioDigest(doc.content) }));
+  // These stand-alone schema examples need a catalog shot type and a home for the narrator line when composed.
+  return docs.map((doc) => {
+    let content = doc.content;
+    if (doc.type === "direction-book" || doc.artifactId === "shot-contract/in01") {
+      if (!content || typeof content !== "object" || Array.isArray(content)) throw new Error(`invalid ${doc.artifactId} sample`);
+      content = doc.type === "direction-book"
+        ? { ...content, shotTypes: ["wide_shot"] }
+        : { ...content, narration: { start: { beatId: "beat-1", anchor: "start", offsetMs: 0 }, end: "programEnd" } };
+    }
+    return { ...doc, content, revision: 1, digest: studioDigest(content) };
+  });
 }
 
 export function sampleArtifacts(): StudioArtifactSnapshot[] {
