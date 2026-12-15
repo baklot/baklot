@@ -20,7 +20,7 @@ import type { StudioResumePage } from "../../web/api.ts";
 import { LOCAL_SOURCE_REVISION } from "../../server/config.ts";
 import { studioWorkRuntime } from "../../server/runtime.ts";
 import { ArchiveResumeObserver, type Barrier } from "../archive-resume-observer.ts";
-import { PROOF_ATTESTATION_PUBLIC_KEY, PROOF_IMAGE_DIGEST, PROOF_ROLLOUT_ID, simulatedWriterAttestation, TEST_READINESS } from "../archive-readiness-fixture.ts";
+import { PROOF_HOLD_OPTIONS, simulatedWriterAttestation, TEST_READINESS } from "../archive-readiness-fixture.ts";
 import type { Page } from "playwright";
 import { readLatestStudioDeliveryWork } from "../../../../packages/pipeline/src/hosted/studio/delivery/work.ts";
 import { readStudioRelease } from "../../../../packages/pipeline/src/hosted/studio/delivery/release.ts";
@@ -145,7 +145,7 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     db, accounts: [EMAIL, STRANGER], clock: { now: () => Date.now() + clockOffset },
     wireFakes: stack.providers.wireFakes, providerIo: stack.providers.io,
     pricing: stack.providers.pricing, providerAffiliates: stack.providers.affiliates, inspectionSpawn: stack.speech.spawn,
-    holdAttestationPublicKey: PROOF_ATTESTATION_PUBLIC_KEY, imageDigest: PROOF_IMAGE_DIGEST, rolloutId: PROOF_ROLLOUT_ID,
+    ...PROOF_HOLD_OPTIONS,
     testOnlyDelivery: {
       get deliverJournal() { return journalDelivery; },
       putFault: ({ mediaType }) => {
