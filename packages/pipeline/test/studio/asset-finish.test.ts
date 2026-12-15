@@ -11,18 +11,21 @@ import { hostedCredentialDocumentId } from "../../src/hosted/credential-identity
 import { MemoryStateDatabase } from "../../src/hosted/memory-state.ts";
 import { operationClassSettingsPath } from "../../src/hosted/operation-class-settings.ts";
 import { afterStudioAct } from "../../src/hosted/studio/after-act.ts";
+import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { ensureStudioIndexEntry, ensureStudioTitle } from "../../src/hosted/studio/commission.ts";
+import { recompileStudioPlan } from "../../src/hosted/studio/controller.ts";
 import { operationInputDigest } from "../../src/hosted/operation-state.ts";
 import type { Json } from "../../src/hosted/production-state.ts";
 import { dispatchRefusedOnce } from "./fixtures/refuse-dispatch.ts";
 import { studioAssetGenerationRequestPath, studioAssetGenerationSlotPath, type StudioAssetGenerationOwnerFence } from "../../src/hosted/studio/asset-generation-request.ts";
 import { makeStudioFreeformAsset, readStudioAssetMaking, storeStudioLibraryUpload } from "../../src/hosted/studio/asset-new.ts";
 import { proposeStudioMadeAsset, recoverStudioMadeAsset } from "../../src/hosted/studio/asset-result.ts";
-import type { StudioMediaRequest, StudioMediaTransport, StudioQuoteSource, StudioRuntime } from "../../src/hosted/studio/contract.ts";
+import { studioArtifactRevisionPath, type StudioMediaRequest, type StudioMediaTransport, type StudioQuoteSource, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { ensureStudioLibrary, studioLibraryAddress } from "../../src/hosted/studio/library.ts";
 import { advanceStudioMediaJob, readStudioMediaJob, type StudioMediaRuntime } from "../../src/hosted/studio/media-jobs.ts";
 import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../src/hosted/studio/owner-acts.ts";
 import { commissionStudioProduction } from "../../src/hosted/studio/production.ts";
-import { studioProjectsPath } from "../../src/hosted/studio/projects.ts";
+import { placeStudioProduction, studioProjectsPath } from "../../src/hosted/studio/projects.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
 import { studioLayerRoot } from "../../src/hosted/studio/scope-store.ts";
 import { prepareStudioProviderFailure, settleStudioOperation, type StudioSettlementOptions } from "../../src/hosted/studio/settlement.ts";
@@ -30,7 +33,7 @@ import { readStudioLedger } from "../../src/hosted/studio/provider-views.ts";
 import type { StudioMediaStore } from "../../src/hosted/studio/media-ports.ts";
 import { acceptStudioSharedProposal, readStudioAssetState, StudioSharedRefused } from "../../src/hosted/studio/shared-change.ts";
 import { readStudioAssetView, readStudioProductionShared, readStudioSharedLibrary } from "../../src/hosted/studio/shared-views.ts";
-import { studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
+import { STUDIO_STARTER, studioStarterPolicy } from "../../src/hosted/studio/starter.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../src/hosted/studio/title.ts";
 import { MemoryArtifacts } from "./fixtures/produce-flow.ts";
 import { f3Release } from "./fixtures/produce-production.ts";
@@ -305,6 +308,92 @@ async function placeProduction(w: World): Promise<void> {
 }
 
 describe("a finished freeform make becomes the made version of its character", () => {
+  test("counts verified productions once and estimates avoided cost only after actual settlement", async () => {
+    const w = await world();
+    const made = await finishedMake(w);
+    const waiting = await readStudioAssetView(w.rt, ACCOUNT, OWNER, CAST);
+    expect(waiting.pending?.accept.enabled).toBe(true);
+    await acceptStudioSharedProposal(w.rt, ACCOUNT, OWNER, {
+      asset: CAST, proposalId: waiting.pending!.proposalId,
+      viewDigest: waiting.viewDigest, acceptDigest: waiting.pending!.acceptDigest,
+    });
+
+    const addresses = ["consumer-a", "consumer-b", "inherit-only"].map((productionId) => ({ accountId: ACCOUNT, productionId }));
+    for (const address of addresses) {
+      await commissionStudioProduction(w.db, { ...address, budgetLimitMicros: 0, policy: studioStarterPolicy(address.productionId, OWNER, AT) }, { clock: () => NOW });
+      await placeStudioProduction(w.db, address, OWNER, { client: { projectId: "own" }, part: null }, null, { clock: () => NOW });
+      for (const doc of STUDIO_STARTER.documents) {
+        if (doc.artifactId === "series-state") continue;
+        // These standalone productions take the starter's motif locally rather than inheriting its series.
+        const content = doc.artifactId === "canon"
+          ? { ...(STUDIO_STARTER.series.canon as Record<string, Json>), scope: "production" }
+          : doc.content;
+        await writeStudioArtifact(w.db, { ...address, artifactId: doc.artifactId, type: doc.type, baseRevision: null, content, author: OWNER, origin: "human_edit", summary: "Starter", lineage: { from: "seed" } }, { clock: () => NOW });
+      }
+      expect((await recompileStudioPlan(w.db, address, { clock: () => NOW })).failures).toEqual([]);
+      await ensureStudioTitle(w.db, address, address.productionId);
+      await ensureStudioIndexEntry(w.db, ACCOUNT, address.productionId, AT);
+      const shared = await readStudioProductionShared(w.rt, address, OWNER);
+      expect(shared.groups.flatMap((group) => group.assets)).toContainEqual(expect.objectContaining({ asset: CAST, version: 1 }));
+    }
+
+    const editShot = async (address: typeof addresses[number], prompt: string) => {
+      const artifactId = `shot-contract/${STUDIO_STARTER.shotId}`;
+      const shot = await readStudioArtifact(w.db, { ...address, artifactId });
+      if (!shot || !shot.content || typeof shot.content !== "object" || Array.isArray(shot.content)) throw new Error("starter shot missing");
+      await writeStudioArtifact(w.db, {
+        ...address, artifactId, type: "shot-contract", baseRevision: shot.pointer.revision,
+        content: { ...shot.content, prompt, requirements: { capabilities: [], startFrame: "required" }, performance: { source: { kind: "generated" }, characters: { kind: "present", ids: ["host"] }, audio: { mode: "native_joint", sceneIntent: "The host is present.", dialogue: [] } } },
+        author: OWNER, origin: "human_edit", summary: "Add the host", lineage: { from: "human_input" },
+      }, { clock: () => NOW });
+      expect((await recompileStudioPlan(w.db, address, { clock: () => NOW })).failures).toEqual([]);
+    };
+    await editShot(addresses[0]!, "The host stands beside the harbor.");
+    await editShot(addresses[1]!, "The host looks over the harbor.");
+    await editShot(addresses[0]!, "The host waves beside the harbor.");
+
+    const citingRevisions = async (address: typeof addresses[number]) => {
+      const plan = await readStudioArtifact(w.db, { ...address, artifactId: "production-plan" });
+      if (!plan) throw new Error("production plan missing");
+      const citations = [];
+      for (let revision = 1; revision <= plan.pointer.revision; revision++) {
+        const row = await w.db.get<{ consumedSharedAssets?: { ref: StudioAssetRef & { version: number } }[] }>(studioArtifactRevisionPath(ACCOUNT, address.productionId, "production-plan", revision));
+        if (row?.consumedSharedAssets?.some(({ ref }) => ref.projectId === CAST.projectId && ref.type === CAST.type && ref.key === CAST.key && ref.version === 1)) citations.push(revision);
+      }
+      return citations;
+    };
+    expect(await citingRevisions(addresses[0]!)).toHaveLength(2);
+    expect(await citingRevisions(addresses[1]!)).toHaveLength(1);
+    expect(await citingRevisions(addresses[2]!)).toEqual([]);
+
+    const readConsumers = async () => {
+      for (const address of addresses) {
+        const shared = await readStudioProductionShared(w.rt, address, OWNER);
+        const taken = shared.groups.flatMap((group) => group.assets).find((entry) => entry.asset.key === CAST.key && entry.asset.type === CAST.type);
+        expect(taken?.version).toBe(1);
+        expect(taken?.stages.map(({ id, href }) => ({ id, href }))).toEqual(address.productionId === "inherit-only"
+          ? [] : [{ id: "shot-plan", href: `/studio/${address.productionId}/shot-plan` }]);
+      }
+    };
+    await readConsumers();
+    const before = await readStudioAssetView(w.rt, ACCOUNT, OWNER, CAST);
+    expect(before.value.links.map(({ productionId, version, stage }) => [productionId, version, stage.id]).sort()).toEqual([
+      ["consumer-a", 1, "shot-plan"], ["consumer-b", 1, "shot-plan"],
+    ]);
+    expect(before.value).toMatchObject({
+      verifiedProductions: 2, actualCostMicros: null, costPerUseMicros: null, avoidedMicros: null,
+      versions: [{ version: 1, verifiedProductions: 2, actualCostMicros: null }],
+    });
+    await settleBilled(w, made.actionId);
+    await readConsumers();
+    const after = await readStudioAssetView(w.rt, ACCOUNT, OWNER, CAST);
+    expect(after.value.links).toEqual(before.value.links);
+    expect(after.value).toMatchObject({
+      verifiedProductions: 2, actualCostMicros: 80, costPerUseMicros: 40, avoidedMicros: 80,
+      versions: [{ version: 1, verifiedProductions: 2, actualCostMicros: 80 }],
+    });
+  });
+
   test("is proposed as version 1, accepted with the page's digests, read at version 1 with its settled cost, and read by a production under the same holder", async () => {
     const w = await world();
     const file = await uploadReference(w);
