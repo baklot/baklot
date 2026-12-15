@@ -52,7 +52,8 @@ jobs:
       - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
         with:
           scope: workflow-lint
-      - run: stoop run -- bun test scripts/ci/workflows.test.ts scripts/ci/pr-scope.test.ts
+      - shell: stoop sh {0}
+        run: bun test scripts/ci/workflows.test.ts scripts/ci/pr-scope.test.ts
   typecheck:
     needs: boundary
     if: ${{ !cancelled() && needs.boundary.outputs.scope != 'license-only' }}
@@ -70,7 +71,8 @@ jobs:
       - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
         with:
           scope: typecheck
-      - run: stoop run -- bunx tsc -p tsconfig.json
+      - shell: stoop sh {0}
+        run: bunx tsc -p tsconfig.json
   test:
     needs: boundary
     if: ${{ !cancelled() && needs.boundary.outputs.scope != 'license-only' }}
@@ -102,9 +104,10 @@ jobs:
       - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
         with:
           scope: test-${{ matrix.shard }}
-      # The browser tests start loopback servers. macOS runs untraced by stoop default.
+      # The browser tests start loopback servers.
       - name: Test Linux shard
         if: runner.os == 'Linux'
+        shell: stoop sh --allow-network {0}
         env:
           SHARD: ${{ matrix.shard }}
         run: |
@@ -114,9 +117,11 @@ jobs:
             path="${path%%[[:space:]]*}"
             if [ -n "$path" ] && [ -f "$path" ]; then args+=("--path-ignore-patterns=$path"); fi
           done < scripts/ci/mac-tests.txt
-          stoop run --allow-network -- bun scripts/run-deterministic-tests.ts --timeout=75000 --parallel=1 --shard="$SHARD/4" "${args[@]}"
+          bun scripts/run-deterministic-tests.ts --timeout=75000 --parallel=1 --shard="$SHARD/4" "${args[@]}"
+      # These tests start loopback servers; macOS may run without recording.
       - name: Test macOS files
         if: runner.os == 'macOS'
+        shell: stoop sh --allow-network {0}
         run: |
           files=()
           while IFS= read -r line; do
@@ -125,7 +130,7 @@ jobs:
             if [ -n "$path" ] && [ -f "$path" ]; then files+=("$path"); fi
           done < scripts/ci/mac-tests.txt
           test "${#files[@]}" -gt 0
-          stoop run --allow-network -- bun scripts/run-deterministic-tests.ts --timeout=75000 --parallel=1 "${files[@]}"
+          bun scripts/run-deterministic-tests.ts --timeout=75000 --parallel=1 "${files[@]}"
   pack-verify:
     needs: boundary
     if: ${{ !cancelled() && needs.boundary.outputs.scope != 'license-only' }}
@@ -143,11 +148,18 @@ jobs:
       - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
         with:
           scope: pack-verify
-      - run: stoop run -- bun packs/starter/release.ts --check
-      - run: stoop run -- bun scripts/catalog/lock.ts packs/starter --check
-      - run: stoop run -- bun scripts/studio/change-refusals.ts --check
-      - run: stoop run -- bun scripts/studio/gate-release.ts --check
-      - run: BACKLOT_TEST_STARTER=1 stoop run -- bun scripts/run-deterministic-tests.ts packages/pipeline/test/studio/pack-seam.test.ts packs/starter/test
+      - shell: stoop sh {0}
+        run: bun packs/starter/release.ts --check
+      - shell: stoop sh {0}
+        run: bun scripts/catalog/lock.ts packs/starter --check
+      - shell: stoop sh {0}
+        run: bun scripts/studio/change-refusals.ts --check
+      - shell: stoop sh {0}
+        run: bun scripts/studio/gate-release.ts --check
+      - shell: stoop sh {0}
+        env:
+          BACKLOT_TEST_STARTER: '1'
+        run: bun scripts/run-deterministic-tests.ts packages/pipeline/test/studio/pack-seam.test.ts packs/starter/test
   path:
     needs: boundary
     if: ${{ !cancelled() && needs.boundary.outputs.scope != 'license-only' }}
@@ -168,7 +180,8 @@ jobs:
       # Builds produce files needed by later steps, so always build on this runner.
       - run: STOOP_FULL=1 stoop run -- bun run studio:build
       # The path starts a loopback server.
-      - run: stoop run --allow-network -- bun run studio:path
+      - shell: stoop sh --allow-network {0}
+        run: bun run studio:path
   images:
     needs: boundary
     if: ${{ !cancelled() && needs.boundary.outputs.scope != 'license-only' }}
