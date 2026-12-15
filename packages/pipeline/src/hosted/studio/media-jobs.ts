@@ -57,7 +57,7 @@ import { publishStudioProviderInput, type StudioArtifactSigner } from "./provide
 import { captureStudioSynchronousReceipt, recordStudioCapturedProviderFailure, UNSAVED_RESULT_DETAIL, type UnverifiedHoldRoute } from "./settlement.ts";
 import { isSynchronousStudioOperation } from "./unverified-write-off.ts";
 import { STUDIO_POLL_UNUSABLE_LIMIT_MS } from "./poll-limits.ts";
-import { readStageCalls, readStageCallsHead, readStageSourceFence, readStudioShotAcceptanceForCall, stageCallState } from "./stage-calls.ts";
+import { readStageCalls, readStageCallsHead, readStageSourceFence, readStudioShotAcceptanceForCall, stageCallState, studioShotCallExecutorMatches } from "./stage-calls.ts";
 import { markStudioOpenWork, prepareStudioOpenWork } from "./open-work-index.ts";
 import { armStudioActionAfterWork, studioActionAdmitted } from "./work-index.ts";
 import { sentFeedback } from "./study-feedback.ts";
@@ -439,7 +439,7 @@ export function studioShotStudyWorkDigest(input: {
 }
 
 /** A candidate-funded storyboard cannot evade its authorization by omitting the study binding. */
-async function assertShotStudyBudgetOrigin(reader: Pick<StateTransaction, "get">, address: StudioAddress, operationClass: OperationClass, budgetId: string | undefined, auth: StudioStudyAuthorization | undefined): Promise<void> {
+async function assertShotStudyBudgetOrigin(reader: Pick<StateTransaction, "get">, address: StudioAddress, operationClass: OperationClass, budgetId: string | undefined, auth: StudioStudyAuthorization | undefined, phase: "enqueue" | "existing" = "existing"): Promise<void> {
  if (operationClass !== "board-study") return;
  const request = await readStudioStudyRequest(reader, address, "storyboard");
  const requestCallId = request?.trigger.startsWith("call:") ? request.trigger.slice("call:".length) : null;
@@ -448,6 +448,14 @@ async function assertShotStudyBudgetOrigin(reader: Pick<StateTransaction, "get">
   throw new StudioStudyAuthorizationMoved("the storyboard rejection requires its recorded shot-plan acceptance");
  }
  const budgetCallId = budgetId?.startsWith("stage_call:") ? budgetId.slice("stage_call:".length) : null;
+ // A new job must honor its originating call even if its caller omitted the optional binding.
+ // A review decision has its own authority, and an existing job can finish at its confirmed price.
+ if (phase === "enqueue" && !request?.trigger.startsWith("decision:")) {
+  const callId = requestCallId ?? budgetCallId ?? (auth?.stageId === "shot-plan" ? auth.callId : null);
+  if (callId !== null && !await studioShotCallExecutorMatches(reader, address, callId, "study")) {
+   throw new StudioStudyAuthorizationMoved("the executor changed after this Shot list was accepted");
+  }
+ }
  for (const callId of new Set([requestCallId, budgetCallId])) {
   if (callId === null) continue;
   if (await readStudioShotAcceptanceForCall(reader, address, callId) !== null && (auth === undefined || auth.stageId !== "shot-plan" || auth.callId !== callId)) {
@@ -781,7 +789,7 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
    if (!await studioActionAdmitted(tx, address, action!, workFence.epoch)) throw new StateConflict("media action is not authorized in this epoch");
    const currentFence = await studioCommitFence(tx, address);
    if (currentFence.artifacts !== fence.artifacts || currentFence.reviewSequence !== fence.reviewSequence) throw new StateConflict("media inputs moved before re-arm");
-   await assertShotStudyBudgetOrigin(tx, address, value.operationClass, spendBudgetId, value.studyAuthorization);
+   await assertShotStudyBudgetOrigin(tx, address, value.operationClass, spendBudgetId, value.studyAuthorization, "enqueue");
    if (payload.studyAuthorization !== undefined) await assertStudyAuthorization(tx, address, payload.studyAuthorization, false);
    if (value.studyAuthorization !== undefined) await assertStudyAuthorization(tx, address, value.studyAuthorization, true);
    if (value.studyAuthorization !== undefined) await assertConfirmedShotStudy(tx, address, {
@@ -886,7 +894,7 @@ export async function enqueueStudioMediaJob(db: StateDatabase, address: StudioAd
      }
     }
     if (value.studyAuthorization !== undefined) await assertStudyAuthorization(tx, address, value.studyAuthorization, true);
-    await assertShotStudyBudgetOrigin(tx, address, value.operationClass, spendBudgetId, value.studyAuthorization);
+    await assertShotStudyBudgetOrigin(tx, address, value.operationClass, spendBudgetId, value.studyAuthorization, "enqueue");
     if (value.studyAuthorization !== undefined) await assertConfirmedShotStudy(tx, address, {
      auth: value.studyAuthorization, artifactId: result.artifactId, draft: value.draft, graphInputDigest: boardBinding?.digest,
      technique: value.technique, pin: value.pin, requiredCapabilities: value.requiredCapabilities ?? [],

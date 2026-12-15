@@ -43,7 +43,7 @@ import { deliverStudioJournalAct } from "./act-journal.ts";
 import { prepareStudioActJournal, studioWorkOrigin, type StudioActToken } from "./act-journal-store.ts";
 import { asJson, type StudioAddress, type StudioReader } from "./controller-core.ts";
 import { assertStudioLayerRefusalsCurrent, prepareStudioLayerRefusals, type StudioLayerWrite } from "./scope-store.ts";
-import { answerStageNote, assertStageNotesCanAccept, assertStageNotesCanSendBack, loadStageBindingSource, noteStates, openNoteBodies, readStageBinding, readStageCalls, readStageCallsHead, readStageNotes, readStageNotesHead, readStageNoteSends, readStageSourceFence, studioStageCallPath, studioStageCallsHeadPath, studioStageNotesHeadPath, StudioStageCallRefused, type StudioNoteState, type StudioStageBinding, type StudioStageCallsHead, type StudioStageNotesHead, type StudioStageNoteRecord, type StudioStageSourceFence } from "./stage-calls.ts";
+import { answerStageNote, assertStageNotesCanAccept, assertStageNotesCanSendBack, loadStageBindingSource, noteStates, openNoteBodies, prepareStudioCallExecutor, readStageBinding, readStageCalls, readStageCallsHead, readStageNotes, readStageNotesHead, readStageNoteSends, readStageSourceFence, studioStageCallPath, studioStageCallsHeadPath, studioStageNotesHeadPath, StudioStageCallRefused, type StudioNoteState, type StudioStageBinding, type StudioStageCallsHead, type StudioStageNotesHead, type StudioStageNoteRecord, type StudioStageSourceFence } from "./stage-calls.ts";
 import { studioDecisionConsentError, studioDecisionReviewSource } from "./stage-calls.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 import { readStudioReviewChallenge, type StudioDecisionWritePreparation } from "./review.ts";
@@ -767,13 +767,16 @@ export async function sendBackStudioAgentCandidate(rt: StudioRuntime, address: S
       throw new StudioStageCallRefused("price_unconfirmed", STUDIO_EDITORIAL_PRICE_LINE, STUDIO_EDITORIAL_PRICE_LINE);
     const budget = editorial && typeof input.ceilingMicros === "number"
       ? newStudioCallBudget(address, studioCallBudgetId("stage_call", callId), input.ceilingMicros, input.pricedItems ?? []) : null;
+    const callExecutor = state.candidate.stageId === "shot-plan"
+      ? await prepareStudioCallExecutor(tx, address, callId, state.candidate.stageId) : null;
     const journal = await prepareStudioActJournal(tx, address, (rt.clock ?? Date.now)(), state.workEpoch);
     const journalToken = journal.append({ kind: "stage_call", stageId: state.candidate.stageId, callId });
     const next = { ...state.candidate, state: "sent_back" as const };
     const nextHead = { format: STUDIO_STAGE_CALL_HEAD_FORMAT, productionId: address.productionId, stageId: state.candidate.stageId, callIds: [...(state.callsHead?.callIds ?? []), callId] };
-    assertStateMutationBudget([next, nextHead, checked.value, ...journal.mutationDocuments(), ...(budget === null ? [] : [budget.value])]);
+    assertStateMutationBudget([next, nextHead, checked.value, ...journal.mutationDocuments(), ...(budget === null ? [] : [budget.value]), ...(callExecutor === null ? [] : [callExecutor.value])]);
     tx.create(studioStageCallPath(address, state.candidate.stageId, callId), checked.value);
     if (budget !== null) tx.create(budget.path, budget.value);
+    callExecutor?.write(tx);
     tx.set(studioStageCallsHeadPath(address, state.candidate.stageId), nextHead);
     tx.set(agentCandidatePath(address, input.candidateId), next);
     journal.write();

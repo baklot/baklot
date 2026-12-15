@@ -316,6 +316,35 @@ describe("the live feed around a database", () => {
       .toEqual([{ seq: 1, at: AT, stages: ["shot-plan"], kinds: ["call"] }]);
   });
 
+  test("callExecutors records are registered as non-notifying and ride silently alongside their stage call", async () => {
+    const db = new MemoryStateDatabase();
+    const live = withStudioLiveFeed(db, { clock });
+    const callId = `call_${"c".repeat(32)}`;
+    const executorPath = `${production}/callExecutors/${callId}`;
+    const record = { format: "studio-call-executor-v1", productionId: address.productionId, callId, stageId: "shot-plan", executor: { choice: "assistant", revision: 0 } };
+    expect(STUDIO_LIVE_FAMILIES.callExecutors).toMatchObject({ scope: "none", kind: "work" });
+    expect(studioLiveTouchOf(executorPath, record)).toBeNull();
+    for (const method of ["create", "set", "delete"] as const) {
+      await live.transaction(async (tx) => {
+        if (method === "delete") tx.delete(executorPath);
+        else tx[method](executorPath, record);
+      });
+      await live.flushLive();
+    }
+    let head = await readStudioLiveHead(db, address);
+    expect(head.events).toEqual([]);
+    await live.transaction(async (tx) => {
+      tx.create(`${production}/stageCalls/shot-plan/records/${callId}`, { id: callId });
+      tx.set(`${production}/stageCalls/shot-plan`, { callIds: [callId] });
+      tx.create(executorPath, record);
+    });
+    await live.flushLive();
+    head = await readStudioLiveHead(db, address);
+    expect(studioLiveRead(head, 0, seeing("shot-plan")).events).toEqual([{ seq: 1, at: AT, stages: ["shot-plan"], kinds: ["call"] }]);
+    expect(studioLiveRead(head, 0, seeing("storyboard")).events).toEqual([]);
+    expect(studioLiveRead(head, 0, "all").events).toEqual([{ seq: 1, at: AT, stages: ["shot-plan"], kinds: ["call"] }]);
+  });
+
   test("C-D: decision-price creates, replacements and deletions invalidate only the named stage without record data", async () => {
     const db = new MemoryStateDatabase();
     const live = withStudioLiveFeed(db, { clock });

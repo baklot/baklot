@@ -1,4 +1,6 @@
 import { randomBytes } from "node:crypto";
+import { z } from "zod";
+import { studioAgentExecutorChoiceSchema } from "../../../../core/src/studio/agent-executor.ts";
 import { newStudioCallBudget, readStudioCallBudget, studioCallBudgetId, studioShotInstrumentStep } from "./call-budget.ts";
 import type { StudioCallCeiling } from "./starts.ts";
 import type { StudioPricedItem } from "./ceiling-types.ts";
@@ -40,7 +42,7 @@ import { isStudioProductionArchived } from "./production-listing.ts";
 import { prepareStudioActJournal, type StudioActToken } from "./act-journal-store.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, studioResumeShotAcceptanceMatches, StudioWorkStopped, type StudioResumeShotAcceptance } from "./resume-hold.ts";
 import { readAgentWork, readStageAgentState } from "./agent-records.ts";
-import { readAgentExecutor } from "./agent-executor.ts";
+import { readAgentExecutor, type AgentExecutorChoice } from "./agent-executor.ts";
 import { readStudioActJournal } from "./act-journal-store.ts";
 import { readStudioShotAcceptance, studioShotAcceptanceDigest, studioShotAcceptancePath, studioShotAcceptedStudySubset, studioShotAcceptedWorkIdentity, type StudioGateInstrumentSlot, type StudioShotAcceptance } from "./shot-acceptance.ts";
 import { loadStudioCheckCalls, studioAuthorityDecides, studioCheckArming, studioCheckStanding, studioInstrumentCost, studioJudgeMatches, studioSubjectMedia } from "./control-standing.ts";
@@ -853,12 +855,15 @@ async function prepareStageCallWrites(tx: StateTransaction, address: StudioAddre
  if (input.requireExistingBudget === true && existingBudget === null) throw new StateConflict("the accepted pre-call budget is unavailable");
  if (existingBudget !== null && (input.reuseBudget !== true || existingBudget.ceilingMicros !== proposedBudget!.value.ceilingMicros || studioDigest(existingBudget.items ?? []) !== studioDigest(proposedBudget!.value.items ?? []))) throw new StateConflict("the accepted call budget changed");
  const budget = existingBudget === null ? proposedBudget : null;
+ const callExecutor = !imported && call.stageId === "shot-plan"
+  ? await prepareStudioCallExecutor(tx, address, call.id, call.stageId) : null;
  return {
   continuation,
-  documents: [nextHead, call, ...(journal?.mutationDocuments() ?? []), ...(request?.documents ?? []), ...(budget === null ? [] : [budget.value])],
+  documents: [nextHead, call, ...(journal?.mutationDocuments() ?? []), ...(request?.documents ?? []), ...(budget === null ? [] : [budget.value]), ...(callExecutor === null ? [] : [callExecutor.value])],
   write() {
    tx.create(studioStageCallPath(address, call.stageId, call.id), call);
    if (budget !== null) tx.create(budget.path, budget.value);
+   callExecutor?.write(tx);
    tx.set(studioStageCallsHeadPath(address, call.stageId), nextHead);
    journal?.write();
    request?.write(tx);
@@ -959,6 +964,88 @@ async function recordCall(rt: StudioRuntime, address: StudioAddress, input: Stag
    }
    catch (error) { studioDecisionConsentError(error); }
  });
+}
+
+export const STUDIO_CALL_EXECUTOR_FORMAT = "studio-call-executor-v1";
+const studioCallExecutorSchema = z.object({
+ format: z.literal(STUDIO_CALL_EXECUTOR_FORMAT),
+ productionId: z.string().min(1),
+ callId: z.string().regex(/^call_[A-Za-z0-9_-]{1,123}$/),
+ stageId: creativeStationSchema,
+ executor: z.object({
+  choice: studioAgentExecutorChoiceSchema,
+  revision: z.number().int().nonnegative().safe(),
+ }).strict(),
+}).strict();
+export type StudioCallExecutorRecord = z.infer<typeof studioCallExecutorSchema>;
+
+export function studioCallExecutorPath(address: StudioAddress, callId: string): string {
+ if (!/^call_[A-Za-z0-9_-]{1,123}$/.test(callId)) throw new StateConflict("invalid call executor identity");
+ return `${hostedProductionPath(address.accountId, address.productionId)}/callExecutors/${callId}`;
+}
+
+export async function readStudioCallExecutor(
+ reader: Pick<StateTransaction, "get">,
+ address: StudioAddress,
+ callId: string,
+ expectedStageId?: StageId,
+): Promise<StudioCallExecutorRecord | null> {
+ const value = await reader.get<unknown>(studioCallExecutorPath(address, callId));
+ if (value === null) return null;
+ const parsed = studioCallExecutorSchema.safeParse(value);
+ if (!parsed.success || parsed.data.productionId !== address.productionId || parsed.data.callId !== callId
+  || (expectedStageId !== undefined && parsed.data.stageId !== expectedStageId)) {
+  throw new StateConflict("invalid call executor record");
+ }
+ return parsed.data;
+}
+
+export async function prepareStudioCallExecutor(
+ tx: StateTransaction,
+ address: StudioAddress,
+ callId: string,
+ stageId: StageId,
+): Promise<{ readonly path: string; readonly value: StudioCallExecutorRecord; write(target?: StateTransaction): void }> {
+ const path = studioCallExecutorPath(address, callId);
+ if (await tx.get<unknown>(path) !== null) throw new StateConflict("call executor record already exists");
+ const executor = await readAgentExecutor(tx, address.accountId);
+ const value = studioCallExecutorSchema.parse({
+  format: STUDIO_CALL_EXECUTOR_FORMAT,
+  productionId: address.productionId,
+  callId,
+  stageId,
+  executor,
+ });
+ return {
+  path,
+  value,
+  write(target = tx) {
+   target.create(path, value);
+  },
+ };
+}
+
+/** A legacy sketch can have its own confirmed price without authorizing any executor-dependent follow-on. */
+export async function studioShotCallExecutorMatches(
+ reader: Pick<StateTransaction, "get">,
+ address: StudioAddress,
+ callId: string,
+ purpose: "follow-on" | "study",
+ current?: AgentExecutorChoice,
+): Promise<boolean> {
+ const [recorded, accepted] = await Promise.all([
+  readStudioCallExecutor(reader, address, callId, "shot-plan"),
+  readStudioShotAcceptanceForCall(reader, address, callId),
+ ]);
+ if (accepted !== null && (accepted.slots === undefined || accepted.executor === undefined)
+  && (purpose === "follow-on" || recorded !== null)) return false;
+ const priced = recorded?.executor ?? accepted?.executor;
+ if (priced === undefined) return true;
+ if (accepted?.executor !== undefined && (priced.choice !== accepted.executor.choice || priced.revision !== accepted.executor.revision)) {
+  throw new StateConflict("shot call executor disagrees with acceptance");
+ }
+ const selected = current ?? await readAgentExecutor(reader, address.accountId);
+ return selected.choice === priced.choice && selected.revision === priced.revision;
 }
 
 /** The reverse index is created with the call, never with the pending candidate. */
