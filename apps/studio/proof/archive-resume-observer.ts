@@ -64,7 +64,7 @@ export class ArchiveResumeObserver extends MemoryStateDatabase {
   override async transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {
     const writes: ObservedWrite[] = [];
     const result = await super.transaction((tx) => body({
-      get: <V>(path: string) => tx.get<V>(path),
+      ...tx,
       create: <V>(path: string, value: V) => { writes.push({ kind: "create", path, value: structuredClone(value) }); tx.create(path, value); },
       set: <V>(path: string, value: V) => { writes.push({ kind: "set", path, value: structuredClone(value) }); tx.set(path, value); },
       delete: (path: string) => { writes.push({ kind: "delete", path }); tx.delete(path); },

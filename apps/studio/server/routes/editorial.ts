@@ -1,14 +1,18 @@
 import { creativeStationSchema } from "../../../../packages/core/src/studio/common.ts";
+import type { StateDatabase, StateTransaction } from "../../../../packages/pipeline/src/hosted/production-state.ts";
+import { studioRecordingsThrough } from "../../../../packages/pipeline/src/hosted/studio/audio/recording-gate.ts";
 import { studioAccessOf, StudioAccessRefused, type StudioAccess } from "../../../../packages/pipeline/src/hosted/studio/access.ts";
 import { studioDigest, type StudioRuntime } from "../../../../packages/pipeline/src/hosted/studio/contract.ts";
 import { advanceEditorial } from "../../../../packages/pipeline/src/hosted/studio/editorial/advance.ts";
+import { isStudioCutRecheckStage, recheckStudioCut, StudioCutRecheckRefused } from "../../../../packages/pipeline/src/hosted/studio/editorial/cut-recheck.ts";
 import { readEditorialRender } from "../../../../packages/pipeline/src/hosted/studio/editorial/renders.ts";
 import { assertStudioWorkActive } from "../../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
-import type { StageId } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
+import { StudioStageCallRefused, type StageId } from "../../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { readStudioStageCallView, type StudioStageViewOptions } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
 import { STUDIO_GATE_RELEASE } from "../../../../packages/pipeline/src/hosted/studio/release-data.ts";
 import { readScopedStudioFrame, readScopedStudioStageView, scopedStudioTimelineOptions } from "../../../../packages/pipeline/src/hosted/studio/scope.ts";
 import { HttpError, type StudioContext, type StudioRouteModule } from "../http.ts";
+import { studioOwnerActOptions } from "../limits.ts";
 import { listAgentGrants } from "../oauth.ts";
 import { hasStudioPasskey } from "../passkeys.ts";
 import { requireBrowserSession, requireSignedInWrite } from "../session.ts";
@@ -71,13 +75,55 @@ function viewDigestOf(body: Record<string, unknown>): string {
   return digest;
 }
 
+/**
+ * Pricing a stage can put an unconfirmed make back on hold. A recheck must see that same price
+ * without changing the queue. Shadow only the rehold writes, never reads: the stage's own
+ * retry and freshness checks must still see concurrent changes.
+ */
+function recheckProjection(rt: StudioRuntime): StudioRuntime {
+  const changes = new Map<string, unknown>();
+  const unexpected = (): never => { throw new Error("unexpected write while reading a cut recheck"); };
+  const db = studioRecordingsThrough<StateDatabase>({
+    get: <T>(path: string) => changes.has(path) ? Promise.resolve(changes.get(path) as T) : rt.db.get<T>(path),
+    listActions: rt.db.listActions.bind(rt.db),
+    async transaction<T>(body: (tx: StateTransaction) => Promise<T>) {
+      const { result, writes } = await rt.db.transaction(async (tx) => {
+        const writes = new Map<string, unknown>();
+        const assertReading = () => { if (writes.size) throw new Error("Firestore transactions require all reads before writes"); };
+        const result = await body({
+          get: <V>(path: string) => {
+            assertReading();
+            return changes.has(path) ? Promise.resolve(changes.get(path) as V) : tx.get<V>(path);
+          },
+          ...(tx.queryOutstandingActions ? {
+            queryOutstandingActions(accountKey, productionId) {
+              assertReading();
+              return tx.queryOutstandingActions!(accountKey, productionId);
+            },
+          } : {}),
+          set(path, value) {
+            if (!/\/(?:agentWork\/[^/]+|agentWorkIndex\/current|agentWorkOpen\/current)$/.test(path)) unexpected();
+            writes.set(path, value);
+          },
+          create: unexpected, delete: unexpected,
+        });
+        return { result, writes };
+      });
+      for (const [path, value] of writes) changes.set(path, value);
+      return result;
+    },
+  }, rt.db);
+  return { ...rt, db };
+}
+
 /** The stage view, read between two reads of its fence. A view that moved while it was read is refused. */
-async function fencedView(rt: StudioRuntime, access: StudioAccess, stageId: StageId, options: StudioStageViewOptions) {
+async function fencedView(runtime: () => StudioRuntime, access: StudioAccess, stageId: StageId, options: StudioStageViewOptions) {
   const owner = { kind: "person" as const, accountId: access.address.accountId };
+  const rt = runtime();
   const scoped = scopedStudioTimelineOptions(rt, access, options);
   const before = await readStudioStageCallView(rt, access.address, owner, stageId, scoped);
-  const view = await readScopedStudioStageView(rt, access, stageId, scoped, (accountId) => listAgentGrants({ db: rt.db }, accountId));
-  const after = await readStudioStageCallView(rt, access.address, owner, stageId, scoped);
+  const view = await readScopedStudioStageView(runtime(), access, stageId, scoped, (accountId) => listAgentGrants({ db: rt.db }, accountId));
+  const after = await readStudioStageCallView(runtime(), access.address, owner, stageId, scoped);
   if (studioDigest(before.fence) !== studioDigest(after.fence) || before.viewDigest !== after.viewDigest) throw new HttpError(409, "view_changed");
   return view;
 }
@@ -85,6 +131,41 @@ async function fencedView(rt: StudioRuntime, access: StudioAccess, stageId: Stag
 /** The editorial render routes. The server mounts them with the runtime the stage routes use. */
 export function editorialRoutes(rt: StudioRuntime): StudioRouteModule {
   const routes: StudioRouteModule = [
+    {
+      method: "POST", path: "/api/studio/productions/:id/stages/:stageId/recheck-cut",
+      handle: async (ctx) => {
+        const session = await requireSignedInWrite(ctx, { members: true });
+        if (session.standing !== "owner") throw new HttpError(404, "not_found");
+        const stageId = editorialStageOf(ctx);
+        if (!isStudioCutRecheckStage(stageId)) throw new HttpError(404, "not_found");
+        await guarded(async () => {
+          const access = await accessOf(rt, ctx, session.accountId);
+          if (access.viewer.kind !== "owner") throw new HttpError(404, "not_found");
+          const body = bodyOf(ctx, ["viewDigest", "recheckDigest"]);
+          const viewDigest = viewDigestOf(body);
+          const recheckDigest = body["recheckDigest"];
+          if (typeof recheckDigest !== "string" || recheckDigest.length < 1 || recheckDigest.length > DIGEST_MAX_LENGTH) throw new HttpError(400, "invalid_body");
+          const epoch = (await assertStudioWorkActive(rt.db, access.address)).epoch;
+          if (epoch === null) { ctx.json(409, { error: "not_offered", reason: "not_resumed" }); return; }
+          try {
+            const view = await fencedView(() => recheckProjection(rt), access, stageId, await optionsOf(rt, access, ctx));
+            if (view.viewDigest !== viewDigest) throw new HttpError(409, "view_changed");
+            const checkOwner = (await studioOwnerActOptions(ctx.deps, session)).ownerFence;
+            if (checkOwner === undefined) throw new Error("the owner fence is missing");
+            const person = { kind: "person" as const, accountId: session.accountId };
+            const result = await recheckStudioCut(rt, access.address, {
+              stageId, expectedEpoch: epoch, recheckDigest, ownerFence: (tx) => checkOwner(tx, session.accountId, person),
+            });
+            ctx.json(200, { productionId: access.address.productionId, stageId, ...result });
+          } catch (error) {
+            if (error instanceof StudioStageCallRefused && error.code === "view_changed") throw new HttpError(409, "view_changed");
+            if (!(error instanceof StudioCutRecheckRefused)) throw error;
+            if (error.code === "not_found") throw new HttpError(404, "not_found");
+            ctx.json(409, { error: error.code, ...(error.reason === undefined ? {} : { reason: error.reason }) });
+          }
+        });
+      },
+    },
     {
       method: "POST", path: "/api/studio/productions/:id/stages/:stageId/render",
       handle: async (ctx) => {
@@ -96,7 +177,7 @@ export function editorialRoutes(rt: StudioRuntime): StudioRouteModule {
           const body = bodyOf(ctx, ["viewDigest", "retryFailed"]);
           const digest = viewDigestOf(body);
           if (body["retryFailed"] !== undefined && typeof body["retryFailed"] !== "boolean") throw new HttpError(400, "invalid_body");
-          const view = await fencedView(rt, access, stageId, await optionsOf(rt, access, ctx));
+          const view = await fencedView(() => rt, access, stageId, await optionsOf(rt, access, ctx));
           if (view.viewDigest !== digest) throw new HttpError(409, "view_changed");
           if (access.viewer.kind === "member" && view.made.kind !== "player") throw new HttpError(404, "not_found");
           const requested = await advanceEditorial(rt, access.address, { stageId, expectedEpoch: epoch, retryFailed: body["retryFailed"] === true });

@@ -12,6 +12,7 @@ import type { StudioAgentsView, StudioProposalPageView } from "../../../packages
 import type { StudioCommissionCreateBody, StudioNewProductionChoices } from "./commission-contract.ts";
 import type { StudioChangeQuoteResult, StudioChangeRequestView, StudioChangeSendResult } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
 import type { StageId, StudioNoteAnchor, StudioProductionFrameView as StudioOwnerFrameView, StudioSpendView, StudioStageView as StudioOwnerStageView } from "../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import type { StudioCutRecheckAnswer, StudioCutRecheckBody, StudioCutRecheckOffer, StudioCutRecheckStage } from "../../../packages/pipeline/src/hosted/studio/editorial/cut-recheck.ts";
 import type { StudioShotFilter, StudioShotsView, StudioShotView } from "../../../packages/pipeline/src/hosted/studio/shot-phases.ts";
 import type { StudioToolsView, StudioToolView, StudioTechniqueView } from "../../../packages/pipeline/src/hosted/studio/tool-views.ts";
 import type { StudioArchivedItem, StudioArchivedView } from "../../../packages/pipeline/src/hosted/studio/production-archive.ts";
@@ -44,7 +45,13 @@ export type { StudioHistoryView, StudioInvitedRole, StudioNotesCallsView };
  */
 export type StudioHomeView = StudioScopedHomeView & { readonly grouping?: StudioHomeGroups };
 export type StudioProductionFrameView = StudioOwnerFrameView | StudioMemberFrameView;
-export type StudioStageView = StudioOwnerStageView | StudioMemberStageView;
+/**
+ * The owner's Continuity and Cut review may also carry `recheck`: Check the cut again, offered, or held while other work on the
+ * production runs (editorial/cut-recheck.ts). A member's view never carries it.
+ */
+export type StudioStageView = (StudioOwnerStageView & { readonly recheck?: StudioCutRecheckOffer }) | StudioMemberStageView;
+/** Check the cut again's offer and the stages it is made on, as the server's types. */
+export type { StudioCutRecheckOffer, StudioCutRecheckStage };
 
 /** The change request answers, as the server's types: a quote or a hold, the quote screen's view, and what Send answers. */
 export type { StudioChangeQuoteResult, StudioChangeRequestView, StudioChangeSendResult } from "../../../packages/pipeline/src/hosted/studio/change-quote.ts";
@@ -239,6 +246,9 @@ export const api = {
   /** The page's fallback for an editorial render (L-EDIT 5.7): asks for the renders the stage shows and lacks, a failed one again. */
   requestRender: (productionId: string, stageId: string, input: { readonly viewDigest: string; readonly retryFailed?: boolean }) =>
     postJson<{ readonly renderIds: readonly string[]; readonly started: boolean }>(withZone(`${stagePath(productionId, stageId)}/render`), input, sessionToken),
+  /** Check the cut again (owner only): the view digest the page was drawn from and the digest of the offer it showed, so a moved offer is refused. */
+  recheckCut: (productionId: string, stageId: StudioCutRecheckStage, body: StudioCutRecheckBody) =>
+    postJson<StudioCutRecheckAnswer>(withZone(`${stagePath(productionId, stageId)}/recheck-cut`), body, sessionToken),
   /** Where one editorial render stands, read while the page waits on it. */
   render: (productionId: string, renderId: string) =>
     getJson<{ readonly state: "queued" | "running" | "finished" | "failed" }>(`${productionPath(productionId)}/renders/${encodeURIComponent(renderId)}`),

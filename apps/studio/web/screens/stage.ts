@@ -7,7 +7,7 @@ import { candidateOf, candidateSection } from "../stage/candidate.ts";
 import { changeWork } from "../stage/change.ts";
 import { genericBlock } from "../stage/blocks.ts";
 import { detailsPanel } from "../stage/details.ts";
-import { stageEvidence } from "../stage/evidence.ts";
+import { cutRecheck, stageEvidence } from "../stage/evidence.ts";
 import { linkedLine, stageHead } from "../stage/head.ts";
 import { guestConsent } from "../stage/guest-consent.ts";
 import { type ComposerState, stageNotes } from "../stage/notes.ts";
@@ -75,6 +75,32 @@ function madeSection(view: StudioStageView, session: SessionView, actions: Stage
   // An imported production has no stage module: every stage of it is drawn with the generic blocks and its records.
   const content = changeWork(view, session, actions, head, ("imported" in view && view.imported === true ? genericStage : STUDIO_CLIENT_STAGE_MODULES[view.stage.id]).made({ view, session, actions }));
   return h("section", { class: "stage-made", "aria-labelledby": "made-h" }, content, made.kind === "player" ? made.blocks.map(genericBlock) : null);
+}
+
+/** What the head says is out of date while the owner has Check the cut again. The block under How it was checked says the rest. */
+const CHECK_OUT_OF_DATE = "The check on this cut is out of date.";
+/** The head's next step in place of a call that only repeated that it is out of date and pointed on to another stage. */
+const CHECK_THE_CUT_NEXT = "Choose Check the cut again under How it was checked.";
+const CHECK_THE_CUT_BUSY = "Wait for the current work to finish.";
+
+/**
+ * The head while the owner has Check the cut again (stage/evidence.ts `cutRecheck`), offered or waiting on other work. The
+ * engine's line for a check whose binding moved says the call is made again, and nothing makes it again for a production the
+ * owner resumed; the status says what is out of date instead. A call that only repeated that line, with no control of its
+ * own beyond a link on to another stage, names Check the cut again as the next step and drops the link. A call with its own
+ * words, such as the stage it starts after, keeps them and its link. Every other view reaches the head as the server sent it.
+ */
+function recheckHead(view: StudioStageView): StudioStageView {
+  if (view.viewer.kind !== "owner" || !("recheck" in view) || view.recheck === undefined) return view;
+  const { status, call } = view;
+  if (status.stamp !== "stale" || status.engine?.reason !== "binding_moved") return view;
+  const onward = call.kind === "waiting" && call.line === status.line && call.invite === null
+    && call.retry !== true && call.confirmMake !== true && call.renderRetry !== true;
+  return {
+    ...view,
+    status: { ...status, line: CHECK_OUT_OF_DATE, links: [] },
+    call: onward ? { ...call, line: view.recheck.state === "busy" ? CHECK_THE_CUT_BUSY : CHECK_THE_CUT_NEXT, links: [], target: null } : call,
+  };
 }
 
 /**
@@ -149,7 +175,7 @@ export function stageScreen(view: StudioStageView, session: SessionView, actions
   // Sharing posts the state the page shows, so a stage that changed since it was read is refused, not shared.
   const share = shareOffer(view, () => api.shareStage(session.csrfToken, view.productionId, { stageId: view.stage.id, viewDigest: view.viewDigest }), (path) => actions.go(path));
   const consent = view.stage.id === "people" && view.viewer.kind === "owner" ? guestConsent(view.productionId, session.csrfToken) : null;
-  const canvas = h("div", { class: view.made.kind === "player" ? "canvas has-player" : "canvas" }, inheritedLines(view), proposal?.element ?? null, madeSection(view, session, actions, proposal !== null), consent, share, notesNode, stageEvidence(view));
+  const canvas = h("div", { class: view.made.kind === "player" ? "canvas has-player" : "canvas" }, inheritedLines(view), proposal?.element ?? null, madeSection(view, session, actions, proposal !== null), consent, share, notesNode, stageEvidence(view, null, null, cutRecheck(view, actions)));
   drawNotes();
   attachRegionPickers(canvas, (pending) => showComposer(null, pending), () => {
     if (composer.pending === null) return;
@@ -163,7 +189,7 @@ export function stageScreen(view: StudioStageView, session: SessionView, actions
   return h(
     "div",
     { class: "stage-page", "data-screen": "stage", "data-stage": view.stage.id },
-    stageHead(view, actions, { openComposer }, toggle),
+    stageHead(recheckHead(view), actions, { openComposer }, toggle),
     workgrid,
     h("div", { class: "mobile-tabs glass-rail is-bar", role: "group", "aria-label": "Show" }, stageTab, detailsTab),
   );

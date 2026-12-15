@@ -122,6 +122,10 @@ export function terminalAnswer(route: AbortSignal, said: (error: unknown) => str
  *
  * What it answers: `settled` when the page is as current as the server (nothing changed, or it was drawn again), `held` when a change is
  * waiting on the person, and `failed` when a read failed, so that the caller keeps the page's notice and reads again.
+ *
+ * The owner's Check the cut again is outside the view digest: an offer that went busy, came back with a new digest, appeared or was taken
+ * away changes the page with the digest unchanged, so it is compared on its own. Over typed words such a change is held as a change to the
+ * page, not as a new version of the stage, since what the words were written against has not moved.
  */
 export async function checkPage(page: LivePage, frameJson: string, ui: PageCheckUi, viewNamed: boolean): Promise<"settled" | "held" | "failed"> {
   if (page.signal.aborted) return "settled";
@@ -129,7 +133,8 @@ export async function checkPage(page: LivePage, frameJson: string, ui: PageCheck
     const [frame, view] = await Promise.all([page.readFrame(), viewNamed ? page.readView() : Promise.resolve(null)]);
     if (page.signal.aborted) return "settled";
     const viewChanged = view !== null && view.viewDigest !== page.view.viewDigest;
-    if (!viewChanged && JSON.stringify(frame) === frameJson) return "settled";
+    const offerChanged = view !== null && offerKey(view) !== offerKey(page.view);
+    if (!viewChanged && !offerChanged && JSON.stringify(frame) === frameJson) return "settled";
     if (ui.typedWords()) {
       if (viewChanged) ui.newVersion(view.version);
       else ui.deferred?.();
@@ -162,6 +167,12 @@ export async function checkPage(page: LivePage, frameJson: string, ui: PageCheck
     // A read that failed says nothing about the page, but the event that asked for it is used up: the caller reads again.
     return "failed";
   }
+}
+
+/** The owner's Check the cut again as the live check compares it, its state and digest, or null when the view carries none. */
+function offerKey(view: StudioStageView): string | null {
+  const recheck = "recheck" in view ? view.recheck : undefined;
+  return recheck === undefined ? null : `${recheck.state}:${recheck.digest}`;
 }
 
 /**
