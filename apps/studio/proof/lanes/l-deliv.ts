@@ -44,6 +44,18 @@ import { addVirtualPasskey, inviteAndSignIn } from "../review-helpers.ts";
 import { assertPasskey, openBrowserSession, type BrowserSession } from "../browser.ts";
 import { requireLoopbackOnly } from "../loopback.ts";
 import { stageJson } from "../stages.ts";
+import { MemoryStateDatabase } from "../../../../packages/pipeline/src/hosted/memory-state.ts";
+import { MemoryGcsStorageDriver } from "../../../../packages/core/src/gcs-driver.ts";
+import { readOnlyStudioDatabase, runStudioRecoveryDrill } from "../../../../packages/pipeline/src/hosted/studio/delivery/drill.ts";
+import { studioStoredBytesOf, studioStoredObjectPath } from "../../../../packages/pipeline/src/hosted/studio/delivery/stored-bytes.ts";
+import type { DeliveryLink } from "../../../../packages/core/src/studio/delivery-link.ts";
+import { validateAuditExport } from "../../../../packages/core/src/studio/audit-export.ts";
+import { verifyTimelineArchive } from "../../../../packages/assembly/src/otio/archive.ts";
+import { localStudioMediaStorage } from "../../server/media-runtime.ts";
+import { validateCurrentDeliveryManifest } from "../../../../packages/core/src/studio/documents/delivery-manifest.ts";
+import { mintStudioDeliveryLink, openStudioDeliveryLink, StudioDeliveryRefused, studioDeliveryLinkRecordPath } from "../../../../packages/pipeline/src/hosted/studio/delivery/links.ts";
+import { readStudioStageView, STUDIO_DELIVERY_MEMBER_WHY, STUDIO_DELIVERY_NO_SIGNER_WHY } from "../../../../packages/pipeline/src/hosted/studio/stage-view.ts";
+import { listAgentGrants } from "../../server/oauth.ts";
 
 export const name = "l-deliv";
 const EMAIL = "delivery-owner@baklot.test";
@@ -53,6 +65,19 @@ const WAIT_MS = 180_000;
 
 function requireThat(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
+}
+
+function isError(body: unknown, code: string): boolean {
+  return typeof body === "object" && body !== null && "error" in body && body.error === code;
+}
+
+async function refuses(code: string, action: () => Promise<unknown>): Promise<boolean> {
+  try { await action(); return false; }
+  catch (error) { return error instanceof StudioDeliveryRefused && error.code === code; }
+}
+
+function deliveryPost(page: Page, resource: "links" | "exports") {
+  return page.waitForResponse((response) => new URL(response.url()).pathname === `${root}/delivery/${resource}` && response.request().method() === "POST");
 }
 
 async function post(page: Page, path: string, body: unknown): Promise<{ status: number; body: unknown }> {
@@ -258,6 +283,17 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       await screener.session.close();
     }
 
+    // No release means no link, both on the real screen and at its API.
+    const beforeDestinations = await stageJson<StudioStageView>(page, `${root}/stages/destinations?tz=UTC`);
+    await page.goto(`${local.origin}/studio/${ADDRESS.productionId}/destinations`, { waitUntil: "load" });
+    await page.waitForFunction(() => document.querySelector("main")?.dataset.ready === "true");
+    requireThat((await page.locator(".delivery-area").innerText()).includes("Nothing is released yet. Links can be made once Release is accepted.")
+      && await page.locator('[data-action="get-link"], .delivery-links').count() === 0, "unreleased Destinations offered a link or omitted the release sentence");
+    const beforeLinkDocuments = productionDocuments(db, ADDRESS.productionId);
+    const prematureLink = await post(page, `${root}/delivery/links`, { stageId: "destinations", viewDigest: beforeDestinations.viewDigest, file: "master:16x9", tz: "UTC" });
+    requireThat(prematureLink.status === 409 && isError(prematureLink.body, "not_released")
+      && productionDocuments(db, ADDRESS.productionId) === beforeLinkDocuments, `unreleased link was not refused without a write: ${JSON.stringify(prematureLink)}`);
+    lines.push("link refused before release: not_released; no production documents changed");
     // Early refusal: Release before the handoff is packed.
     const releaseBefore = await stageJson<StudioStageView>(page, `${root}/stages/release`);
     const before = await post(page, `${root}/stages/release/calls/prepare`, { viewDigest: releaseBefore.viewDigest, call: "accept", tz: "UTC" });
@@ -422,14 +458,93 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       `the audit export did not find the released files: ${JSON.stringify(exported)}`);
     const rebuilt = await buildStudioAuditExport(world.db, ADDRESS, { release: world.release });
     requireThat(rebuilt.digest === exported.digest, `a second build of the same state is another file: ${rebuilt.digest} against ${exported.digest}`);
-    lines.push("audit export 1 made for the release: no file differs from its digest and every released file is stored; same state, same digest");
+    requireThat(exported.check.missing.length > 0, "the fixture's never-stored media unexpectedly disappeared from the missing list");
+    lines.push(`audit export 1: ${exported.check.missing.length} missing files, no mismatches; released files are stored and rebuild digest matches`);
+
+    // A restored copy is read-only, including the imported production. Missing fixture media must remain missing.
+    const media = local.deps.media;
+    requireThat(media, "local media is unavailable");
+    const storage = localStudioMediaStorage(media);
+    requireThat(storage?.driver instanceof MemoryGcsStorageDriver, "local media has no in-memory bucket");
+    const documents = db.exportDocuments();
+    const restored = MemoryStateDatabase.fromDocuments(documents);
+    const restoredBefore = JSON.stringify([...restored.exportDocuments()]);
+    const accounts = [...documents.keys()].filter((path) => /^studioAccounts\/[^/]+$/.test(path)).map((path) => path.split("/")[1]!).sort();
+    const drillLines: string[] = [];
+    const drill = await runStudioRecoveryDrill({
+      db: readOnlyStudioDatabase(restored),
+      bytes: studioStoredBytesOf(storage.driver, storage.bucket),
+      accounts: async (after, limit) => accounts.filter((id) => after === null || id > after).slice(0, limit),
+      release: world.release, timeZone: "UTC", print: (line) => drillLines.push(line),
+    });
+    const missing = exported.check.missing;
+    const listedMissing = missing.length <= 5 ? missing.join(", ") : `${missing.slice(0, 5).join(", ")} and ${missing.length - 5} more`;
+    requireThat(!drill.ok && drill.failed === 1
+      && drillLines.some((line) => line.includes("imported, not exported"))
+      && drillLines.filter((line) => line.includes(": FAILED:")).length === 1
+      && drillLines.includes(`STUDIO DRILL ${ADDRESS.productionId}: FAILED: ${missing.length} stored files are not in the bucket: ${listedMissing}`)
+      && JSON.stringify([...restored.exportDocuments()]) === restoredBefore, `unexpected recovery drill: ${JSON.stringify({ drill, drillLines })}`);
+    const restoredExport = await buildStudioAuditExport(readOnlyStudioDatabase(restored), ADDRESS, { release: world.release });
+    requireThat(restoredExport.digest === exported.digest, `restored export changed: ${restoredExport.digest} != ${exported.digest}`);
+    lines.push(`recovery drill: ${drill.records} records, ${drill.files} files; exactly ${missing.length} fixture files missing, restored export ${restoredExport.digest} unchanged`);
 
     // A link to the 16x9 master: the studio path answers 302 to the stack's own loopback address, and what that serves is the manifest's file.
     const master = linkable.delivery?.files.find((file) => file.key === "master:16x9");
     requireThat(master?.linkable === true, `the 16x9 master is not linkable after the release: ${JSON.stringify(linkable.delivery)}`);
-    const madeLink = await post(page, `${root}/delivery/links`, { stageId: "destinations", viewDigest: linkable.viewDigest, file: "master:16x9" });
-    const linkPath = (madeLink.body as { path?: unknown }).path;
-    requireThat(madeLink.status === 200 && typeof linkPath === "string", `the link was not made: HTTP ${madeLink.status} ${JSON.stringify(madeLink.body)}`);
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"], { origin: local.origin });
+    await page.goto(`${local.origin}/studio/${ADDRESS.productionId}/destinations`, { waitUntil: "load" });
+    await page.waitForFunction(() => document.querySelector("main")?.dataset.ready === "true");
+    const renderedZone = await page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone);
+    const renderedView = await stageJson<StudioStageView>(page, `${root}/stages/destinations?tz=${encodeURIComponent(renderedZone)}`);
+    requireThat(renderedView.delivery?.owner, "Destinations has no owner delivery view");
+    const handoffArtifact = await readStudioArtifact(db, { ...ADDRESS, artifactId: "delivery-manifest" });
+    requireThat(handoffArtifact, "delivery manifest missing");
+    const handoff = validateCurrentDeliveryManifest(handoffArtifact.content);
+    requireThat(handoff.valid, "delivery manifest did not pass the current contract");
+    const captured = new Map<string, { linkId: string; path: string; bytes: Buffer }>();
+    for (const file of renderedView.delivery.files) {
+      requireThat(file.linkable, `released file is not linkable: ${file.key}`);
+      const row = page.locator(`.delivery-files > li[data-file="${file.key}"]`);
+      const responsePromise = deliveryPost(page, "links");
+      await row.locator('[data-action="get-link"]').click();
+      const response = await responsePromise;
+      const answer: unknown = await response.json();
+      requireThat(response.status() === 200 && typeof answer === "object" && answer !== null
+        && JSON.stringify(Object.keys(answer).sort()) === JSON.stringify(["expiresAt", "line", "linkId", "path"])
+        && "linkId" in answer && typeof answer.linkId === "string"
+        && "path" in answer && typeof answer.path === "string"
+        && "expiresAt" in answer && typeof answer.expiresAt === "string"
+        && "line" in answer && typeof answer.line === "string", `unexpected link response for ${file.key}: HTTP ${response.status()}`);
+      const block = row.locator(`.delivery-link[data-link="${answer.linkId}"]`);
+      requireThat((await block.innerText()).includes(answer.line), `${file.key} did not print its server line`);
+      const anchor = block.locator('a[data-action="download"]');
+      requireThat(await anchor.getAttribute("href") === answer.path && await anchor.getAttribute("rel") === "noreferrer"
+        && await anchor.getAttribute("download") === null, `${file.key} did not expose the studio download path`);
+      await block.locator('[data-action="copy-link"]').click();
+      await block.getByText("Copied.", { exact: true }).waitFor();
+      requireThat(await page.evaluate(() => navigator.clipboard.readText()) === `${local.origin}${answer.path}`
+        && (await block.locator('[role="status"]').innerText()) === "Copied.", `${file.key} clipboard did not hold the studio path`);
+      const [download] = await Promise.all([page.waitForEvent("download"), anchor.click()]);
+      const stream = await download.createReadStream();
+      requireThat(stream, `${file.key} produced no download stream`);
+      const chunks: Buffer[] = [];
+      for await (const chunk of stream) chunks.push(Buffer.from(chunk));
+      const bytes = Buffer.concat(chunks);
+      const link = await db.get<DeliveryLink>(studioDeliveryLinkRecordPath(ADDRESS, answer.linkId));
+      requireThat(link && download.suggestedFilename() === link.file.filename && bytes.length === link.file.bytes
+        && `sha256:${createHash("sha256").update(bytes).digest("hex")}` === file.digest, `${file.key} download differs from its recorded file`);
+      if (file.key === "handoff") {
+        const archivePath = await download.path();
+        requireThat(archivePath, "handoff download has no file");
+        const check = await verifyTimelineArchive(archivePath);
+        requireThat(check.valid && check.archiveDigest === file.digest && check.contentDigest === handoff.value.handoff.contentDigest, `handoff verification failed: ${JSON.stringify(check)}`);
+        lines.push(`handoff link downloaded ${download.suggestedFilename()} and verifyTimelineArchive passed`);
+      }
+      captured.set(file.key, { linkId: answer.linkId, path: answer.path, bytes });
+    }
+    const masterLink = captured.get("master:16x9");
+    requireThat(masterLink, "the browser did not make the master link");
+    const linkPath = masterLink.path;
     const opened = await page.request.get(`${local.origin}${linkPath}`, { maxRedirects: 0 });
     const location = opened.headers()["location"];
     requireThat(opened.status() === 302 && location !== undefined && new URL(location).hostname === "127.0.0.1", `the link did not redirect to the loopback signer: HTTP ${opened.status()} ${location}`);
@@ -437,6 +552,166 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
     const downloadedDigest = `sha256:${createHash("sha256").update(downloaded).digest("hex")}`;
     requireThat(master.digest === downloadedDigest, `the link served other bytes than the release names: ${downloadedDigest} against ${master.digest}`);
     lines.push(`link to the 16x9 master downloaded ${downloaded.byteLength} bytes matching ${downloadedDigest}`);
+    const exposed = await page.locator("main").evaluate((element) => `${element.textContent ?? ""}\n${Array.from(element.querySelectorAll("[href], [src]"), (node) => `${node.getAttribute("href") ?? ""} ${node.getAttribute("src") ?? ""}`).join("\n")}`);
+    const signerAddress = new URL(location);
+    requireThat(!exposed.includes(signerAddress.origin) && !exposed.includes(signerAddress.pathname)
+      && !/X-Goog|generation=/.test(exposed), "a signer address or token appeared in Destinations");
+
+    const stopTarget = [...captured.entries()].find(([key]) => key === "handoff");
+    requireThat(stopTarget, "no second link is available for the stop proof");
+    const [stopKey, stopLink] = stopTarget;
+    await page.locator(`.delivery-link[data-link="${stopLink.linkId}"] [data-action="stop-link"]`).click();
+    const stoppedItem = page.locator(`.delivery-links > li[data-link="${stopLink.linkId}"][data-link-state="stopped"]`);
+    await stoppedItem.waitFor();
+    requireThat(await stoppedItem.getAttribute("data-link-state") === "stopped" && (await stoppedItem.innerText()).includes("You stopped it at "), `stopped ${stopKey} was not shown in the list`);
+    const stoppedRecord = await db.get<DeliveryLink>(studioDeliveryLinkRecordPath(ADDRESS, stopLink.linkId));
+    const stopAgain = await post(page, `${root}/delivery/links/${stopLink.linkId}/stop`, {});
+    requireThat(stoppedRecord?.revoked && typeof stopAgain.body === "object" && stopAgain.body !== null
+      && "stoppedAt" in stopAgain.body && stopAgain.body.stoppedAt === stoppedRecord.revoked.at, "stop was not idempotent");
+    const beforeOpenStopped = productionDocuments(db, ADDRESS.productionId);
+    const stoppedPage = await page.request.get(`${local.origin}${stopLink.path}`, { headers: { accept: "text/html" }, maxRedirects: 0 });
+    const stoppedHtml = await stoppedPage.text();
+    requireThat(stoppedPage.status() === 410 && stoppedHtml.includes("This link has stopped working. Make a new one.")
+      && stoppedHtml.includes(`/studio/${ADDRESS.productionId}/destinations`)
+      && productionDocuments(db, ADDRESS.productionId) === beforeOpenStopped, "stopped link did not return its read-only 410 page");
+    lines.push("stopped link answers 410 link_stopped; stop is idempotent and opening writes nothing");
+
+    // The no-signer case uses the same in-process world, never a second server.
+    const unsignedRuntime = { ...runtime, delivery: { ...runtime.delivery!, signer: null } };
+    const unsignedView = await readStudioStageView(unsignedRuntime, ADDRESS, actor, "destinations", { reads: { release: world.release, agentGrants: await listAgentGrants({ db }, ACCOUNT) }, hasPasskey: true, timeZone: "UTC" });
+    requireThat(unsignedView.delivery?.why === STUDIO_DELIVERY_NO_SIGNER_WHY && unsignedView.delivery.files.every((file) => !file.linkable)
+      && await refuses("signer_unavailable", () => mintStudioDeliveryLink(unsignedRuntime, ADDRESS, { person: actor, fileKey: "master:16x9" }))
+      && await refuses("signer_unavailable", () => openStudioDeliveryLink(unsignedRuntime, ADDRESS, { linkId: masterLink.linkId })), "no-signer view or refusal was wrong");
+    lines.push("no signer: all files unlinkable; mint and open refused signer_unavailable");
+
+    // A real invited delegate sees the two server sentences, not owner controls.
+    const member = await inviteAndSignIn({ ...stack, session, local, accountId: ACCOUNT, productionId: ADDRESS.productionId }, "delegate");
+    try {
+      for (const stage of ["destinations", "archive"] as const) {
+        await member.session.page.goto(`${local.origin}/studio/${ADDRESS.productionId}/${stage}`, { waitUntil: "load" });
+        await member.session.page.waitForFunction(() => document.querySelector("main")?.dataset.ready === "true");
+        const area = member.session.page.locator(".delivery-area");
+        requireThat((await area.innerText()).includes(STUDIO_DELIVERY_MEMBER_WHY[stage])
+          && await area.locator("button, a, .delivery-files, .delivery-links").count() === 0, `member ${stage} exposed owner controls`);
+      }
+      const memberPage = member.session.page;
+      const denialRequests = [
+        await post(memberPage, `${root}/delivery/links`, { stageId: "destinations", viewDigest: linkable.viewDigest, file: "master:16x9", tz: "UTC" }),
+        await post(memberPage, `${root}/delivery/links/${masterLink.linkId}/stop`, {}),
+        await post(memberPage, `${root}/delivery/exports`, { viewDigest: linkable.viewDigest, tz: "UTC" }),
+        await get(memberPage, masterLink.path),
+      ];
+      requireThat(denialRequests.every((denied) => denied.status === 403), `member delivery request was not forbidden: ${JSON.stringify(denialRequests)}`);
+      requireLoopbackOnly({ session: member.session, local });
+      lines.push("member: only member sentences, no owner controls; all four delivery requests refused");
+    } finally {
+      await member.session.close();
+    }
+
+    // Archive export 1 records the real missing fixture files rather than a false all-clear.
+    await page.goto(`${local.origin}/studio/${ADDRESS.productionId}/archive`, { waitUntil: "load" });
+    await page.waitForFunction(() => document.querySelector("main")?.dataset.ready === "true");
+    const archiveView = await stageJson<StudioStageView>(page, `${root}/stages/archive?tz=${encodeURIComponent(renderedZone)}`);
+    const archiveOne = archiveView.delivery?.archive?.exports.find((entry) => entry.number === 1);
+    requireThat(archiveOne && archiveView.status.word === "Failed", `missing fixture files did not fail Archive: ${JSON.stringify(archiveView.status)}`);
+    const archiveRow = page.locator('li[data-export="1"]');
+    requireThat((await archiveRow.innerText()).includes(archiveOne.checkLine ?? archiveOne.digestLine), "Archive omitted the server's digest check line");
+    requireThat("blocks" in archiveView.made, "Archive has no ledger blocks");
+    const ledgerBlock = archiveView.made.blocks.find((block) => block.type === "archive");
+    requireThat(ledgerBlock?.type === "archive" && await page.locator(".scrolltable table.ledger tbody tr").count() === ledgerBlock.rows.length, "Archive ledger rows differ from its view");
+
+    const oldArchiveUtc = await stageJson<StudioStageView>(page, `${root}/stages/archive?tz=UTC`);
+    const exportResponse = deliveryPost(page, "exports");
+    await page.locator('[data-action="make-export"]').click();
+    requireThat((await exportResponse).status() === 200, "requesting audit export 2 failed");
+    const exportTwo = await finishedWork(() => readLatestStudioDeliveryWork(db, ADDRESS, "export"), auditExport.workId, "audit export 2");
+    requireThat(exportTwo.outputs?.kind === "export" && exportTwo.outputs.number === 2, "the on-request export was not number 2");
+    const staleExport = await post(page, `${root}/delivery/exports`, { viewDigest: oldArchiveUtc.viewDigest, tz: "UTC" });
+    const staleArchiveLink = await post(page, `${root}/delivery/links`, { stageId: "archive", viewDigest: oldArchiveUtc.viewDigest, file: `export:${auditExport.workId}`, tz: "UTC" });
+    requireThat(staleExport.status === 409 && isError(staleExport.body, "view_changed")
+      && staleArchiveLink.status === 409 && isError(staleArchiveLink.body, "view_changed"), "old Archive digest did not refuse both requests");
+    await page.reload({ waitUntil: "load" });
+    await page.waitForFunction(() => document.querySelector("main")?.dataset.ready === "true");
+    const exportRow = page.locator('li[data-export="2"]');
+    const exportMintResponse = deliveryPost(page, "links");
+    await exportRow.locator('[data-action="get-link"]').click();
+    const exportMint = await exportMintResponse;
+    const exportAnswer: unknown = await exportMint.json();
+    requireThat(exportMint.status() === 200 && typeof exportAnswer === "object" && exportAnswer !== null
+      && "linkId" in exportAnswer && typeof exportAnswer.linkId === "string"
+      && "line" in exportAnswer && typeof exportAnswer.line === "string", `unexpected export link response: HTTP ${exportMint.status()}`);
+    const exportLink = exportRow.locator(`.delivery-link[data-link="${exportAnswer.linkId}"]`);
+    requireThat(await exportLink.locator(".delivery-made").innerText() === exportAnswer.line, "export link did not print its server line");
+    const [exportDownload] = await Promise.all([page.waitForEvent("download"), exportLink.locator('[data-action="download"]').click()]);
+    const exportStream = await exportDownload.createReadStream();
+    requireThat(exportStream, "audit export download has no stream");
+    const exportChunks: Buffer[] = [];
+    for await (const chunk of exportStream) exportChunks.push(Buffer.from(chunk));
+    const exportBytes = Buffer.concat(exportChunks);
+    const exportText = exportBytes.toString("utf8");
+    const exportValue = validateAuditExport(JSON.parse(exportText));
+    requireThat(`sha256:${createHash("sha256").update(exportBytes).digest("hex")}` === exportTwo.outputs.digest
+      && exportValue.valid && [...captured.values()].every((link) => JSON.stringify(exportValue.value.delivery.links).includes(link.linkId))
+      && !/https?:\/\/|X-Goog|generation=/.test(exportText), "export bytes, links, or credential safety did not match");
+    lines.push("audit export 2: browser requested and downloaded a valid export containing the link records; stale Archive requests refused");
+
+    // Corrupt only one object in the lane's bucket, then restore its bytes even if an assertion fails.
+    const sidecar = renderedView.delivery.files.find((file) => /^(captions|transcript|chapters):/.test(file.key));
+    requireThat(sidecar, "the released fixture has no sidecar for the mismatch proof");
+    const sidecarLink = captured.get(sidecar.key);
+    const sidecarPath = studioStoredObjectPath(sidecar.digest);
+    requireThat(sidecarLink && sidecarPath, "sidecar link or object path is missing");
+    const markerPath = `${sidecarPath}.meta.json`;
+    const original = await storage.driver.download(storage.bucket, sidecarPath);
+    const marker = await storage.driver.stat(storage.bucket, markerPath);
+    requireThat(original && original.bytes.length > 0 && original.metadata.contentType && marker, "sidecar object or marker is missing");
+    const file = { digest: sidecar.digest, bytes: original.bytes.length, mediaType: original.metadata.contentType };
+    const corrupt = Uint8Array.from(original.bytes);
+    corrupt[0] = corrupt[0]! ^ 1;
+    const corrupted = await storage.driver.upload(storage.bucket, sidecarPath, corrupt, {
+      contentType: file.mediaType, metadata: original.metadata.metadata, precondition: { ifGenerationMatch: original.metadata.generation },
+    });
+    try {
+      await page.goto(`${local.origin}/studio/${ADDRESS.productionId}/destinations`, { waitUntil: "load" });
+      await page.waitForFunction(() => document.querySelector("main")?.dataset.ready === "true");
+      const sidecarRow = page.locator(`.delivery-files > li[data-file="${sidecar.key}"]`);
+      const refusalResponse = deliveryPost(page, "links");
+      await sidecarRow.locator('[data-action="get-link"]').click();
+      const refusedResponse = await refusalResponse;
+      const refusedBody: unknown = await refusedResponse.json();
+      requireThat(refusedResponse.status() === 409 && isError(refusedBody, "file_unverified")
+        && await sidecarRow.locator('p.call-alert[role="alert"]').innerText() === "That file does not match its digest, so no link was made.", "corrupt sidecar did not show its refusal inline");
+      await page.goto(`${local.origin}/studio/${ADDRESS.productionId}/archive`, { waitUntil: "load" });
+      await page.waitForFunction(() => document.querySelector("main")?.dataset.ready === "true");
+      const makeThird = deliveryPost(page, "exports");
+      await page.locator('[data-action="make-export"]').click();
+      requireThat((await makeThird).status() === 200, "requesting audit export 3 failed");
+      const exportThree = await finishedWork(() => readLatestStudioDeliveryWork(db, ADDRESS, "export"), exportTwo.workId, "audit export 3");
+      requireThat(exportThree.outputs?.kind === "export" && exportThree.outputs.number === 3
+        && exportThree.outputs.check.mismatched.length === 1 && exportThree.outputs.check.mismatched[0] === sidecar.digest
+        && JSON.stringify(exportThree.outputs.check.missing) === JSON.stringify(exported.check.missing), "export 3 did not identify precisely the corrupt sidecar and known missing files");
+      const mismatchView = await stageJson<StudioStageView>(page, `${root}/stages/archive?tz=${encodeURIComponent(renderedZone)}`);
+      const third = mismatchView.delivery?.archive?.exports.find((entry) => entry.number === 3);
+      const ledgerRow = ledgerBlock.rows.find((row) => row.digest === sidecar.digest.replace(/^sha256:/, "").slice(0, 12));
+      const firstFailure = ledgerRow ? `${ledgerRow.record}, version ${ledgerRow.version}` : sidecar.digest.replace(/^sha256:/, "").slice(0, 12);
+      requireThat(third?.checkLine && third.checkLine.split(": ")[1]?.startsWith(firstFailure)
+        && mismatchView.status.word === "Failed", "mismatched export did not name the corrupt file first");
+      await page.reload({ waitUntil: "load" });
+      await page.waitForFunction(() => document.querySelector("main")?.dataset.ready === "true");
+      requireThat((await page.locator('li[data-export="3"]').innerText()).includes(third.checkLine), "export 3 did not show its check line");
+    } finally {
+      // A replacement gets a new timestamp. Only the original fixture marker is stale;
+      // let the immutable store hash the restored bytes and create its own new marker.
+      const replacement = await storage.driver.upload(storage.bucket, sidecarPath, original.bytes, {
+        contentType: file.mediaType, metadata: original.metadata.metadata, precondition: { ifGenerationMatch: corrupted.generation },
+      });
+      requireThat(replacement.generation !== original.metadata.generation, "the sidecar generation did not change");
+      requireThat(await storage.driver.delete(storage.bucket, markerPath, { precondition: { ifGenerationMatch: marker.generation } }), "the fixture marker was not replaced");
+      requireThat(await media.store.staging?.stored(file), "the immutable store rejected the restored sidecar");
+    }
+    const oldSidecar = await get(page, sidecarLink.path);
+    requireThat(oldSidecar.status === 409 && isError(oldSidecar.body, "file_unverified"), "restored sidecar made its old-generation link valid");
+    lines.push("mismatched sidecar: inline refusal and export 3 mismatch; restored bytes leave the old-generation link unverified");
 
     const inspection = world.release.instruments["package-inspection"];
     requireThat(inspection !== undefined, "package-inspection release entry is missing");
@@ -501,6 +776,20 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       && voidDestination.delivery.release.line.startsWith("The last release no longer holds") && outOf.status.word === "Out of date",
       `readers disagreed after the master specification changed: ${JSON.stringify({ destination: voidDestination.delivery, releaseStatus: outOf.status })}`);
     lines.push(`master-spec revision ${specRevision} voided the release in every reader: release null, freeze null, layers unfrozen, Destinations "The last release no longer holds", Release "Out of date"`);
+    const voidLink = await post(page, `${root}/delivery/links`, { stageId: "destinations", viewDigest: voidDestination.viewDigest, file: "master:16x9", tz: "UTC" });
+    requireThat(voidLink.status === 409 && isError(voidLink.body, "not_released"), `void release minted a new link: ${JSON.stringify(voidLink)}`);
+    const beforeOpenOld = productionDocuments(db, ADDRESS.productionId);
+    const oldLink = await page.request.get(`${local.origin}${masterLink.path}`, { maxRedirects: 0 });
+    const oldLocation = oldLink.headers()["location"];
+    requireThat(oldLink.status() === 302 && oldLocation && new URL(oldLocation).hostname === "127.0.0.1", "old link failed after void");
+    requireThat(Buffer.from(await (await fetch(oldLocation)).arrayBuffer()).equals(masterLink.bytes)
+      && productionDocuments(db, ADDRESS.productionId) === beforeOpenOld, "old link after void served different bytes or wrote documents");
+    await page.goto(`${local.origin}/studio/${ADDRESS.productionId}/destinations`, { waitUntil: "load" });
+    await page.waitForFunction(() => document.querySelector("main")?.dataset.ready === "true");
+    const oldListItem = page.locator(`.delivery-links > li[data-link="${masterLink.linkId}"]`);
+    requireThat(await oldListItem.getAttribute("data-link-state") === "live"
+      && await oldListItem.locator('[data-action="download"]').getAttribute("href") === masterLink.path, "old live link was not offered after the void");
+    lines.push(`void: new link refused not_released, old link still serves original bytes; Destinations digest ${beforeDestinations.viewDigest === linkable.viewDigest ? "did not move on release" : "moved on release"} and ${linkable.viewDigest === voidDestination.viewDigest ? "did not move on void" : "moved on void"}`);
 
     // Second version: ready to release again, the challenge is kept for the rights controls.
     const secondView = await stageJson<StudioStageView>(page, `${root}/stages/release`);
@@ -597,6 +886,13 @@ export async function run(stack: LaneStack): Promise<readonly string[]> {
       "the expired run changed the finished package");
     requireLoopbackOnly({ session, local });
     lines.push("the stopped run resumed late and wrote nothing");
+    clockOffset += 61 * 60_000;
+    const expired = await page.request.get(`${local.origin}${masterLink.path}`, { headers: { accept: "text/html" }, maxRedirects: 0 });
+    requireThat(expired.status() === 410 && (await expired.text()).includes("This link has stopped working. Make a new one."), "old link did not expire");
+    const expiredView = await stageJson<StudioStageView>(page, `${root}/stages/destinations?tz=UTC`);
+    const expiredItem = expiredView.delivery?.links.find((item) => item.linkId === masterLink.linkId);
+    requireThat(expiredItem?.state === "expired" && expiredItem.line.includes("It stopped working at "), `expired link was not listed: ${JSON.stringify(expiredItem)}`);
+    lines.push("old link expired: HTTP 410 and expired line shown");
     return lines;
   } finally {
     claimRelease.resolve();

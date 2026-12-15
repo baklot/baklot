@@ -223,8 +223,12 @@ export const api = {
     getJson<StudioShotView>(`${productionPath(productionId)}/shots/${encodeURIComponent(shotId)}`, undefined, signal),
   stage: (productionId: string, stageId: string, signal?: AbortSignal) => getJson<StudioStageView>(withZone(stagePath(productionId, stageId)), undefined, signal),
   deliveryTimeline: (productionId: string, revision: number) => getJson<unknown>(`${productionPath(productionId)}/delivery/timeline/${encodeURIComponent(revision)}`, sessionToken),
+  /** Makes a link to one of the view's files. `path` is the studio's own download path, never a storage address; `line` is the sentence the page prints. */
   deliveryLink: (productionId: string, input: { readonly stageId: "destinations" | "archive"; readonly viewDigest: string; readonly file: string }) =>
-    postJson<{ readonly linkId: string; readonly url: string; readonly expiresAt: string; readonly line: string }>(withZone(`${productionPath(productionId)}/delivery/links`), input, sessionToken),
+    postJson<{ readonly linkId: string; readonly path: string; readonly expiresAt: string; readonly line: string }>(withZone(`${productionPath(productionId)}/delivery/links`), input, sessionToken),
+  /** Stops a link at once. Stopping a link that is already stopped answers the same `stoppedAt`. */
+  deliveryStopLink: (productionId: string, linkId: string) =>
+    postJson<{ readonly linkId: string; readonly stoppedAt: string }>(`${productionPath(productionId)}/delivery/links/${encodeURIComponent(linkId)}/stop`, {}, sessionToken),
   deliveryExport: (productionId: string, viewDigest: string) =>
     postJson<{ readonly workId: string }>(withZone(`${productionPath(productionId)}/delivery/exports`), { viewDigest }, sessionToken),
   deliveryAgain: (productionId: string, stageId: string, viewDigest: string, workId: string) =>

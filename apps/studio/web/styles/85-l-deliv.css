@@ -1,14 +1,28 @@
-/* The delivery stages (L-DELIV 7.1 to 7.4): Master format, Handoff, Release and Destinations. Loaded lazily with them. */
+/* The delivery stages (L-DELIV 7.1 to 7.5): Master format, Handoff, Release, Destinations and Archive. Loaded lazily with them. */
 .delivery-doc > * + * { margin-top: 16px; }
 .delivery-doc .made-heading { margin-bottom: 8px; }
 .delivery-doc code { font-family: var(--face-code); font-size: var(--size-meta); overflow-wrap: anywhere; }
 .stage-page .release-gates > li { padding: 0; }
 .stage-page .release-gates a { display: inline-flex; align-items: center; flex: 1 1 auto; min-width: 44px; min-height: 44px; overflow-wrap: anywhere; }
-.delivery-area { padding-top: 16px; border-top: 1px solid var(--hair); }
-.delivery-release { color: var(--ink-2); }
-.delivery-files { margin: 12px 0 0; padding: 0; list-style: none; }
-.delivery-files > li { padding: 12px 0; border-top: 1px solid var(--hair); overflow-wrap: anywhere; }
-.delivery-files > li:first-child { border-top: 0; padding-top: 0; }
-.delivery-files > li > * + * { margin-top: 4px; }
 .delivery-doc .toolbar { display: flex; flex-wrap: wrap; gap: 8px; }
 .otio-file { max-height: 50vh; overflow: auto; margin: 12px 0 0; padding: 12px; border: 1px solid var(--hair); white-space: pre; font-family: var(--face-code); font-size: var(--size-meta); line-height: 1.55; }
+
+/* ---- Destinations and Archive (3.7, 7.5): the area's lines, each file or export with its link, then Links you made. ---- */
+.delivery-area { min-width: 0; }
+.delivery-area > * + * { margin-top: 12px; }
+.delivery-area > * + ul { margin-top: 18px; }
+.delivery-area > * + h3 { margin-top: 24px; }
+.delivery-release, .delivery-kept { color: var(--ink-2); }
+.delivery-why, .delivery-line, .delivery-made { font-weight: 650; }
+.delivery-files, .delivery-exports, .delivery-links { margin: 0; padding: 0; list-style: none; }
+.delivery-files > li, .delivery-exports > li, .delivery-links > li { min-width: 0; padding: 14px 0; border-top: 1px solid var(--hair); overflow-wrap: anywhere; }
+.delivery-files > li:first-child, .delivery-exports > li:first-child, .delivery-links > li:first-child { border-top: 0; padding-top: 0; }
+.delivery-files > li > * + *, .delivery-exports > li > * + *, .delivery-links > li > * + * { margin-top: 4px; }
+.delivery-area li > .toolbar, .delivery-area li > .delivery-link, .delivery-area li > .status-line { margin-top: 10px; }
+.delivery-area .call-alert { overflow-wrap: anywhere; }
+/* The link just made, in place of its file's Get a link: its sentence, then Download, Copy the link and Stop this link. */
+.delivery-link { padding: 12px 14px 14px 18px; border-radius: var(--r-control); box-shadow: inset 4px 0 0 var(--passed), inset 0 0 0 1px var(--hair); }
+.delivery-link > * + * { margin-top: 10px; }
+/* An export whose Digest check failed: the line that names the failing files, set off as the refusals are. */
+.delivery-check { font-weight: 650; padding: 10px 14px; border-radius: var(--r-control); background: rgb(var(--nd-tint) / 0.34); box-shadow: inset 4px 0 0 var(--failed), inset 0 0 0 1px var(--hair); }
+.archive-ledger td { overflow-wrap: anywhere; }
