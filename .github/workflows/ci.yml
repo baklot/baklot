@@ -20,6 +20,7 @@ jobs:
     permissions:
       contents: read
       actions: read
+      id-token: write # No cloud authentication workflow trusts this repository.
     outputs:
       scope: ${{ steps.scope.outputs.scope }}
     steps:
@@ -36,7 +37,11 @@ jobs:
         with:
           bun-version: 1.4.4
       - run: bun install --frozen-lockfile
-      - run: bun scripts/ci/public-boundary.ts
+      - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
+        with:
+          scope: public-boundary
+      - shell: stoop sh {0}
+        run: bun scripts/ci/public-boundary.ts
   workflow-lint:
     runs-on: ubuntu-latest
     timeout-minutes: 15

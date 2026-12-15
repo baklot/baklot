@@ -91,6 +91,7 @@ function violations(name: string, source: string): string[] {
           Object.entries(object(permissions)).some(([key, level]) => level === "write" &&
             !(name === "ci.yml" && job && key === "id-token") &&
             !(name === "pages.yml" && job === "deploy" && (key === "pages" || key === "id-token")) &&
+            !(name === "pages.yml" && job === "build" && key === "id-token") &&
             !(name === "release-publish.yml" && job === "images" && ["packages", "id-token", "attestations"].includes(key)) &&
             !(name === "release-publish.yml" && job === "promote" && ["contents", "attestations", "id-token"].includes(key)))) errors.push("write permission");
     }
