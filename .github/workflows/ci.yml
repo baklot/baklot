@@ -17,8 +17,21 @@ jobs:
   boundary:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      scope: ${{ steps.scope.outputs.scope }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      # Scope needs the live base-run verdict and must write a fresh step output.
+      - id: scope
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/ci/pr-scope.sh
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.4
@@ -39,8 +52,10 @@ jobs:
       - uses: jwaldrip/stoop@f2ab95ad580f942b5666125c54469ccce980796d # v0.6.1
         with:
           scope: workflow-lint
-      - run: stoop run -- bun test scripts/ci/workflows.test.ts
+      - run: stoop run -- bun test scripts/ci/workflows.test.ts scripts/ci/pr-scope.test.ts
   typecheck:
+    needs: boundary
+    if: ${{ !cancelled() && needs.boundary.outputs.scope != 'license-only' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -57,6 +72,8 @@ jobs:
           scope: typecheck
       - run: stoop run -- bunx tsc -p tsconfig.json
   test:
+    needs: boundary
+    if: ${{ !cancelled() && needs.boundary.outputs.scope != 'license-only' }}
     strategy:
       fail-fast: false
       matrix:
@@ -110,6 +127,8 @@ jobs:
           test "${#files[@]}" -gt 0
           stoop run --allow-network -- bun scripts/run-deterministic-tests.ts --timeout=75000 --parallel=1 "${files[@]}"
   pack-verify:
+    needs: boundary
+    if: ${{ !cancelled() && needs.boundary.outputs.scope != 'license-only' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -130,6 +149,8 @@ jobs:
       - run: stoop run -- bun scripts/studio/gate-release.ts --check
       - run: BACKLOT_TEST_STARTER=1 stoop run -- bun scripts/run-deterministic-tests.ts packages/pipeline/test/studio/pack-seam.test.ts packs/starter/test
   path:
+    needs: boundary
+    if: ${{ !cancelled() && needs.boundary.outputs.scope != 'license-only' }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
@@ -149,6 +170,8 @@ jobs:
       # The path starts a loopback server.
       - run: stoop run --allow-network -- bun run studio:path
   images:
+    needs: boundary
+    if: ${{ !cancelled() && needs.boundary.outputs.scope != 'license-only' }}
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
@@ -181,4 +204,12 @@ jobs:
       - env:
           NEEDS: ${{ toJSON(needs) }}
         run: |
-          echo "$NEEDS" | jq -e 'all(.[]; .result == "success")'
+          jq -e --arg event "$GITHUB_EVENT_NAME" '
+            keys == ["boundary", "images", "pack-verify", "path", "test", "typecheck", "workflow-lint"] and
+            .boundary.result == "success" and .["workflow-lint"].result == "success" and
+            (if $event == "pull_request" and .boundary.outputs.scope == "license-only" then
+              all(.typecheck, .test, .["pack-verify"], .path, .images; .result == "skipped")
+            else
+              all(.[]; .result == "success")
+            end)
+          ' <<< "$NEEDS"
