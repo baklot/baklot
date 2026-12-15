@@ -39,6 +39,7 @@ export interface StudioRoundStage {
   readonly opensAtCall: boolean;
   /** When the page shows another stage's timed media, name its stage and current version artifact. */
   readonly reviewMedia?: { readonly stageId: StageId; readonly artifactId: string };
+  readonly priorReviewMedia?: { readonly stageId: StageId; readonly artifactId: string };
   /** A digest of what the caller shows beside the round (the escalation's choices and their ceilings). The round's view digest covers it, so a call is prepared and recorded only on the same one. */
   readonly binds?: string;
   /**
@@ -162,13 +163,22 @@ interface RoundMediaSnapshot {
   readonly target: { readonly stageId: StageId; readonly version: number } | null;
   readonly read: StudioReviewMediaRead | null;
 }
-async function mediaOf(db: StateDatabase, address: StudioAddress, round: StudioRoundStage, production: StudioProductionView): Promise<RoundMediaSnapshot> {
+async function mediaOf(db: StateDatabase, address: StudioAddress, round: StudioRoundStage, production: StudioProductionView, bound: readonly string[] | null = null): Promise<RoundMediaSnapshot> {
   const target = studioRoundMediaTarget(round, production.state.medium ?? "picture");
   if (target === null) return { required: false, target: null, read: null };
   const artifact = production.state.artifacts.get(target.artifactId);
   if (artifact === undefined) return { required: true, target: null, read: null };
   const resolved = { stageId: target.stageId, version: artifact.revision };
-  return { required: true, target: resolved, read: await studioReviewMediaFor(db, address, resolved.stageId, resolved.version) };
+  const read = await studioReviewMediaFor(db, address, resolved.stageId, resolved.version);
+  if (bound !== null && round.priorReviewMedia?.artifactId === target.artifactId
+    && canonicalStateJson(read === null ? [] : studioViewingDigests(read)) !== canonicalStateJson(bound)) {
+    const prior = { stageId: round.priorReviewMedia.stageId, version: artifact.revision };
+    const previous = await studioReviewMediaFor(db, address, prior.stageId, prior.version);
+    if (previous !== null && canonicalStateJson(studioViewingDigests(previous)) === canonicalStateJson(bound)) {
+      return { required: true, target: prior, read: previous };
+    }
+  }
+  return { required: true, target: resolved, read };
 }
 
 function currentRound(review: StudioReviewState, round: StudioRoundStage): StudioReviewVersionRecord | null {
@@ -272,13 +282,13 @@ async function roundSnapshot(rt: StudioRuntime, address: StudioAddress, person: 
   const loaded = await loadStageBindingSource(db, address, reads.release);
   const production = await loaded.productionView();
   const review = production.review;
+  const record = currentRound(review, round);
   const [noteHead, callHead, media] = await Promise.all([
     readStageNotesHead(db, address, round.stageId), readStageCallsHead(db, address, round.stageId),
-    mediaOf(db, address, round, production),
+    mediaOf(db, address, round, production, record?.version.viewingDigests ?? null),
   ]);
   const [records, calls] = await Promise.all([readStageNotes(db, address, round.stageId, noteHead), readStageCalls(db, address, round.stageId, callHead)]);
   const notes = noteStates(records.filter(({ note }) => note.target === undefined), await readStageNoteSends(db, address, round.stageId, calls));
-  const record = currentRound(review, round);
   const items = record === null ? [] : currentItems(review, record);
   const version = record?.version ?? null;
   const live = rosterOf(reviewersOf(round, production.state.policy, review, address.accountId));

@@ -886,6 +886,12 @@ async function projectOnce(rt: StudioRuntime, address: StudioAddress, person: St
       releasePending = pendingRelease;
       baseStatus = studioStageStatusOf(definition, notApplicable, own ? null : engine, current, readinessBinding, version, production, person, options.reads.agentGrants, options.timeZone, [], [], scope.medium, currentRelease ? null : blockedRelease ?? moduleStatus);
     }
+    // A take round binds the copy of the Takes reel, not an artifact owned by Shot review.
+    // An undecided, ready round is work for a person even when this stage has no checks of its own.
+    if (definition.decision?.applies === "when_open" && decisionView?.ready && decisionView.choices === null
+      && current === null && notApplicable === null && !engineBlocksCall && baseStatus.stamp === "pending") {
+      baseStatus = { ...baseStatus, stamp: "waiting_human", word: "Waiting for you", line: "" };
+    }
     const baseResolved = definition.id === "bridges" && selected === "bridges" && current !== null && "call" in current
       && current.call === "send_back" && current.noteIds.length > 0 && current.noteIds.every((id) =>
         notes.some((note) => note.note.id === id && (note.state === "answered" || note.state === "withdrawn")));

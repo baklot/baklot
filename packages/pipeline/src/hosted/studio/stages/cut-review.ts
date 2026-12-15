@@ -1,5 +1,8 @@
 import { readStageAgentState } from "../agent-records.ts";
-import { StudioAccessRefused } from "../access.ts";
+import { StudioAccessRefused, type StudioAccess } from "../access.ts";
+import type { StudioGateRelease } from "../../../../../core/src/studio/gate-release.ts";
+import { memberRequestDatabase } from "../member-fence.ts";
+import { assertStudioWorkActive } from "../resume-hold.ts";
 import type { StageCall } from "../../../../../core/src/studio/stage-call.ts";
 import type { StateDatabase } from "../../production-state.ts";
 import { readStudioArtifact } from "../artifact-store.ts";
@@ -12,7 +15,7 @@ import { cutLockLine, cutLockReadiness } from "../editorial/readiness.ts";
 import { editorialMeasurements } from "../editorial/measurements.ts";
 import { studioTransitionsRole } from "../joins/applicability.ts";
 import { readStudioReviewChallenge, type StudioDecisionWritePreparation } from "../review.ts";
-import { prepareStudioRoundCall, recordStudioRoundCall, studioRoundView, type StudioRoundStage } from "../rounds.ts";
+import { openStudioRound, prepareStudioRoundCall, recordStudioRoundCall, studioRoundStanding, studioRoundView, type StudioRoundStage } from "../rounds.ts";
 import { readStageBinding, readStageCalls, readStageCallsHead, readStageSourceFence, stageCallState, type StudioStageCallsHead, type StudioStageSourceFence } from "../stage-calls.ts";
 import { loadStudioStageRegistry } from "../stage-registry.ts";
 import type { StudioAddress, StudioReader } from "../controller-core.ts";
@@ -79,18 +82,41 @@ export async function assertCutLockCalls(reader: StudioReader, address: StudioAd
     if (studioDigest(current) !== studioDigest(item.call) || current?.call !== "accept" || current.actor.kind !== "person") throw waitingFor(item.stageId);
   }
 }
+async function assertNoCutCandidate(reader: StudioReader, address: StudioAddress, fence: CutCallFence): Promise<void> {
+  const [cut, sound] = await Promise.all([readStageAgentState(reader, address, "cut"), readStageAgentState(reader, address, "sound-edit")]);
+  const waiting = cut.candidate?.state === "current" ? "cut" : sound.candidate?.state === "current" ? "sound-edit" : null;
+  if (waiting !== null) throw new StudioStageCallRefused("not_ready", cutLockLine({ version: fence.calls[0]!.call.version, waiting, mediaReady: true, validity: "pass" })!);
+}
 function cutRound(fence: CutCallFence): StudioRoundStage {
   return { ...CUT_ROUND, binds: studioDigest(fence.calls) };
 }
-export function fencedCutRuntime(rt: StudioRuntime, address: StudioAddress, fence: CutCallFence): StudioRuntime {
+export function fencedCutRuntime(rt: StudioRuntime, address: StudioAddress, fence: CutCallFence, purpose: "decision" | "opening" = "decision"): StudioRuntime {
   const db: StateDatabase = studioRecordingsThrough({
     get: rt.db.get.bind(rt.db), listActions: rt.db.listActions.bind(rt.db),
     transaction: (body) => rt.db.transaction(async (tx) => {
       await assertCutLockCalls(tx, address, fence);
+      if (purpose === "opening") await assertNoCutCandidate(tx, address, fence);
       return body(tx);
     }),
   }, rt.db);
   return { ...rt, db };
+}
+
+/** Open only a ready cut on behalf of an eligible member, fenced by their current access. */
+export async function openStudioCutReviewForMember(rt: StudioRuntime, address: StudioAddress, access: StudioAccess, release: StudioGateRelease) {
+  if (access.viewer.kind !== "member" || access.viewer.role !== "approver"
+    || access.authorization.kind !== "member" || access.address.accountId !== address.accountId
+    || access.address.productionId !== address.productionId) return null;
+  const { epoch } = await assertStudioWorkActive(rt.db, address);
+  const reads = { release, agentGrants: [] };
+  const readiness = await cutLockReadiness(rt, address, access.person, reads);
+  if (!readiness.ready) return null;
+  const fence = await readCutLockCalls({ ...rt, release }, address);
+  const round = cutRound(fence);
+  const { view, standing } = await studioRoundStanding(rt, address, access.person, round, reads);
+  if (!view.ready || view.version !== null) return null;
+  const fenced = fencedCutRuntime({ ...rt, db: memberRequestDatabase(rt.db, access), release }, address, fence, "opening");
+  return openStudioRound(fenced, address, round, { expectedEpoch: epoch, replaces: standing.current, deliveryRuntime: rt });
 }
 
 export const decision: StudioStageDecisionHandler = {
@@ -139,10 +165,8 @@ export const decision: StudioStageDecisionHandler = {
       }
     }
     const prepareWrites: StudioDecisionWritePreparation = Object.assign(async (reader: Parameters<StudioDecisionWritePreparation>[0], decisions: Parameters<StudioDecisionWritePreparation>[1]) => {
-      const [cut, sound] = await Promise.all([readStageAgentState(reader, address, "cut"), readStageAgentState(reader, address, "sound-edit")]);
       await assertCutLockCalls(reader, address, fence);
-      const waiting = cut.candidate?.state === "current" ? "cut" : sound.candidate?.state === "current" ? "sound-edit" : null;
-      if (waiting !== null) throw new StudioStageCallRefused("not_ready", cutLockLine({ version: fence.calls[0]!.call.version, waiting, mediaReady: true, validity: "pass" })!);
+      await assertNoCutCandidate(reader, address, fence);
       return options.prepareWrites ? options.prepareWrites(reader, decisions) : [];
     }, { stageId: options.prepareWrites?.stageId ?? "cut-review" as const });
     return recordStudioRoundCall(fencedCutRuntime(rt, address, fence), address, cutRound(fence), { person: input.person, challengeId: input.challengeId, response: input.response }, { verifier: options.verifier, prepareWrites });
