@@ -183,7 +183,10 @@ jobs:
         with:
           scope: path
       # Builds produce files needed by later steps, so always build on this runner.
-      - run: STOOP_FULL=1 stoop run -- bun run studio:build
+      - shell: stoop sh {0}
+        env:
+          STOOP_FULL: '1'
+        run: bun run studio:build
       # The path starts a loopback server.
       - shell: stoop sh --allow-network {0}
         run: bun run studio:path
@@ -205,14 +208,24 @@ jobs:
       - uses: jwaldrip/stoop@3ee92eb59799621effc4717461ef85944ed4af78 # v0.17.0
         with:
           scope: images
-      - run: STOOP_FULL=1 stoop run -- bun run studio:build
-      # Base images are unpinned external inputs: force every build, without recording network-dependent proofs.
-      - run: |
+      # The Docker builds consume the generated bundle on this runner.
+      - shell: stoop sh {0}
+        env:
+          STOOP_FULL: '1'
+        run: bun run studio:build
+      # Base images are unpinned and Docker's local image cache is an external output.
+      - shell: stoop sh {0}
+        env:
+          STOOP_FULL: '1'
+        run: |
           for file in apps/studio/Dockerfile packages/bridge/inspection-worker.Dockerfile packages/bridge/render-worker.Dockerfile packages/bridge/assembly-worker.Dockerfile packages/bridge/media-fetch-broker/Dockerfile; do
-            STOOP_FULL=1 stoop run -- docker build -f "$file" .
+            docker build -f "$file" .
           done
-      # Exercise the installed pack and worker paths; Docker's image cache is not a proof.
-      - run: STOOP_FULL=1 stoop run --allow-network -- bash scripts/pack/test-images.sh
+      # Docker containers and their image state are external to the trace, so always run.
+      - shell: stoop sh {0}
+        env:
+          STOOP_FULL: '1'
+        run: bash scripts/pack/test-images.sh
   verify:
     if: always()
     needs: [boundary, workflow-lint, typecheck, test, pack-verify, path, images]
