@@ -2,9 +2,36 @@ import { describe, expect, test } from "bun:test";
 import { buildStudioBindingState } from "../../src/hosted/studio/binding-state.ts";
 import { DELIVER_UNIT, studioDigest, type StudioArtifactSnapshot } from "../../src/hosted/studio/contract.ts";
 import { resolveStudioSelector, studioArtifactCurrency, studioArtifactInputDigest, studioDecisionBinding, studioGateBinding } from "../../src/hosted/studio/graph.ts";
-import { f3ProduceFixture, withQualified } from "./parity/produce-state.ts";
+import { f2ProduceFixture, f3ProduceFixture, withQualified } from "./parity/produce-state.ts";
 
 describe("delivery registry bindings", () => {
+  test("the sample episode reaches a current master with its own three accepted takes", async () => {
+    const { productionId, artifacts, policy, release, produce } = await f2ProduceFixture();
+    const state = withQualified(buildStudioBindingState({ productionId, artifacts, policy, release }), produce);
+    for (const id of ["in01", "sh065", "sh082"]) {
+      expect(state.qualified?.get("accepted")?.get(`shot/${id}`)).toMatchObject({ artifactId: `take/${id}/1` });
+    }
+    expect(studioArtifactCurrency(state, "master/16x9").current).toBe(true);
+  });
+
+  test("a picture master loses its locked edit if an agent replaces either required cut authority", async () => {
+    const { productionId, artifacts, policy, release, produce } = await f3ProduceFixture();
+    const stateFor = (snapshot: typeof policy) =>
+      withQualified(buildStudioBindingState({ productionId, artifacts, policy: snapshot, release }), produce);
+    const current = stateFor(policy);
+    expect(studioArtifactCurrency(current, "master/picture").current).toBe(true);
+
+    for (const replaced of ["human", "instrument"] as const) {
+      const changed = structuredClone(policy);
+      const cut = changed.gates.find((gate) => gate.unitKind === "cut" && gate.gate === "cut_lock")!;
+      expect(cut.authorities).toContain(replaced);
+      cut.authorities = cut.authorities.map((authority) => authority === replaced ? "agent" : authority);
+      const state = stateFor(changed);
+      expect(resolveStudioSelector(state, "edit-decision@locked", {}), replaced).toHaveProperty("unavailable");
+      expect(studioArtifactCurrency(state, "master/picture").current, replaced).toBe(false);
+    }
+  });
+
   test("the new master inputs stale an old master while the package binds the master bytes", async () => {
     const fixture = await f3ProduceFixture();
     const stateFor = (artifacts: readonly StudioArtifactSnapshot[]) => withQualified(buildStudioBindingState({

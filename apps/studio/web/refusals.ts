@@ -305,6 +305,12 @@ export const POLICY_BUSY = "The studio is finishing a step on this production. T
 /** What a write refused for its CSRF token or its origin says: the page is read again before the write is sent again. */
 export const REQUEST_REFUSED = "The studio refused this request. Reload the page and try again.";
 
+/** What a refused Check the cut again says while other work holds the production (409 `busy`): the server's own busy line. */
+export const CUT_RECHECK_BUSY = "Other work on this production must finish before the cut can be checked again.";
+
+/** What a refused Check the cut again says once its offer is gone (409 `not_offered`). */
+export const CUT_RECHECK_NOT_OFFERED = "Checking the cut again is not available now. Reload to see where it stands.";
+
 /**
  * What a refused stage call or note says (section 7.5): the front door's refusals, and a decision handler's own refusals
  * passed through (the greenlight's prepare and record). Anything else is the passkey ceremony's own refusal.
@@ -320,6 +326,8 @@ export function stageRefusal(error: unknown): string {
       case "file_not_released": return "That file is not part of the current release.";
       case "file_unverified": return "That file does not match its digest, so no link was made.";
       case "signer_unavailable": return "The studio cannot make links here.";
+      case "link_stopped": return "This link has stopped working. Make a new one.";
+      case "link_limit": return "This production cannot keep more links.";
       case "export_running": return "An audit export is already being made.";
       case "nothing_to_make_again": return "There is nothing to make again here.";
       case "choice_unavailable":
@@ -375,6 +383,10 @@ export function stageRefusal(error: unknown): string {
         return "This stage is not in your studio.";
       case "not_an_owner":
         return NOT_AN_OWNER;
+      case "busy":
+        return CUT_RECHECK_BUSY;
+      case "not_offered":
+        return CUT_RECHECK_NOT_OFFERED;
     }
   }
   return passkeyRefusal(error);

@@ -38,7 +38,8 @@ import { coverageKey, STUDIO_ACT_USE_FORMAT, studioActCoverage, studioActPaths, 
 import { studioRetryBlock } from "./retry-prerequisites.ts";
 import { STUDIO_ROUTE_HOLD_SENTENCES, type StudioVisibleRouteHold } from "./production-words.ts";
 import { STUDIO_POLL_UNUSABLE_LIMIT_MS } from "./poll-limits.ts";
-import { readSavedSandPoll, savedSandPollStillBound, type UnverifiedHoldRoute } from "./settlement.ts";
+import { readSavedSandPoll, savedSandPollStillBound, UNSAVED_RESULT_DETAIL, type UnverifiedHoldRoute } from "./settlement.ts";
+import { isSynchronousStudioOperation } from "./unverified-write-off.ts";
 import { studioShotWork } from "./production-starts.ts";
 import { StudioCallBudgetExceeded, StudioConfirmedPriceRequired } from "./call-budget.ts";
 import {
@@ -1095,12 +1096,16 @@ async function dispatchAdmitted(db: StateDatabase, address: StudioAddress, claim
     tx.set(path, { ...current, state: "unknown" } satisfies ProviderOperation);
     transition();
    });
-   const outcome: StudioGenerationOutcome = { outcome: "held", reason: "route_unavailable", detail: fetchState.refusal.detail };
+   const outcome: StudioGenerationOutcome = { outcome: "held", reason: "route_unavailable", detail: fetchState.refusal.detail, ...(sent.providerJobId === null ? {} : { route: "D" as const }) };
    return await finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "held" }, clock()), outcome);
   }
   if ("failed" in sent) {
    // A failed request may have been submitted: its cost is unknown, so the reservation stays held (E11 settles it).
    if (sent.providerJobId === null) await operations.markUnknown(permit);
+   else {
+    const outcome: StudioGenerationOutcome = { outcome: "held", reason: "submission_unknown", detail: "The provider returned a job id, then the send reported a failure. Its outcome is unknown. The reservation remains until it is resolved.", route: "E" };
+    return await finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "held" }, clock()), outcome);
+   }
    const outcome: StudioGenerationOutcome = { outcome: "failed", reason: sent.failed, operationId: operation.id };
    return await finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "failed" }, clock()), outcome, "failed");
   }
@@ -1320,6 +1325,10 @@ async function resumeAcknowledged(db: StateDatabase, address: StudioAddress, cla
  const artifactId = `${payload.artifact}/${payload.shotId}/${payload.attempt}`;
  const stored = await readStudioArtifact(db, { accountId: address.accountId, productionId: address.productionId, artifactId });
  if (stored !== null && stored.revision.operationId === operation.id) return finishPublishedPicture(db, address, claim, runtime, context, payload, operation, stored.pointer.digest);
+ if (payload.operationClass !== null && operation.operationClass === payload.operationClass && isSynchronousStudioOperation(operation)) {
+  const outcome: StudioGenerationOutcome = { outcome: "held", reason: "submission_unknown", detail: UNSAVED_RESULT_DETAIL, route: "F" };
+  return finish(db, address, claim, runtime, context, payload, attemptOf(payload, { mode: "generation", operationId: operation.id, artifactId: null, outcome: "held" }, (runtime.clock ?? Date.now)()), outcome);
+ }
  if (runtime.transport.poll !== undefined) return pollAcknowledged(db, address, claim, runtime, context, payload, operation);
  return dispatchedUnresolved(db, address, claim, runtime, context, payload, operation);
 }

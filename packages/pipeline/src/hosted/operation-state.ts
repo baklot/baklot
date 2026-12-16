@@ -693,13 +693,26 @@ export class OperationRepository {
   });
  }
  async recordResultAndAccount(permit: DispatchPermit, resultDigest: string, costEvidenceDigest: string, options: { readonly guard?: (tx: StateTransaction, operation: ProviderOperation) => Promise<void> } = {}): Promise<void> {
-  required(resultDigest, "result digest"); required(costEvidenceDigest, "cost evidence digest");
+  required(resultDigest, "result digest");
+  return this.accountResult(permit, resultDigest, costEvidenceDigest, options);
+ }
+ async accountUnsavedResult(permit: DispatchPermit, costEvidenceDigest: string, options: { readonly guard?: (tx: StateTransaction, operation: ProviderOperation) => Promise<void> } = {}): Promise<void> {
+  return this.accountResult(permit, null, costEvidenceDigest, options);
+ }
+ private async accountResult(permit: DispatchPermit, resultDigest: string | null, costEvidenceDigest: string, options: { readonly guard?: (tx: StateTransaction, operation: ProviderOperation) => Promise<void> }): Promise<void> {
+  required(costEvidenceDigest, "cost evidence digest");
   await this.db.transaction(async (tx) => {
    const operation = await this.observation(tx, permit);
+   if (resultDigest === null && operation.state === "acknowledged" && !options.guard) throw new StateConflict("unsaved result requires guard");
    if (options.guard) await options.guard(tx, operation);
-   if (operation.resultDigest !== null && operation.resultDigest !== resultDigest) throw new StateConflict("operation result conflict");
-   if (operation.state !== "settled" && !["dispatching", "acknowledged", "unknown", "result_ready"].includes(operation.state)) {
-    throw new StateConflict("operation cannot record result");
+   if (resultDigest === null) {
+    if (operation.resultDigest !== null) throw new StateConflict("operation result conflict");
+    if (operation.state !== "acknowledged" && operation.state !== "settled") throw new StateConflict("operation cannot account unsaved result");
+   } else {
+    if (operation.resultDigest !== null && operation.resultDigest !== resultDigest) throw new StateConflict("operation result conflict");
+    if (operation.state !== "settled" && !["dispatching", "acknowledged", "unknown", "result_ready"].includes(operation.state)) {
+     throw new StateConflict("operation cannot record result");
+    }
    }
    const observation = await this.options.authority.cost(tx, operation, costEvidenceDigest, "result");
    if (observation.evidenceDigest !== costEvidenceDigest) throw new StateConflict("cost evidence digest mismatch");

@@ -4,9 +4,8 @@ declare const STUDIO_DELIV_STYLESHEET_URL: string;
 let loaded: Promise<void> | undefined;
 
 /**
- * Loads the stylesheet of the delivery stages (Master format, Handoff, Release, Destinations) once, before such a stage is
- * drawn, so the eager app.css carries none of it. A sheet that fails to load is removed and asked for again on the next
- * of those stages.
+ * Load the delivery stylesheet before drawing a delivery stage. Keep it out of the initial app.css.
+ * Remove a failed sheet so the next delivery stage can retry.
  */
 export function loadDeliveryStyles(): Promise<void> {
   if (loaded !== undefined) return loaded;

@@ -78,13 +78,13 @@ export interface StudioProductionReels {
   /** Renders the stage's reel when its inputs moved. `current` says a reel that holds the current media already exists. */
   readonly render: (rt: StudioRuntime, address: StudioAddress, stage: StudioReelStage, epoch: string | null) => Promise<{ readonly kind: "made" | "current" }>;
   /** Queues the stage's review copy. `started` is false when it was queued before. */
-  readonly review: (rt: StudioRuntime, address: StudioAddress, stage: StudioReelStage, epoch: string | null) => Promise<{ readonly started: boolean }>;
+  readonly review: (rt: StudioRuntime, address: StudioAddress, stage: StudioReelStage, epoch: string | null, reviewStage?: StudioReelStage | "shot-review") => Promise<{ readonly started: boolean }>;
   readonly ledger: (rt: StudioRuntime, address: StudioAddress, epoch: string | null) => Promise<void>;
 }
 
 const RENDER_IN_PROCESS: StudioProductionReels = {
   render: async (rt, address, stage, epoch) => ({ kind: (await renderStudioReel(rt, address, stage, epoch)).kind }),
-  review: async (rt, address, stage, epoch) => ({ started: (await requestStudioReelReviewMedia(rt, address, stage, epoch)).started }),
+  review: async (rt, address, stage, epoch, reviewStage) => ({ started: (await requestStudioReelReviewMedia(rt, address, stage, epoch, undefined, reviewStage)).started }),
   ledger: async (rt, address, epoch) => { await buildStudioSourceLedger(rt, address, epoch); },
 };
 
@@ -683,8 +683,9 @@ async function stepReels(ctx: Context, read: StudioProductionRead): Promise<bool
     try {
       const made = await reels.render(rt, address, stage, ctx.epoch);
       const review = await reels.review(rt, address, stage, ctx.epoch);
+      const shotReview = stage === "takes" ? await reels.review(rt, address, stage, ctx.epoch, "shot-review") : null;
       if (made.kind === "made") ctx.result.opened.push(`reel:${stage}`);
-      if (made.kind === "made" || review.started) return true;
+      if (made.kind === "made" || review.started || shotReview?.started) return true;
     } catch (error) {
       if (!(error instanceof StudioReelUnavailable || error instanceof StateConflict)) throw error;
       hold(ctx, stage, "not_started", error.message);

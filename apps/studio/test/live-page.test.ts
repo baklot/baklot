@@ -269,3 +269,53 @@ describe("a live change that arrives while a refused pin's words wait to be put 
     expect(ran).toBe(1);
   });
 });
+
+describe("the owner's Check the cut again, which the view digest does not cover", () => {
+  const OFFERED = { state: "offered", digest: `sha256:${"a1".repeat(32)}`, line: "Studio updated the check for this cut. You can run it again at no charge." };
+  // The same digest: only the state tells the two apart.
+  const BUSY = { state: "busy", digest: OFFERED.digest, line: "Other work on this production must finish before the cut can be checked again." };
+  const RENEWED = { ...OFFERED, digest: `sha256:${"c3".repeat(32)}` };
+  const owner = (recheck?: object, viewDigest = "same"): StudioStageView =>
+    ({ viewDigest, version: 2, viewer: { kind: "owner" }, ...(recheck === undefined ? {} : { recheck }) }) as unknown as StudioStageView;
+
+  /** What one check answered, and what it asked of the page. */
+  interface Checked { readonly outcome: "settled" | "held" | "failed"; readonly redraws: number; readonly newVersion: number; readonly deferred: number; readonly idle: number }
+
+  /** One check of a page drawn from `shown`, while the server answers `fresh` and the same frame. */
+  async function check(shown: StudioStageView, fresh: StudioStageView, typing = false): Promise<Checked> {
+    const log = { redraws: 0, newVersion: 0, deferred: 0, idle: 0 };
+    const page: LivePage = {
+      signal: new AbortController().signal, csrfToken: "csrf", productionId: "p", stageId: "cut-review", view: shown, frame: frameOf("same"), baseline: null,
+      readFrame: async () => frameOf("same"), readView: async () => fresh,
+      redraw: async () => { log.redraws++; },
+    };
+    const outcome = await checkPage(page, JSON.stringify(page.frame), {
+      typedWords: () => typing, keptWordsWaiting: () => false, recheckWhenSettled: () => undefined,
+      recheckWhenIdle: () => { log.idle++; }, deferred: () => { log.deferred++; }, newVersion: () => { log.newVersion++; },
+    }, true);
+    return { outcome, ...log };
+  }
+  const drawn: Checked = { outcome: "settled", redraws: 1, newVersion: 0, deferred: 0, idle: 0 };
+  const left: Checked = { outcome: "settled", redraws: 0, newVersion: 0, deferred: 0, idle: 0 };
+
+  test("an offer that goes busy, one renewed with a new digest, and a busy line whose offer comes back, each draw the page once", async () => {
+    expect(await check(owner(OFFERED), owner(BUSY))).toEqual(drawn);
+    expect(await check(owner(OFFERED), owner(RENEWED))).toEqual(drawn);
+    expect(await check(owner(BUSY), owner(RENEWED))).toEqual(drawn);
+  });
+
+  test("an offer taken away, and one that appears, each draw the page once", async () => {
+    expect(await check(owner(OFFERED), owner())).toEqual(drawn);
+    expect(await check(owner(), owner(OFFERED))).toEqual(drawn);
+  });
+
+  test("an unchanged offer, or none on either side, draws nothing", async () => {
+    expect(await check(owner(OFFERED), owner({ ...OFFERED }))).toEqual(left);
+    expect(await check(owner(), owner())).toEqual(left);
+  });
+
+  test("an offer that changes under typed words is held as a changed page, and only a new view is said as a new version", async () => {
+    expect(await check(owner(OFFERED), owner(BUSY), true)).toEqual({ outcome: "held", redraws: 0, newVersion: 0, deferred: 1, idle: 1 });
+    expect(await check(owner(OFFERED), owner(BUSY, "moved"), true)).toEqual({ outcome: "held", redraws: 0, newVersion: 1, deferred: 0, idle: 1 });
+  });
+});

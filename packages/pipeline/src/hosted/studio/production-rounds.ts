@@ -22,7 +22,8 @@ export function studioStillRoundStage(shotIds: readonly string[]): StudioRoundSt
 export function studioTakeRoundStage(shotIds: readonly string[]): StudioRoundStage {
   return {
     stageId: "shot-review", humanStage: "take", subject: { kind: "production" }, opensAtCall: false,
-    reviewMedia: { stageId: "takes", artifactId: "reel/takes" },
+    reviewMedia: { stageId: "shot-review", artifactId: "reel/takes" },
+    priorReviewMedia: { stageId: "takes", artifactId: "reel/takes" },
     open: (db, address, input, options) => openStudioTakeRound(db, address, { ...input, shotIds }, options),
   };
 }

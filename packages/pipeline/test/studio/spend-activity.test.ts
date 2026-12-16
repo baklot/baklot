@@ -14,7 +14,9 @@ import { studioStageFigures, type StageId } from "../../src/hosted/studio/stage-
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { studioDigest, studioPolicyPath } from "../../src/hosted/studio/contract.ts";
-import { studioModelUsageEvidencePath, STUDIO_SETTLEMENT_HOLD_LINES } from "../../src/hosted/studio/settlement.ts";
+import { studioModelUsageEvidencePath, studioSynchronousReceiptPath, STUDIO_SETTLEMENT_HOLD_LINES, UNSAVED_RESULT_DETAIL } from "../../src/hosted/studio/settlement.ts";
+import { studioQuoteDigest } from "../../src/hosted/studio/quotes.ts";
+import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../src/hosted/studio/owner-acts.ts";
 import { unverifiedWriteOffHold } from "../../src/hosted/studio/unverified-write-off.ts";
 import { STUDIO_POLL_UNUSABLE_LIMIT_MS } from "../../src/hosted/studio/poll-limits.ts";
 import { loadProviderCatalog } from "../../src/hosted/provider-catalog.ts";
@@ -270,6 +272,7 @@ describe("lasting spend and activity views", () => {
   expect(STUDIO_SETTLEMENT_HOLD_LINES).toEqual({
    unreported: "The provider does not report what it charged. It records the reserved amounts as spent.",
    billing_pending: "The provider has not reported a charge yet. It records the reserved amounts as spent.",
+   billing_unreadable: "The studio could not read the provider's charge with this key. It records the reserved amounts as spent.",
    unrated: "The provider reported its usage, but the studio could not price it. It records the reserved amounts as spent.",
   });
  });
@@ -745,6 +748,63 @@ describe("lasting spend and activity views", () => {
   expect((await studioSpendPage(db, ADDRESS)).toSettle).toEqual([]);
  });
 
+ for (const batch of [false, true]) test(`a verified speech receipt prevents ${batch ? "batch" : "single"} write-off and invalidates a signed act`, async () => {
+  const db = new MemoryStateDatabase();
+  await seedBudget(db);
+  const lost = { outcome: "held", reason: "submission_unknown", route: "F", detail: UNSAVED_RESULT_DETAIL };
+  await addAcknowledgedHold(db, "speech", "succeeded", lost, { provider: "elevenLabs", endpointId: "elevenlabs.tts", operationClass: "final-voice" });
+  const path = hostedOperationPath(ACCOUNT, "speech");
+  const quote = {
+   provider: "elevenLabs", model: "fal-ai/flux/dev", endpointId: "elevenlabs.tts",
+   quoteSource: "provider_facts" as const, quoteRef: "fixture", maximumMicros: 100_000,
+   catalogRevision: "catalog-1", requestDigest: "request", transportDigest: "transport",
+   settlementRate: { kind: "elevenlabs-characters" as const, amountMicros: 1000 },
+  };
+  await db.transaction(async (tx) => {
+   const operation = await tx.get<ProviderOperation>(path);
+   if (operation === null) throw new Error("missing operation");
+   tx.set(path, { ...operation, ...quote, quoteDigest: studioQuoteDigest(quote) });
+  });
+  const actor = { kind: "person" as const, accountId: ACCOUNT };
+  const act = batch ? { kind: "write_off_many" as const, productionId: ADDRESS.productionId, operationIds: ["speech"] } : { kind: "write_off" as const, operationId: "speech" };
+  const options = { authority: personAccountAuthority, clock: () => NOW, providerFailure: async () => null };
+  expect((await studioSpendPage(db, ADDRESS, options)).toSettle.map((row) => row.operationId)).toContain("speech");
+  const prepared = await prepareOwnerAct(db, ACCOUNT, { actor, act }, options);
+  const receipt = {
+   format: "studio-synchronous-receipt-v1", accountId: ACCOUNT, productionId: ADDRESS.productionId,
+   operationId: "speech", endpointId: "elevenlabs.tts", provider: "elevenLabs", credentialRevision: 1,
+   dispatchNonce: "nonce-speech", providerJobId: "job-speech", httpStatus: 200, headers: { "character-cost": "1200" },
+  };
+  await expect(recordOwnerAct(db, ACCOUNT, { actor, challengeId: prepared.challengeId, response: "passkey-ok" }, {
+   ...options, verifier: {
+    verify: async () => {
+     await db.transaction(async (tx) => { tx.create(studioSynchronousReceiptPath(ACCOUNT, "speech"), receipt); });
+     return { credentialId: "owner-key" };
+    }
+   },
+  })).rejects.toMatchObject({ code: "moved" });
+  await expect(prepareOwnerAct(db, ACCOUNT, { actor, act }, options)).rejects.toMatchObject({
+   code: "invalid_payload", message: "a verified charge is recorded for this operation; settlement records it.",
+  });
+  expect((await studioSpendPage(db, ADDRESS, options)).toSettle.map((row) => row.operationId)).not.toContain("speech");
+  expect((await db.get<Reservation>(reservationPath(ACCOUNT, "speech")))?.status).toBe("reserved");
+ });
+
+ test("an unsaved synchronous result names the loss and the amount; a pollable job cannot use that hold", async () => {
+  const db = new MemoryStateDatabase();
+  await seedBudget(db);
+  const lost = { outcome: "held", reason: "submission_unknown", route: "F", detail: UNSAVED_RESULT_DETAIL };
+  await addAcknowledgedHold(db, "lost", "succeeded", lost, { endpointId: "fal.flux", operationClass: "shot-still" });
+  await addAcknowledgedHold(db, "queued", "succeeded", lost, { endpointId: "fal.queue", operationClass: "still-edit", model: "fal-ai/flux-pro/kontext" });
+  await addAcknowledgedHold(db, "in-flight", "running", lost, { endpointId: "fal.flux", operationClass: "shot-still" });
+  const page = await studioSpendPage(db, ADDRESS, { providerFailure: async () => null });
+  expect(page.headline.reservedMicros).toBe(300_000);
+  expect(page.toSettle).toMatchObject([{
+   operationId: "lost", why: "result_unsaved", reservedMicros: 100_000,
+   whyLine: "The provider accepted this job, but its result was not saved. You can write it off at the full reserved amount.",
+  }]);
+ });
+
  test("the settle list and the unverified write-off predicate accept the same operations", async () => {
   const db = new MemoryStateDatabase();
   await seedBudget(db);
@@ -808,7 +868,7 @@ function heldResult(route: (typeof UNVERIFIED_ROUTES)[number]): Json {
  return { outcome: "held", reason: ROUTE_REASON[route], detail: `held on route ${route}`, route };
 }
 
-async function addAcknowledgedHold(db: StateDatabase, id: string, parentStatus: Action["status"], result: Json, options: { readonly provider?: string; readonly model?: string; readonly endpointId?: string; readonly finishedAtMs?: number } = {}): Promise<void> {
+async function addAcknowledgedHold(db: StateDatabase, id: string, parentStatus: Action["status"], result: Json, options: { readonly provider?: string; readonly model?: string; readonly endpointId?: string; readonly operationClass?: OperationClass; readonly finishedAtMs?: number } = {}): Promise<void> {
  const actionId = `action-${id}`;
  const action: Action = {
   id: actionId, productionId: ADDRESS.productionId, kind: "studio.generate", paid: true,
@@ -823,9 +883,10 @@ async function addAcknowledgedHold(db: StateDatabase, id: string, parentStatus: 
   maximumMicros: 100_000, state: "acknowledged", dispatchNonce: `nonce-${id}`, dispatchConsumed: true,
   providerJobId: `job-${id}`, acknowledgementDigest: `ack-${id}`, resultDigest: null, costEvidenceDigest: null,
   actualMicros: null, accounting, createdAtMs: NOW, ...(options.endpointId === undefined ? {} : { endpointId: options.endpointId }),
+  ...(options.operationClass === undefined ? {} : { operationClass: options.operationClass, admissionOrdinal: 1 }),
  };
  const reservation: Reservation = { actionId: id, productionId: ADDRESS.productionId, maximumMicros: 100_000, status: "reserved", actualMicros: null, settlementEvidence: null, accounting };
- const entry: OperationLedgerEntry = { operationId: id, actionId, operationClass: "shot-still", stationId: "sources", createdAtMs: NOW };
+ const entry: OperationLedgerEntry = { operationId: id, actionId, operationClass: options.operationClass ?? "shot-still", stationId: "sources", createdAtMs: NOW };
  await db.transaction(async (tx) => {
   const ledger = await appendOperationLedgerEntry(tx, ACCOUNT, ADDRESS.productionId, entry);
   const production = await tx.get<Budget>(productionBudgetPath(ACCOUNT, ADDRESS.productionId));

@@ -14,8 +14,8 @@ import type { StudioAgentReviewSourcePort } from "./agent-ports.ts";
 import { readStudioArtifact } from "./artifact-store.ts";
 import { productionMedium, readStudioCommission, studioCommissionPath } from "./commission-store.ts";
 import { requestStudioReviewMedia, studioReviewCopyHandoff } from "./review-media.ts";
-import { finalizeStudioShotAcceptance, loadStageBindingSource, readStagePinsFence, readStageSourceFence, readStudioShotAcceptanceForCall, stageBindingFrom } from "./stage-calls.ts";
-import { readStudioShotAcceptance, readStudioShotAcceptanceReadFence, studioShotAcceptanceDigest, type StudioShotAcceptance } from "./shot-acceptance.ts";
+import { finalizeStudioShotAcceptance, loadStageBindingSource, readStagePinsFence, readStageSourceFence, stageBindingFrom, studioShotCallExecutorMatches } from "./stage-calls.ts";
+import { readStudioShotAcceptance, readStudioShotAcceptanceReadFence, studioShotAcceptanceDigest } from "./shot-acceptance.ts";
 import { readAgentExecutor } from "./agent-executor.ts";
 import { effectiveStageDefinition, loadStudioStageRegistry } from "./stage-registry.ts";
 import { studioStageModuleFor } from "./stages/modules.ts";
@@ -321,7 +321,12 @@ async function productionActOf(rt: StudioRuntime, address: StudioAddress, act: S
  */
 async function advanceProduction(rt: StudioRuntime, address: StudioAddress, act: StudioAct, _expectedEpoch: string | null, scope?: StudioReplayScope): Promise<void> {
   if (scope !== undefined || rt.production === undefined) return;
-  const step = await rt.production.afterAct(rt, address, await productionActOf(rt, address, act));
+  const cause = await productionActOf(rt, address, act);
+  // Intent, studies and agent work can yield between the journal check and this handoff.
+  if (cause.kind === "stage_call" && cause.stageId === "shot-plan" && !await studioShotCallExecutorMatches(rt.db, address, cause.callId, "follow-on")) {
+    throw new StudioProductionWaiting();
+  }
+  const step = await rt.production.afterAct(rt, address, cause);
   if (step.waiting === true && act.kind !== "commission") throw new StudioProductionWaiting();
 }
 
@@ -426,17 +431,16 @@ export async function afterStudioAct(rt: StudioRuntime, address: StudioAddress, 
       }
     }
     // An executor change cannot turn the accepted assistant work into unquoted hosted work.
-    let shotAcceptance: StudioShotAcceptance | null = null;
     if (act.kind === "version" && act.stageId === "shot-plan") {
       const revision = await readStudioArtifact(rt.db, { ...address, artifactId: act.artifactId, revision: act.revision });
       const id = revision?.revision.origin === "agent_proposal" ? revision.revision.proposalId : undefined;
-      shotAcceptance = id === undefined ? null : await readStudioShotAcceptance(rt.db, address, id);
-    } else if (act.kind === "stage_call" && act.stageId === "shot-plan") {
-      shotAcceptance = await readStudioShotAcceptanceForCall(rt.db, address, act.callId);
-    }
-    if (shotAcceptance !== null && shotAcceptance.state !== "obsolete") {
-      if (shotAcceptance.slots === undefined || shotAcceptance.executor === undefined
-        || studioDigest(await readAgentExecutor(rt.db, address.accountId)) !== studioDigest(shotAcceptance.executor)) throw new StudioProductionWaiting();
+      const shotAcceptance = id === undefined ? null : await readStudioShotAcceptance(rt.db, address, id);
+      if (shotAcceptance !== null && shotAcceptance.state !== "obsolete") {
+        if (shotAcceptance.slots === undefined || shotAcceptance.executor === undefined
+          || studioDigest(await readAgentExecutor(rt.db, address.accountId)) !== studioDigest(shotAcceptance.executor)) throw new StudioProductionWaiting();
+      }
+    } else if (act.kind === "stage_call" && act.stageId === "shot-plan" && !await studioShotCallExecutorMatches(rt.db, address, act.callId, "follow-on")) {
+      throw new StudioProductionWaiting();
     }
     // Editorial candidates start paid follow-ons only from their price-bound stage call, after the edit is derived.
     const candidateVersion = act.kind === "version" && ["cut", "sound-edit", "picture", "mix", "titles-captions"].includes(act.stageId)

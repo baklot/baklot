@@ -12,7 +12,7 @@ import { planStudioStudies, type StudioStudyPlan, type StudioStudyStage } from "
 import { enqueueStudioMediaJob } from "./media-jobs.ts";
 import { readStudioAfterWork, STUDIO_AFTER_WORK_LIMIT, type StudioStudyResume } from "./work-index.ts";
 import { assertStudioWorkActive, readStudioReviewedRelease, StudioWorkStopped, type StudioReviewedResumeAct } from "./resume-hold.ts";
-import { readStudioShotAcceptanceForCall } from "./stage-calls.ts";
+import { readStudioShotAcceptanceForCall, studioShotCallExecutorMatches } from "./stage-calls.ts";
 import { readStudioCallBudget, studioCallBudgetId, studioDecisionBudgetId } from "./call-budget.ts";
 import { validStudioPricedBoardStudies } from "./price-fence.ts";
 import { assertStudioStudyRequestCurrent, readStudioStudyRequest, readStudioStudyRequests, setStudioStudyRequestState, studioStudyRequestPath, type StudioStudyRequest } from "./study-request.ts";
@@ -25,6 +25,11 @@ import { assertStudioStudyRequestCurrent, readStudioStudyRequest, readStudioStud
 type Advance = "done" | "waiting" | "queued" | "complete" | "held";
 /** A released pass names exactly these jobs, for this request, under this release. */
 interface NamedPass { readonly release: StudioReviewedResumeAct; readonly named: ReadonlySet<string> }
+
+async function shotPlanCallExecutorMatches(reader: Pick<StateTransaction, "get">, address: StudioAddress, request: StudioStudyRequest): Promise<boolean> {
+  if (!request.trigger.startsWith("call:") || (request.stageId !== "storyboard" && request.callStageId !== "shot-plan")) return true;
+  return studioShotCallExecutorMatches(reader, address, request.trigger.slice("call:".length), "study");
+}
 
 /** Derivation returns the current board even when a previous pass already wrote it. */
 async function deriveBoardChanged(rt: StudioRuntime, address: StudioAddress, epoch: string | null): Promise<boolean> {
@@ -43,6 +48,9 @@ async function advanceRequest(rt: StudioRuntime, address: StudioAddress, request
     return { outcome: "done", boardChanged: false };
   }
   if (current.priceNeeded === true) return { outcome: "waiting", boardChanged: false, reason: "the study changed and needs a new confirmed price" };
+  if (!await shotPlanCallExecutorMatches(rt.db, address, current)) {
+    return { outcome: "waiting", boardChanged: false, reason: "the executor changed after this Shot list was accepted" };
+  }
   let retryingUnsent = false;
   if (current.lastActionId !== undefined) {
     const last = await rt.db.get<Action>(hostedActionPath(address.accountId, current.lastActionId));
@@ -274,13 +282,19 @@ export interface StudioStudyContinuation {
 export async function prepareStudioStudyContinuation(rt: StudioRuntime, address: StudioAddress, request: StudioStudyRequest): Promise<StudioStudyContinuation | null> {
   let checkedBudget: string | undefined;
   let priceChecked = false;
+  let checkedExecutor: boolean | undefined;
   const revalidate = async (tx: StateTransaction): Promise<void> => {
     try {
       await assertStudioStudyRequestCurrent(tx, address, request);
+      if (checkedExecutor !== undefined && await shotPlanCallExecutorMatches(tx, address, request) !== checkedExecutor) {
+        throw new StateConflict("study executor changed");
+      }
       if (priceChecked && (await studyBudgetOption(tx, address, request.stageId, request.trigger)).spendBudgetId !== checkedBudget) throw new StateConflict("study price changed");
     } catch { throw new StateConflict("resume snapshot moved"); }
   };
   if (request.state === "held") return { availability: "blocked", jobs: [], revalidate };
+  checkedExecutor = await shotPlanCallExecutorMatches(rt.db, address, request);
+  if (!checkedExecutor) return { availability: "blocked", jobs: [], revalidate };
   if (request.priceNeeded === true) return { availability: "waiting", reason: "price", jobs: [], revalidate };
   if (request.lastActionId !== undefined) {
     const last = await rt.db.get<Action>(hostedActionPath(address.accountId, request.lastActionId));

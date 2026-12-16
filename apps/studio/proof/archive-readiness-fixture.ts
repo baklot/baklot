@@ -30,6 +30,14 @@ const proofRolloutOf = (revision: string, attempt: number): string => `c${revisi
 /** The rollout the local stack under proof reports, as a deployed runtime does through STUDIO_ROLLOUT_ID. */
 export const PROOF_ROLLOUT_ID = proofRolloutOf(LOCAL_SOURCE_REVISION, 1);
 
+/** Keep every local stack, including restarts, on the identity that signs the fixture. */
+export const PROOF_HOLD_OPTIONS = {
+  holdAttestationPublicKey: PROOF_ATTESTATION_PUBLIC_KEY,
+  holdWriterInventory: PROOF_HOLD_WRITER_INVENTORY,
+  imageDigest: PROOF_IMAGE_DIGEST,
+  rolloutId: PROOF_ROLLOUT_ID,
+} as const;
+
 /**
  * Test input only. The document the real attestation reader accepts for the named store and the deployment the runtime
  * serves, built by the real builder and signed with the proof's own key, with placeholder evidence: no deploy drained and no

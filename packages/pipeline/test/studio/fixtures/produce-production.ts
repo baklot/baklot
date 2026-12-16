@@ -538,7 +538,7 @@ async function ensureMedia(db: StateDatabase, seeded: { readonly address: F3Seed
  * `ownerAccountId` selects a different fixture owner, for example the account behind a local browser session.
  * `generatedMeasures` declares what the three generated shots are measured against (`measures` of their contracts: the medium that picks a take's control set, and the text and track declarations); without it they declare none.
  */
-export async function seedF3(db: StateDatabase, options: { readonly clock: () => number; readonly takeFrames?: number; readonly generatedTakeFrames?: number; readonly resolution?: F3Resolution; readonly ownerAccountId?: string; readonly reviewRoute?: "agent" | "human"; readonly editorialPolicy?: boolean; readonly unarmedInstruments?: readonly string[]; readonly unarmed?: readonly string[]; readonly substitutions?: F3Substitutions; readonly generatedMeasures?: Json; readonly custom?: { readonly address: F3Seeded["address"]; readonly documents: readonly Doc[]; readonly shotIds: readonly string[]; readonly cueIds: readonly string[]; readonly soundId?: string; readonly mediaDigest: (artifactId: string) => Promise<string | null> } }): Promise<F3Seeded> {
+export async function seedF3(db: StateDatabase, options: { readonly clock: () => number; readonly skipAccountSetup?: boolean; readonly takeFrames?: number; readonly generatedTakeFrames?: number; readonly resolution?: F3Resolution; readonly ownerAccountId?: string; readonly reviewRoute?: "agent" | "human"; readonly editorialPolicy?: boolean; readonly unarmedInstruments?: readonly string[]; readonly unarmed?: readonly string[]; readonly substitutions?: F3Substitutions; readonly generatedMeasures?: Json; readonly custom?: { readonly address: F3Seeded["address"]; readonly documents: readonly Doc[]; readonly shotIds: readonly string[]; readonly cueIds: readonly string[]; readonly soundId?: string; readonly mediaDigest: (artifactId: string) => Promise<string | null> } }): Promise<F3Seeded> {
   const { clock } = options;
   const owner: Principal = options.ownerAccountId === undefined ? OWNER : { kind: "person", accountId: options.ownerAccountId };
   if (options.takeFrames !== undefined && options.generatedTakeFrames !== undefined) throw new Error("takeFrames and generatedTakeFrames are mutually exclusive");
@@ -569,13 +569,15 @@ export async function seedF3(db: StateDatabase, options: { readonly clock: () =>
   const seriesContent = options.custom === undefined ? series.content : { ...series.content, seriesId };
   await placeStudioProduction(db, address, owner, { client: { projectId: "own" }, part: { projectId: seriesId } }, null, { clock, seedSeries: { seriesId, title: options.custom === undefined ? "Harbor at dawn" : `Editorial fixture ${address.productionId}`, plannedEpisodes: 10 } });
 
-  const budgets = new BudgetRepository(db, address.accountId);
-  if ((await budgets.getStationBudget(address.productionId, SOURCE_STATION)) === null) await budgets.createStationBudget(address.productionId, SOURCE_STATION, SAMPLE_BUDGETS.sources);
-  if ((await budgets.getStationBudget(address.productionId, TAKE_STATION)) === null) await budgets.createStationBudget(address.productionId, TAKE_STATION, SAMPLE_BUDGETS.takes);
+  if (!options.skipAccountSetup) {
+    const budgets = new BudgetRepository(db, address.accountId);
+    if ((await budgets.getStationBudget(address.productionId, SOURCE_STATION)) === null) await budgets.createStationBudget(address.productionId, SOURCE_STATION, SAMPLE_BUDGETS.sources);
+    if ((await budgets.getStationBudget(address.productionId, TAKE_STATION)) === null) await budgets.createStationBudget(address.productionId, TAKE_STATION, SAMPLE_BUDGETS.takes);
 
-  await ensureDocument(db, operationClassSettingsPath(address.accountId), { schemaVersion: 1, revision: 1, classes: Object.fromEntries(Object.entries(OPERATION_CAPS).map(([key, cap]) => [key, { maxOperationMicroUsd: cap }])) });
-  for (const provider of CREDENTIAL_PROVIDERS) {
-    await ensureDocument(db, `providerCredentials/${hostedCredentialDocumentId(address.accountId, provider)}`, { schema: 1, state: "active", revision: 1 });
+    await ensureDocument(db, operationClassSettingsPath(address.accountId), { schemaVersion: 1, revision: 1, classes: Object.fromEntries(Object.entries(OPERATION_CAPS).map(([key, cap]) => [key, { maxOperationMicroUsd: cap }])) });
+    for (const provider of CREDENTIAL_PROVIDERS) {
+      await ensureDocument(db, `providerCredentials/${hostedCredentialDocumentId(address.accountId, provider)}`, { schema: 1, state: "active", revision: 1 });
+    }
   }
 
   for (const doc of options.custom?.documents ?? f3Authored(takeFrames, options.resolution ?? F3_RESOLUTION, generatedTakeFrames, options.substitutions, options.generatedMeasures)) await ensureDocumentRevision(db, address, doc, clock);
@@ -630,7 +632,7 @@ export async function seedF3(db: StateDatabase, options: { readonly clock: () =>
     shotIds,
     cueIds,
     mediaIds: [...studies, "board", "animatic", ...cueIds.map((cueId) => `voice-take/${cueId}/1`), "score-take/1", soundId],
-    stationIds: [SOURCE_STATION, TAKE_STATION],
+    stationIds: options.skipAccountSetup ? [] : [SOURCE_STATION, TAKE_STATION],
   };
 }
 
