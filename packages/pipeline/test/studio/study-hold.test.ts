@@ -57,14 +57,13 @@ const address = { accountId: F3_ACCOUNT_ID, productionId: F3_PRODUCTION_ID };
 const person = { kind: "person", accountId: address.accountId } as const;
 const UNKNOWN = { unknown: true } as const;
 const measured = { kind: "measurement" as const, observedAt: "2026-11-16T00:00:00Z" };
-const entry: CatalogEntry = {
+const falImage: CatalogEntry = {
   schemaVersion: 1, provider: "fal", model: "fal-ai/flux/dev", name: "Test image", identity: UNKNOWN, quoteRate: UNKNOWN,
   operationClasses: ["poc-study", "board-study"], capabilities: Object.fromEntries(MODEL_CAPABILITIES.map((key) => [key, { value: true, source: measured }])) as CatalogEntry["capabilities"],
   limits: { durationSeconds: UNKNOWN, aspectRatios: UNKNOWN, resolutions: UNKNOWN, inputBytes: UNKNOWN, promptChars: UNKNOWN },
   outputHosts: UNKNOWN, rate: { requestsPerMinute: UNKNOWN, concurrentJobs: UNKNOWN }, region: UNKNOWN,
   licence: { commercialUse: { value: "allowed" as const, source: measured } }, deprecation: UNKNOWN, listPrice: UNKNOWN, revision: `sha256:${"2".repeat(64)}`,
 };
-const catalog: ProviderCatalog = { revision: `sha256:${"3".repeat(64)}`, entries: [entry], entry: (provider, model) => provider === entry.provider && model === entry.model ? entry : undefined, forClass: (operationClass) => entry.operationClasses.includes(operationClass) ? [entry] : [] };
 let dir: string | undefined;
 afterEach(async () => { if (dir) await rm(dir, { recursive: true, force: true }); dir = undefined; });
 
@@ -77,7 +76,12 @@ interface World {
 }
 
 /** The F3 production with its shot contracts, board-study caps, a fake image route, and a counting transport. */
-async function world(ownerCanDecide = false): Promise<World> {
+async function world(ownerCanDecide = false, entry: CatalogEntry = falImage): Promise<World> {
+  const catalog: ProviderCatalog = {
+    revision: `sha256:${"3".repeat(64)}`, entries: [entry],
+    entry: (provider, model) => provider === entry.provider && model === entry.model ? entry : undefined,
+    forClass: (operationClass) => entry.operationClasses.includes(operationClass) ? [entry] : [],
+  };
   const db = new MemoryStateDatabase();
   const now = Date.now();
   const clock = () => now;
@@ -94,7 +98,7 @@ async function world(ownerCanDecide = false): Promise<World> {
   await db.transaction(async (tx) => {
     tx.create(studioTitlePath(address.accountId, address.productionId), { format: STUDIO_TITLE_FORMAT, title: "Study hold proof" });
     tx.create(operationClassSettingsPath(address.accountId), { schemaVersion: 1, revision: 1, classes: { "board-study": { maxOperationMicroUsd: 1000 }, "poc-study": { maxOperationMicroUsd: 1000 } } });
-    tx.create(`providerCredentials/${hostedCredentialDocumentId(address.accountId, "fal")}`, { schema: 1, revision: 1, state: "active" });
+    tx.create(`providerCredentials/${hostedCredentialDocumentId(address.accountId, entry.provider)}`, { schema: 1, revision: 1, state: "active" });
   });
   dir = await mkdtemp(join(tmpdir(), "study-hold-"));
   const store = createStudioMediaStore({ db, bucket: "study-hold", driver: new MemoryGcsStorageDriver(), cacheDir: dir, probe: async () => { throw new Error("images need no probe"); } });
@@ -857,7 +861,8 @@ describe("study holds", () => {
     expect(w.sent).toHaveLength(1);
   });
   test("a submitted study polls its acknowledged job after the request moves and keeps the result for cost", async () => {
-    const w = await world();
+    // Atlas returns a pollable job. The fal still route returns its image in the submit response.
+    const w = await world(false, { ...falImage, provider: "atlasCloud", model: "atlas:black-forest-labs/flux-dev" });
     await acceptShotPlan(w.db);
     await requestStoryboard(w.db, null);
     await advanceStudioStudyRequests(w.rt, address, null);
@@ -865,7 +870,9 @@ describe("study holds", () => {
     if (!queued) throw new Error("study was not queued");
     const polls: string[] = [];
     const transport: StudioMediaTransport = {
-      ...wireTransport(w, async () => {}),
+      async prepare(request) {
+        return { operationClass: request.operationClass, transport: { endpointId: "atlas.image", url: "https://api.atlascloud.ai/api/v1/model/generateImage", method: "POST", bodyDigest: operationInputDigest({}) }, handle: request };
+      },
       async send(prepared) {
         await paidFetch(prepared.transport.endpointId, prepared.transport.url, { method: "POST", body: "{}" }, async () => {
           w.sent.push(prepared.handle as StudioMediaRequest);
