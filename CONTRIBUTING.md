@@ -14,7 +14,7 @@ STOOP_FULL=1 stoop run -- bun run studio:build
 stoop run --allow-network -- bun run studio:path
 ```
 
-CI also runs deterministic tests in four Linux shards, excluding files in `scripts/ci/mac-tests.txt`, and runs those files on macOS. See `.github/workflows/ci.yml` for the exact shard and image-build commands and their runner setup.
+CI runs four Linux shards, including real speech recognition with the pinned models. The `images` job runs `document.test.mjs` with Node inside the Linux broker image because the extractor uses `prlimit`. Only the file staging tests in `scripts/ci/mac-tests.txt` need a real macOS filesystem. See `.github/workflows/ci.yml` for the commands.
 
 ## Packs
 
