@@ -21,8 +21,7 @@ function probeMedia(bytes: Uint8Array, ext: "mp4" | "mp3"): {
   const filePath = join(dir, `file.${ext}`);
   try {
     writeFileSync(filePath, bytes);
-    const ffprobe = "/opt/homebrew/bin/ffprobe";
-    const res = spawnSync(ffprobe, [
+    const res = spawnSync(process.env["FFPROBE_PATH"] ?? "ffprobe", [
       "-v",
       "error",
       "-show_entries",
@@ -33,6 +32,7 @@ function probeMedia(bytes: Uint8Array, ext: "mp4" | "mp3"): {
       "json",
       filePath,
     ]);
+    if (res.error) throw res.error;
     if (res.status !== 0) {
       throw new Error(`ffprobe failed: ${res.stderr.toString()}`);
     }

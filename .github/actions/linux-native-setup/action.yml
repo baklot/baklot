@@ -1,5 +1,5 @@
 name: Linux native media setup
-description: Installs the native tools, models and Python environments the verify jobs that run on ubuntu share, with the same pins as macos-native-setup. The caller checks out the repository and installs Bun first (pr.yml pins the Bun version).
+description: Install native tools, speech models and Python environments for the Linux test shards and Studio path. The caller installs Bun first.
 
 runs:
   using: composite

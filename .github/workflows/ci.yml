@@ -13,6 +13,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   STOOP_FULL: ${{ github.event_name == 'schedule' && '1' || '0' }}
+  # The extractor starts the current runtime with Node flags under Linux prlimit.
+  BROKER_DOCUMENT_TEST: packages/bridge/media-fetch-broker/document.test.mjs
 jobs:
   boundary:
     runs-on: ubuntu-latest
@@ -116,23 +118,26 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
         run: |
-          args=()
+          # The images job runs this file with Node inside the broker.
+          args=("--path-ignore-patterns=$BROKER_DOCUMENT_TEST")
           while IFS= read -r line; do
             path="${line%%#*}"
             path="${path%%[[:space:]]*}"
-            if [ -n "$path" ] && [ -f "$path" ]; then args+=("--path-ignore-patterns=$path"); fi
+            if [ -n "$path" ]; then args+=("--path-ignore-patterns=$path"); fi
           done < scripts/ci/mac-tests.txt
           bun scripts/run-deterministic-tests.ts --timeout=75000 --parallel=1 --shard="$SHARD/4" "${args[@]}"
-      # These tests start loopback servers; macOS may run without recording.
-      - name: Test macOS files
+      - name: Test macOS file staging
         if: runner.os == 'macOS'
-        shell: stoop sh --allow-network {0}
+        shell: stoop sh {0}
         run: |
           files=()
           while IFS= read -r line; do
             path="${line%%#*}"
             path="${path%%[[:space:]]*}"
-            if [ -n "$path" ] && [ -f "$path" ]; then files+=("$path"); fi
+            if [ -n "$path" ]; then
+              test -f "$path" || { echo "Missing macOS test: $path" >&2; exit 1; }
+              files+=("$path")
+            fi
           done < scripts/ci/mac-tests.txt
           test "${#files[@]}" -gt 0
           bun scripts/run-deterministic-tests.ts --timeout=75000 --parallel=1 "${files[@]}"
@@ -218,9 +223,19 @@ jobs:
         env:
           STOOP_FULL: '1'
         run: |
-          for file in apps/studio/Dockerfile packages/bridge/inspection-worker.Dockerfile packages/bridge/render-worker.Dockerfile packages/bridge/assembly-worker.Dockerfile packages/bridge/media-fetch-broker/Dockerfile; do
+          for file in apps/studio/Dockerfile packages/bridge/inspection-worker.Dockerfile packages/bridge/render-worker.Dockerfile packages/bridge/assembly-worker.Dockerfile; do
             docker build -f "$file" .
           done
+      # Docker state is external to the trace. Mount the test, not the checkout, over the installed Node app.
+      - name: Test document acquisition in the Linux broker image
+        shell: stoop sh {0}
+        env:
+          STOOP_FULL: '1'
+        run: |
+          docker build -f packages/bridge/media-fetch-broker/Dockerfile -t baklot-broker-test .
+          docker run --rm --network none \
+            --mount "type=bind,src=$PWD/$BROKER_DOCUMENT_TEST,dst=/app/document.test.mjs,readonly" \
+            baklot-broker-test node --test document.test.mjs
       # Docker containers and their image state are external to the trace, so always run.
       - shell: stoop sh {0}
         env:

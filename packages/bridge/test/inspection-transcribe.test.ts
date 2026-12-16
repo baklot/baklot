@@ -23,7 +23,10 @@ const digest = (bytes: Uint8Array) => `sha256:${createHash("sha256").update(byte
 const model = join(homedir(), ".cache/whisper-models/ggml-large-v3-turbo-q5_0.bin");
 const vadModel = join(homedir(), ".cache/whisper/ggml-silero-v5.1.2.bin");
 const whisper = Bun.which("whisper-cli"), vad = Bun.which("whisper-vad-speech-segments");
-const hasRealSpeech = process.platform === "darwin" && existsSync(model) && existsSync(vadModel) && !!whisper && !!vad;
+const hasRealSpeech = existsSync(model) && existsSync(vadModel) && !!whisper && !!vad;
+if (process.env["GITHUB_ACTIONS"] === "true" && process.platform === "linux" && !hasRealSpeech) {
+ throw new Error("Linux CI requires both Whisper tools and the pinned speech models");
+}
 
 interface DecoderServer {
  readonly server: Http2Server;
@@ -148,10 +151,12 @@ describe("inspection transcription", () => {
    server = await decoderServer(dir);
    const client = new IsolatedMediaClient(input, { decoderServiceUrl: server.url, getAuthToken: async () => "test" });
    const result = await client.transcribe({ sourceDigest: source.digest, mediaType: "audio/wav", measuredSourceDurationMs: 1000 }, output);
-   expect(result.transcription).toEqual({ text: "Hello, world!", words: [
-    { text: "Hello,", startMs: 100, endMs: 410, probability: 0.8500000000000001, voiced: true },
-    { text: "world!", startMs: 450, endMs: 910, probability: 0.75, voiced: true },
-   ] });
+   expect(result.transcription).toEqual({
+    text: "Hello, world!", words: [
+     { text: "Hello,", startMs: 100, endMs: 410, probability: 0.8500000000000001, voiced: true },
+     { text: "world!", startMs: 450, endMs: 910, probability: 0.75, voiced: true },
+    ]
+   });
    expect(result.outcome.sourceDigest).toBe(source.digest);
    expect(result.outcome.durationMs).toBe(1000);
    expect(server.metadata()).toEqual({ operation: "transcribe", sourceDigest: source.digest, mediaType: "audio/wav" });

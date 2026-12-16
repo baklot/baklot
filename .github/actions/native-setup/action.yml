@@ -1,5 +1,5 @@
 name: Native media setup
-description: Installs the native tools, models and Python environments the verify jobs share, on whichever runner the job is on (macOS or Linux). One step name, so the trusted gate's per-job step requirement ("Native media setup") holds on both.
+description: Prepare the native dependencies for the tests assigned to this runner.
 
 runs:
   using: composite
