@@ -7,7 +7,7 @@
 
 <img src="docs/site/images/og.jpg" alt="A soundstage door stands half open on a studio lot at night, warm light from the set spilling across wet asphalt." width="1200">
 
-[![Net CI time saved in this repository over the last 30 days](https://metrics.stoop.build/b/d3ch2ckxtwznfr6gzkxahuvbdk.svg)](https://stoop.build/docs/privacy.html#totals)
+[![Net CI time saved in this repository over the last 30 days](https://metrics.stoop.build/b/d3ch2ckxtwznfr6gzkxahuvbdk.svg)](https://metrics.stoop.build/r/d3ch2ckxtwznfr6gzkxahuvbdk)
 
 ### Plan, make and deliver media, with a gate at every station.
 
