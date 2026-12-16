@@ -342,7 +342,7 @@ async function greenlightVersion(
   address,
   stage,
   { release: input.release, eligibleReviewersByRole: input.eligibleReviewersByRole, viewingDigests: [input.digest], workingDocumentsShown: documents },
-  options,
+  { ...options, expectedEpoch: options.expectedEpoch },
  );
 }
 
