@@ -7,6 +7,8 @@
 
 <img src="docs/site/images/og.jpg" alt="A soundstage door stands half open on a studio lot at night, warm light from the set spilling across wet asphalt." width="1200">
 
+[![Net CI time saved in this repository over the last 30 days](https://metrics.stoop.build/b/d3ch2ckxtwznfr6gzkxahuvbdk.svg)](https://stoop.build/docs/privacy.html#totals)
+
 ### Plan, make and deliver media, with a gate at every station.
 
 Baklot is a production engine. A production moves from intent to a cut to a delivered package, and each station holds until its gates are answered by an instrument you wrote or a person you named. Everything particular to your studio, from its pipelines to the providers it may call, lives in a pack, so one engine can run a different studio without changing its source.

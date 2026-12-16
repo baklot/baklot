@@ -15,27 +15,7 @@ function violations(name: string, source: string): string[] {
   const workflow = object(Bun.YAML.parse(source));
   const events = workflow.on;
   const triggers = typeof events === "string" ? [events] : Array.isArray(events) ? events : Object.keys(object(events));
-  if (triggers.some((event: unknown) => event === "pull_request_target" || (event === "workflow_run" && name !== "release-publish.yml" && name !== "stoop-report.yml"))) errors.push("forbidden trigger");
-  if (name === "stoop-report.yml") {
-    const trigger = object(object(events).workflow_run);
-    const jobs = object(workflow.jobs);
-    const report = object(jobs.report);
-    const steps = report.steps;
-    if (triggers.length !== 1 || triggers[0] !== "workflow_run" ||
-        JSON.stringify(trigger.workflows) !== JSON.stringify(["CI"]) ||
-        JSON.stringify(trigger.types) !== JSON.stringify(["completed"]) ||
-        !workflow.permissions || Object.keys(object(workflow.permissions)).length !== 0 ||
-        Object.keys(workflow).some((key) => !["name", "on", "permissions", "concurrency", "jobs"].includes(key)) ||
-        Object.keys(jobs).length !== 1 ||
-        Object.keys(report).some((key) => !["if", "runs-on", "timeout-minutes", "permissions", "steps"].includes(key)) ||
-        report.if !== "github.event.workflow_run.head_repository.full_name == github.repository" ||
-        !Array.isArray(steps) || steps.length !== 1 ||
-        Object.keys(object(steps[0])).some((key) => !["uses", "with"].includes(key)) ||
-        object(steps[0]).uses !== "jwaldrip/stoop/report@a1d92c30808106ded53e4ab19465766fa5f3d659" ||
-        Object.keys(object(object(steps[0]).with)).length !== 1 ||
-        object(object(steps[0]).with).claim !== true ||
-        JSON.stringify(Object.entries(object(report.permissions)).sort()) !== JSON.stringify([["actions", "read"], ["id-token", "write"]])) errors.push("stoop reporter contract");
-  }
+  if (triggers.some((event: unknown) => event === "pull_request_target" || (event === "workflow_run" && name !== "release-publish.yml"))) errors.push("forbidden trigger");
   if (name === "ci.yml") {
     if (triggers.some((event: unknown) => typeof event !== "string" || !["pull_request", "push", "workflow_call", "schedule"].includes(event))) errors.push("unexpected CI trigger");
     const permissions = object(workflow.permissions);
@@ -112,7 +92,6 @@ function violations(name: string, source: string): string[] {
             !(name === "ci.yml" && job && key === "id-token") &&
             !(name === "pages.yml" && job === "deploy" && (key === "pages" || key === "id-token")) &&
             !(name === "pages.yml" && job === "build" && key === "id-token") &&
-            !(name === "stoop-report.yml" && job === "report" && key === "id-token") &&
             !(name === "release-publish.yml" && job === "images" && ["packages", "id-token", "attestations"].includes(key)) &&
             !(name === "release-publish.yml" && job === "promote" && ["contents", "attestations", "id-token"].includes(key)))) errors.push("write permission");
     }
