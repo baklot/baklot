@@ -1,4 +1,4 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import candidateFixture from "../../../contracts/studio/agent-candidate/valid-made.json";
 import { ACCOUNT, ADDRESS, opening, person } from "../../../packages/pipeline/test/studio/fixtures/produce-flow.ts";
 import { agentCandidateHeadPath, agentCandidatePath } from "../../../packages/pipeline/src/hosted/studio/agent-records.ts";
@@ -6,7 +6,8 @@ import { openStudioTakeRound } from "../../../packages/pipeline/src/hosted/studi
 import { studioWebAuthnChallenge } from "../../../packages/pipeline/src/hosted/studio/greenlight.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/title.ts";
 import { acceptedWorld } from "../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
-import { closeMemberWorlds, changedBetween, counterOf, errorOf, fetchCurrentPlayerMedia, prepareCall, recordCall, serveMemberWorld, storeOf, viewOf } from "./member-support.ts";
+import { spend } from "../../../packages/pipeline/test/studio/fixtures/l-prod-spend-setup.ts";
+import { closeMemberWorlds, changedBetween, counterOf, errorOf, fetchCurrentPlayerMedia, prepareCall, recordCall, serveMemberWorld, storeOf, viewOf, type MemberWorld } from "./member-support.ts";
 import { loadStudioReviewState, prepareStudioDecision, readStudioReviewChallenge } from "../../../packages/pipeline/src/hosted/studio/review.ts";
 import { assertionFor } from "./greenlight-support.ts";
 import { studioDigest, studioReviewHeadPath, studioReviewVersionPath, studioReviewVersionStatePath } from "../../../packages/pipeline/src/hosted/studio/contract.ts";
@@ -32,8 +33,19 @@ async function readyWorld() {
   return world;
 }
 
-test("a ready cut opens for the invited approver", async () => {
-  const world = await readyWorld();
+describe("first cut visit", () => {
+  let world: MemberWorld;
+
+  // The first world also builds the client bundle. Keep that setup outside the
+  // HTTP deadline and scope its test grant here, before the preload's beforeEach.
+  beforeAll(async () => {
+    world = await spend(readyWorld);
+  }, 120_000);
+
+  test("a ready cut opens for the invited approver", () => checkFirstVisit(world), 75000);
+});
+
+async function checkFirstVisit(world: MemberWorld) {
   const owner = await viewOf(world, world.owner, "cut-review");
   if (owner.call.kind !== "decide") throw new Error(`owner cut not ready: ${JSON.stringify(owner.call)}`);
   expect(owner.call.starts?.accept ?? null).toBeNull();
@@ -70,7 +82,7 @@ test("a ready cut opens for the invited approver", async () => {
   const recorded = await recordCall(world, world.member, "cut-review", challengeId, assertionFor(world.stack, world.memberAuth, webAuthnChallenge));
   expect(recorded.status, recorded.body).toBe(200);
   expect(JSON.parse(recorded.body).decisionIds.length).toBeGreaterThan(0);
-}, 75000);
+}
 
 test("a ready Cut review refuses the same member's signed take challenge before verification", async () => {
   const w = await readyWorld();
