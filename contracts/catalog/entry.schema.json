@@ -693,7 +693,9 @@
         "outputMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
         "cacheMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
         "cacheCreationMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+        "cacheCreation30mMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
         "cacheCreation1hMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+        "cacheCreation12hMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
         "inputAudioMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
         "cacheAudioMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
         "inputImageMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
@@ -704,7 +706,9 @@
           "outputMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
           "cacheMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
           "cacheCreationMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
-          "cacheCreation1hMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" }
+          "cacheCreation30mMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+          "cacheCreation1hMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+          "cacheCreation12hMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" }
         } } }
       }
     },
@@ -718,7 +722,9 @@
         "outputMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
         "cacheMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
         "cacheCreationMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+        "cacheCreation30mMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
         "cacheCreation1hMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+        "cacheCreation12hMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
         "inputAudioMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
         "cacheAudioMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
         "inputImageMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
@@ -729,7 +735,9 @@
           "outputMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
           "cacheMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
           "cacheCreationMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
-          "cacheCreation1hMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" }
+          "cacheCreation30mMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+          "cacheCreation1hMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" },
+          "cacheCreation12hMicros": { "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/microUsd" }
         } } },
         "discount": { "description": "The row's price.discount, copied as an integer when present; no meaning is claimed for it beside a language card.", "$ref": "https://backlot.local/contracts/studio/common.schema.json#/$defs/nonNegativeInteger" }
       }

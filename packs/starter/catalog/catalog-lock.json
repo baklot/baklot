@@ -4,7 +4,7 @@
   "generator": "scripts/catalog/lock.ts",
   "schemas": {
     "contracts/catalog/catalog-file.schema.json": "sha256:c78c2a4eb77a07af0f1dc73ff30db3c236764dbdce64e72d757b12bb11c373c4",
-    "contracts/catalog/entry.schema.json": "sha256:f0a8c6ce33715a5a49babcc0e6ffdd47f84af1a7d8a9936f4fc9bc04ba39f899"
+    "contracts/catalog/entry.schema.json": "sha256:dc3ccb0fdfaac8c65c5184ae228480ab027a916185c647697999d3683367b0c3"
   },
   "inputs": {
     "affiliates.json": "sha256:ea91f2d6ea3b9bc1874e563cb62240b597920cd6a7198f2511985a3a81db9481",
