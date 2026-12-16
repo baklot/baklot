@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, test } from "bun:test";
 import { BACKLOT_PROVIDER_CATALOG_ENTRY_SCHEMA_SHA256, validateCatalogEntry } from "../src/provider-catalog-entry.ts";
 import { readJson, repoPath, schemaIdOf, validatorFor } from "./contracts/harness.ts";
-import { mediaCatalogFiles } from "../../../apps/studio/proof/fixture-pack/data.ts";
+import { mediaCatalogFiles, textCatalogFile } from "../../../apps/studio/proof/fixture-pack/data.ts";
 
 /** Phase E contract A: the catalog entry mirror, pinned to contracts/catalog/entry.schema.json. */
 
@@ -76,6 +76,43 @@ describe("provider catalog entry mirror", () => {
     entry.mediaInputRates = { image: { value: { inputMicros: 123, cachedInputMicros: null } } };
     expect(validate(entry)).toBe(false);
     expect(validateCatalogEntry(entry).valid).toBe(false);
+  });
+
+  test("language cards keep separate cache write prices at each duration and prompt tier", () => {
+    const validate = validatorFor(schemaIdOf(SCHEMA));
+    const entry = textCatalogFile().entries[0]!;
+    const language = entry.language;
+    const check = (expected: boolean) => {
+      expect(validate(entry)).toBe(expected);
+      const result = validateCatalogEntry(entry);
+      expect(result.valid).toBe(expected);
+      if (result.valid) expect(result.entry.language).toEqual(language);
+    };
+    check(true);
+    for (const name of ["rateCard", "actualRateCard"] as const) {
+      const tier: Obj = { threshold: 1000, inputMicros: 6, outputMicros: 8 };
+      const card: Obj = { inputMicros: 3, outputMicros: 4, promptThresholds: [tier] };
+      asObject(language)[name] = { value: card, source: language.rateCard.source };
+      check(true);
+      for (const rates of [card, tier]) {
+        rates.cacheCreation30mMicros = 0;
+        rates.cacheCreation1hMicros = 5;
+        rates.cacheCreation12hMicros = 9;
+        check(true);
+        for (const field of ["cacheCreation30mMicros", "cacheCreation12hMicros"]) {
+          const valid = rates[field];
+          for (const invalid of [-1, 1.5, "2"]) {
+            rates[field] = invalid;
+            check(false);
+          }
+          rates[field] = valid;
+        }
+        rates.cacheCreation2hMicros = 7;
+        check(false);
+        delete rates.cacheCreation2hMicros;
+      }
+    }
+    check(true);
   });
 
   test("each new capability requires a sourced boolean or an unknown fact", () => {
