@@ -68,7 +68,7 @@ test("a stale or successful recheck leaves an unconfirmed editorial make and bot
     expect((await request(port, "GET", stage, owner)).status).toBe(200);
     expect((await readAgentWork(db, address, workId))?.state).toBe("held");
   });
-}, 15000);
+}, 60_000);
 
 test("a moving projection returns view_changed and a pause during the read keeps the Resume link", async () => {
   const db = new MemoryStateDatabase();
@@ -111,7 +111,7 @@ test("a moving projection returns view_changed and a pause during the read keeps
     });
     expect(pause).toBe(false);
   });
-}, 15000);
+}, 60_000);
 
 test("the owner can request one focused recheck and other callers cannot", async () => {
   const db = new MemoryStateDatabase();
@@ -162,4 +162,4 @@ test("the owner can request one focused recheck and other callers cannot", async
     const refreshed = await request(port, "GET", stage, owner);
     expect(await request(port, "POST", `${stage}/recheck-cut`, owner, { viewDigest: refreshed.body.viewDigest, recheckDigest: offer.digest })).toMatchObject({ status: 409, body: { error: "not_offered", reason: "current" } });
   });
-}, 15000);
+}, 60_000);

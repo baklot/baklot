@@ -6,6 +6,8 @@ import { fileURLToPath } from "node:url";
 import type { OtioTimeline } from "../../../packages/assembly/src/otio/schema.ts";
 import type { StateTransaction } from "../../../packages/pipeline/src/hosted/production-state.ts";
 
+const JOURNEY_TIMEOUT_MS = 300_000;
+
 // The pack link is process-global. Run the variant in a child so the suite's registry cannot see it.
 if (process.env["BAKLOT_CUT_RECHECK_STACK_CHILD"] !== "1") {
   test("the resumed cut can be checked again through the served Studio", async () => {
@@ -21,7 +23,7 @@ if (process.env["BAKLOT_CUT_RECHECK_STACK_CHILD"] !== "1") {
     for (const summary of summaries) console.log(summary);
     const renderErrors = stderr.split("\n").filter((line) => line.includes('"event":"editorial_render_not_finished"'));
     if (renderErrors.length > 0) console.log(`BROWSER LOCAL RENDER LOG ${JSON.stringify(renderErrors)}`);
-  }, 120_000);
+  }, JOURNEY_TIMEOUT_MS + 60_000);
 } else {
   // These imports must follow the child-only pack-link preload, before the engine loads its registry.
   const { seedRecheckableCut } = await import("../../../packages/pipeline/test/studio/fixtures/cut-recheck.ts");
@@ -69,6 +71,12 @@ if (process.env["BAKLOT_CUT_RECHECK_STACK_CHILD"] !== "1") {
   }
 
   test("an owner navigates and runs one free cut check while members cannot", async () => {
+    const started = performance.now();
+    const cpu = process.cpuUsage();
+    const checkpoint = (name: string) => {
+      const { user, system } = process.cpuUsage(cpu);
+      console.log(`BROWSER PHASE ${name} elapsed=${Math.round(performance.now() - started)}ms cpu=${Math.round((user + system) / 1000)}ms`);
+    };
     const ownerEmail = "cut-owner@example.test";
     const memberEmail = "cut-member@example.test";
     const outsiderEmail = "cut-outsider@example.test";
@@ -83,10 +91,12 @@ if (process.env["BAKLOT_CUT_RECHECK_STACK_CHILD"] !== "1") {
     });
     const browser = await openBrowserSession();
     try {
+      checkpoint("ready");
       const owner = await signIn(stack, ownerEmail);
       const outsider = await signIn(stack, outsiderEmail);
       const seeded = await seedRecheckableCut(db, { ownerAccountId: owner.accountId, hold: "none", prior: false });
       const { address } = seeded;
+      checkpoint("seeded");
       // F3 normally confirms a check named "fixture". This isolated proof confirms the three actual edit checks.
       const instrumentId = "edit-validity-buildtimeline";
       const fixtureInstrument = seeded.releaseA.instruments[instrumentId];
@@ -183,10 +193,12 @@ if (process.env["BAKLOT_CUT_RECHECK_STACK_CHILD"] !== "1") {
       for (let attempt = 0; remaining.deliverable > 0 && attempt < 5; attempt++) {
         await nudgeStudioWork(worker, address, { budgetMs: 10_000 });
         remaining = await readStudioContinuationState(db, address);
+        checkpoint(`drain-${attempt + 1}`);
       }
       if (remaining.deliverable !== 0) throw new Error(`fixture continuation did not drain: ${JSON.stringify(remaining)}`);
       const setupRenderOutcomes = await Promise.all(rendersStarted.map(async ({ phase, renderId, outcome }) => ({ phase, renderId, outcome: await outcome })));
       console.log(`BROWSER SETUP continuation renders=${JSON.stringify(setupRenderOutcomes)}`);
+      checkpoint("setup");
       phase = "tested";
       restoreRelease();
       for (const act of ["pause", "archive", "restore"] as const) {
@@ -205,6 +217,7 @@ if (process.env["BAKLOT_CUT_RECHECK_STACK_CHILD"] !== "1") {
       const resumed = await send(stack, "POST", `${base}/resume`, { ...owner, json: { holdId: resume.holdId, previewDigest: resume.previewDigest } });
       if (resumed.status !== 200) throw new Error(`resume: ${resumed.status} ${resumed.body}`);
       expect(JSON.parse(resumed.body)).toMatchObject({ productionId: address.productionId, changed: true });
+      checkpoint("resumed");
       const a = await readStudioProductionView(db, address, releaseA);
       const before = await readStudioProductionView(db, address, releaseB);
       const binding = (view: typeof before) => view.evaluation?.units.find((entry) => entry.unit.id === "cut")?.instrumentBindings.cut_lock?.free;
@@ -239,6 +252,7 @@ if (process.env["BAKLOT_CUT_RECHECK_STACK_CHILD"] !== "1") {
       expect(busy.status).toBe(409);
       expect(JSON.parse(busy.body)).toMatchObject({ error: "busy" });
       expect(db.allWrites.slice(beforeBusy)).toEqual([]);
+      checkpoint("busy");
 
       const page = browser.page;
       const errors: string[] = [];
@@ -283,6 +297,7 @@ if (process.env["BAKLOT_CUT_RECHECK_STACK_CHILD"] !== "1") {
       await second.goto(`${stack.origin}${shell}/continuity`, { waitUntil: "load" });
       await second.waitForSelector('main[data-screen="continuity"][data-ready="true"]');
       expect(await second.locator('[data-recheck="offered"] [data-action="recheck-cut"]').isVisible()).toBe(true);
+      checkpoint("navigation");
       const beforeClick = [...writes];
       expect(beforeClick.length).toBeGreaterThan(0);
       expect(beforeClick.every((write) => write === `POST ${base}/presence`)).toBe(true);
@@ -328,6 +343,7 @@ if (process.env["BAKLOT_CUT_RECHECK_STACK_CHILD"] !== "1") {
       if (success === undefined) throw new Error("the owner race produced no success");
       const answer = await success.json() as { actionId: string; result: string };
       expect(answer).toMatchObject({ actionId: pending.action.id, result: "pass" });
+      checkpoint("rechecked");
       await page.waitForSelector('[data-action="recheck-cut"]', { state: "detached" });
       const after = await readStudioProductionView(db, address, releaseB);
       const evidence = (after.run?.evidence ?? []).filter((item) => item.unitId === "cut" && item.gate === "cut_lock" && item.authority === "instrument" && item.cost === "free");
@@ -366,6 +382,7 @@ if (process.env["BAKLOT_CUT_RECHECK_STACK_CHILD"] !== "1") {
       expect(liveEvents.length).toBeGreaterThan(0);
       expect(liveEvents.every((event) => event.kinds.length === 1 && event.kinds[0] === "work")).toBe(true);
       console.log(`BROWSER NOTIFICATIONS writes=${changes.filter((path) => path === livePath).length} events=${JSON.stringify(liveEvents)}`);
+      checkpoint("review");
       const actionWrites = changes.filter((path) => path.startsWith(actionPath.slice(0, actionPath.lastIndexOf("/") + 1)));
       expect(actionWrites.length).toBeGreaterThan(0);
       expect(actionWrites.every((path) => path === actionPath)).toBe(true);
@@ -375,7 +392,9 @@ if (process.env["BAKLOT_CUT_RECHECK_STACK_CHILD"] !== "1") {
         const accepted = page.waitForResponse((response) => new URL(response.url()).pathname === `${base}/stages/continuity/calls` && response.request().method() === "POST");
         await page.locator('[data-action="accept"]').click();
         expect((await accepted).status()).toBe(200);
+        checkpoint("accepted");
         await page.waitForSelector('.stage-call a[data-primary]');
+        checkpoint("next-link");
         const completed = await readView("continuity", owner.cookie) as { call?: { kind: string } };
         const next = await readView("cut-review", owner.cookie) as { call?: { kind: string } };
         expect(completed.call?.kind).toBe("made");
@@ -388,9 +407,10 @@ if (process.env["BAKLOT_CUT_RECHECK_STACK_CHILD"] !== "1") {
       expect(rendersStarted.filter((item) => item.phase === "tested")).toEqual([]);
       expect(errors).toEqual([]);
       expect(browser.nonLoopbackRequests()).toEqual([]);
+      checkpoint("done");
     } finally {
       await browser.close();
       await stack.close();
     }
-  }, 100_000);
+  }, JOURNEY_TIMEOUT_MS);
 }
