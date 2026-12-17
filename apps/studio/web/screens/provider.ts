@@ -1,6 +1,6 @@
 import type { StudioModelRow, StudioProviderPageView } from "../../../../packages/pipeline/src/hosted/studio/provider-pages.ts";
 import { api, type SessionView } from "../api.ts";
-import { h } from "../dom.ts";
+import { h, svg } from "../dom.ts";
 import { providersApi } from "../providers-api.ts";
 import { keyTestRefusal, passkeyRefusal } from "../refusals.ts";
 import { signWithPasskey } from "../webauthn.ts";
@@ -16,8 +16,10 @@ export type ReloadProvider = (notice: KeyNotice) => Promise<void>;
  * A provider (L-PROV 8.3): the key the studio uses for it (or, for a provider it cannot send work to, why it takes none),
  * what the provider does with the work it is sent, what the account spent with it, and its models by category. The key
  * is hashed in the page, and its plaintext goes only to the save request: never to a view, a log or a stored record.
+ * Each category of models folds under its name and count; `openCategory` (the page's `category` query) is open as drawn,
+ * so a link to it lands on its rows. A single category can still hold hundreds of models.
  */
-export function providerScreen(view: StudioProviderPageView, session: SessionView, reload: ReloadProvider, notice: KeyNotice = null): HTMLElement {
+export function providerScreen(view: StudioProviderPageView, session: SessionView, reload: ReloadProvider, notice: KeyNotice = null, openCategory: string | null = null): HTMLElement {
   return h(
     "div",
     { class: "account stack provider" },
@@ -37,10 +39,22 @@ export function providerScreen(view: StudioProviderPageView, session: SessionVie
       "section",
       { class: "models glass-pane", "aria-labelledby": "models-title" },
       h("h2", { id: "models-title" }, "Models"),
-      view.categories.map((category) => [
-        h("h3", { id: `models-${category.id}-title` }, category.label),
-        h("div", { class: "scrolltable" }, modelTable(category.id === "language", category.models, `models-${category.id}-title`)),
-      ]),
+      view.categories.map((category) => {
+        const chevron = svg("chevron");
+        chevron.classList.add("chev");
+        return h(
+          "details",
+          { class: "model-category", "data-category": category.id, open: category.id === openCategory },
+          h(
+            "summary",
+            null,
+            chevron,
+            h("h3", { id: `models-${category.id}-title` }, category.label),
+            h("span", { class: "model-count" }, category.models.length === 1 ? "1 model" : `${category.models.length} models`),
+          ),
+          h("div", { class: "scrolltable" }, modelTable(category.id === "language", category.models, `models-${category.id}-title`)),
+        );
+      }),
       sourcesBox(view.sources, view.sourceLinks),
     ),
   );

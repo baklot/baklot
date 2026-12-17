@@ -163,8 +163,12 @@
 .more-unmatched > summary { padding: 6px 0; }
 
 /* ---- Set up your studio ------------------------------------------------------------------------------------------ */
-.setup .screen-head > .cap-title-row { margin-top: 14px; }
+/* The title, what the studio can make and the switch share one row, so no gap opens under the title. */
+.setup .screen-head > .cap-title-row { margin-top: 0; }
+.setup .cap-heading > .cov-headline { margin-top: 6px; }
 .setup .cap-heading > .meta { margin: 0; }
+/* The suggested steps under their own heading, apart from the keys above them. */
+.setup .steps-title { margin: 8px 4px -6px; font-size: var(--size-h3); }
 .setup-coverage { padding: 18px 24px; }
 .setup-coverage .cov-list { margin-top: 10px; }
 /* The skipped providers with Bring them back, then the kinds no step can add while they stay skipped. */
@@ -197,10 +201,10 @@
 .setup-keys { padding: 16px 24px 18px; }
 .setup-keys h2 { font-size: var(--size-h3); }
 .key-list { list-style: none; margin: 10px 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 13.5rem), 1fr)); gap: 8px; }
-.key-list li { position: relative; display: flex; align-items: center; justify-content: space-between; gap: 10px; min-height: 44px; padding: 6px 8px 6px 12px; border-radius: var(--r-patch); background: rgb(0 0 0 / 0.28); box-shadow: inset 0 0 0 1px var(--hair); }
-.key-list li:hover, .key-list li:has(a:focus-visible) { box-shadow: inset 0 0 0 1px var(--xenon); }
-.key-list a { min-width: 0; font-weight: 650; color: var(--ink); text-decoration: none; overflow-wrap: anywhere; }
-.key-list a::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }
+.key-list li { display: flex; min-width: 0; }
+.key-list a { flex: 1; display: flex; align-items: center; justify-content: space-between; gap: 10px; min-width: 0; min-height: 44px; padding: 6px 8px 6px 12px; border-radius: var(--r-patch); background: rgb(0 0 0 / 0.28); box-shadow: inset 0 0 0 1px var(--hair); color: var(--ink); text-decoration: none; }
+.key-list a:hover { box-shadow: inset 0 0 0 1px var(--xenon); }
+.key-list .key-name { min-width: 0; font-weight: 650; overflow-wrap: anywhere; }
 .key-list .stamp, .key-list .no-key-word { flex: none; white-space: nowrap; }
 
 /* ---- The category pane ---------------------------------------------------------------------------------------------- */

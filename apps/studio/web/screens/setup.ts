@@ -46,12 +46,11 @@ export function setupScreen(first: StudioSetupView, session: SessionView, use: S
       h(
         "header",
         { class: "screen-head glass-rail stacked" },
-        h("h1", { tabindex: "-1" }, "Set up your studio"),
-        // What the studio can make, beside the switch that changes it, as on Providers.
+        // The title and what the studio can make share a column beside the switch that changes it, as on Providers.
         h(
           "div",
           { class: "cap-title-row" },
-          h("div", { class: "cap-heading" }, h("p", { class: "cov-headline" }, view.coverage.headline), h("p", { class: "meta" }, view.headline)),
+          h("div", { class: "cap-heading" }, h("h1", { tabindex: "-1" }, "Set up your studio"), h("p", { class: "cov-headline" }, view.coverage.headline), h("p", { class: "meta" }, view.headline)),
           useSwitch("setup-use", use, onUse),
         ),
       ),
@@ -64,10 +63,12 @@ export function setupScreen(first: StudioSetupView, session: SessionView, use: S
         coverageList([...view.coverage.kinds.filter((kind) => kind.ready), ...view.coverage.kinds.filter((kind) => !kind.ready && kind.fixable), ...view.coverage.kinds.filter((kind) => !kind.ready && !kind.fixable)]),
       ),
       skippedPane(),
+      // The steps are a suggestion, apart from the keys above: their own visible heading.
+      h("h2", { id: "steps-title", class: "steps-title" }, "Suggested steps"),
       current < steps.length ? null : statusLine(),
       h(
         "ol",
-        { class: "setup-steps", "aria-label": "Recommended steps" },
+        { class: "setup-steps", "aria-labelledby": "steps-title" },
         steps.map((step, index) => (saved !== null && index === 0 ? savedStep(saved, total, index === current) : providerStep(step, index, total, index === current))),
         limitsStep(steps.length, total, current === steps.length),
         doneStep(total, current === total - 1),
@@ -88,7 +89,8 @@ export function setupScreen(first: StudioSetupView, session: SessionView, use: S
       "section",
       { class: "setup-keys glass-pane", "aria-labelledby": "keys-title" },
       h("h2", { id: "keys-title" }, "Your keys"),
-      h("ul", { class: "key-list" }, rows.map((row) => h("li", { "data-key-provider": row.provider }, h("a", { href: row.path }, row.name), keyStamp(row)))),
+      // The whole patch is the link: the name, then the key's stamp.
+      h("ul", { class: "key-list" }, rows.map((row) => h("li", { "data-key-provider": row.provider }, h("a", { href: row.path }, h("span", { class: "key-name" }, row.name), keyStamp(row))))),
     );
   }
 

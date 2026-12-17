@@ -51,7 +51,6 @@ export function pricesScreen(view: StudioPriceIndexView, hooks: PricesHooks): HT
       "header",
       { class: "screen-head glass-rail stacked" },
       h("h1", { tabindex: "-1" }, "Prices"),
-      h("p", { class: "lead" }, "Each provider's price for the same job, and the one the studio would use."),
       h("p", { class: "meta revision", title: view.catalogRevision }, view.catalogLine),
     ),
     controls,
@@ -69,7 +68,9 @@ export function pricesScreen(view: StudioPriceIndexView, hooks: PricesHooks): HT
       "section",
       { class: "price-group glass-pane", "aria-labelledby": `price-group-${index}`, "data-identity": group.identity },
       h("h2", { id: `price-group-${index}` }, group.label, " ", h("code", { class: "id" }, group.identity)),
-      priceTable(group.offers, view, `price-group-${index}`),
+      group.offers.every((offer) => offer.standing === "excluded")
+        ? offerDisclosure(group, view, `price-group-${index}`, `Compare ${group.offers.length} excluded ${group.offers.length === 1 ? "offer" : "offers"}`)
+        : priceTable(group.offers, view, `price-group-${index}`),
     )),
     unmatched === undefined ? null : unmatchedPane(unmatched, view),
   );
@@ -77,14 +78,18 @@ export function pricesScreen(view: StudioPriceIndexView, hooks: PricesHooks): HT
 
 /** The offers the catalog cannot match across providers: each at its own price, folded under the server's count. */
 function unmatchedPane(group: PriceGroup, view: StudioPriceIndexView): HTMLElement {
-  const chevron = svg("chevron");
-  chevron.classList.add("chev");
   return h(
     "section",
     { class: "price-group unmatched glass-pane", "aria-labelledby": "price-unmatched" },
     h("h2", { id: "price-unmatched" }, group.label),
-    h("details", { class: "more-unmatched" }, h("summary", null, chevron, view.unmatchedLine), priceTable(group.offers, view, "price-unmatched")),
+    offerDisclosure(group, view, "price-unmatched", view.unmatchedLine),
   );
+}
+
+function offerDisclosure(group: PriceGroup, view: StudioPriceIndexView, id: string, label: string): HTMLElement {
+  const chevron = svg("chevron");
+  chevron.classList.add("chev");
+  return h("details", { class: "more-unmatched" }, h("summary", null, chevron, label), priceTable(group.offers, view, id));
 }
 
 /**
@@ -92,7 +97,7 @@ function unmatchedPane(group: PriceGroup, view: StudioPriceIndexView): HTMLEleme
  * Each cell's facts sit in one block, so on a phone the column's name stands beside them as a pair.
  */
 function priceTable(offers: readonly StudioPriceIndexOffer[], view: StudioPriceIndexView, labelledBy: string): HTMLElement {
-  const heads = ["Provider", "Model, as the provider names it", view.labels.listed, view.labels.reference, view.labels.standing];
+  const heads = ["Provider", "Provider model", view.labels.listed, view.labels.reference, view.labels.standing];
   return h(
     "table",
     { class: "ledger price-table", "aria-labelledby": labelledBy },

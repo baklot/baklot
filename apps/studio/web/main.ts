@@ -492,8 +492,8 @@ async function renderProvider(context: RouteContext, signedIn: SessionView, noti
   if (view === null || context.signal.aborted) return;
   drawChrome({ place: "providers", inPlace: reloaded });
   const reload = (next: KeyNotice) => renderProvider(context, signedIn, next, true).catch((error: unknown) => failed(error, context.signal));
-  show("provider", view.name, [providerScreen(view, signedIn, reload, notice)], { keepScroll: reloaded });
   const category = context.query.get("category");
+  show("provider", view.name, [providerScreen(view, signedIn, reload, notice, category)], { keepScroll: reloaded });
   if (!reloaded && category !== null) requestAnimationFrame(() => document.getElementById(`models-${category}-title`)?.scrollIntoView());
 }
 

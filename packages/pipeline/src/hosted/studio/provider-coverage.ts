@@ -24,7 +24,7 @@ const CELL_TEXT: Readonly<Record<StudioCapabilityState, string>> = {
  not_offered: "Does not offer this",
  listed: "Listed. The studio cannot use it yet.",
  not_capable: "Its models are not confirmed to do this the way the studio asks",
- held: "The studio holds this route",
+ held: "Held",
  non_commercial_only: "Non-commercial work only: its terms are not confirmed for commercial use",
  needs_key: "Needs your key",
  key_failing: "Your key was refused",
@@ -281,16 +281,15 @@ export async function studioCapabilityMatrix(db: StateDatabase, accountId: strin
  };
 }
 
+const NOT_OFFERED = "Unavailable: no provider offers it.";
+
 /** Why the studio cannot make a kind, when no key, credit or cap would change that. */
 function cannotReason(best: StudioCapabilityCell): string {
  switch (best.state) {
-  case "held": return `The studio cannot make this yet. ${best.text}`;
-  case "non_commercial_only": return best.text.endsWith("prohibit commercial use")
-   ? "The studio cannot make this yet: its terms prohibit commercial use, so it is for non-commercial work only."
-   : "The studio cannot make this yet: its terms are not confirmed for commercial use, so it is for non-commercial work only.";
-  case "listed": return "The studio cannot make this yet: only providers it cannot use yet offer it.";
-  case "not_offered": return "The studio cannot make this yet: no provider offers it.";
-  default: return "The studio cannot make this yet: no model it can use is confirmed to do this the way the studio asks.";
+  case "held": case "non_commercial_only": return best.text;
+  case "listed": return "Only providers not yet supported offer this.";
+  case "not_offered": return NOT_OFFERED;
+  default: return "No supported model is confirmed to handle this request.";
  }
 }
 
@@ -301,7 +300,7 @@ export async function studioCoverage(db: StateDatabase, accountId: string, optio
  const kinds = STUDIO_KINDS.map((kind): StudioCoverageKind => {
   const cells = matrix.rows.map((row) => row.cells.find((cell) => cell.kind === kind.id)!);
   const missingCaps = kind.classes.filter((cls) => caps.get(cls)!.kind === "unset").map((operationClass) => ({ operationClass, label: OPERATION_CLASSES[operationClass].job }));
-  if (cells.length === 0) return { id: kind.id, label: kind.label, state: "not_offered", ready: false, fixable: false, reason: "The studio cannot make this yet: no provider offers it.", path: null, linkText: null, missingCaps, insufficientCaps: [] };
+  if (cells.length === 0) return { id: kind.id, label: kind.label, state: "not_offered", ready: false, fixable: false, reason: NOT_OFFERED, path: null, linkText: null, missingCaps, insufficientCaps: [] };
   const best = cells.reduce((a, b) => rank(a.state) >= rank(b.state) ? a : b);
   const insufficientCaps: { operationClass: OperationClass; label: string; minimumMicroUsd: number }[] = [];
   if (best.state === "ready") {
@@ -333,6 +332,6 @@ export async function studioCoverage(db: StateDatabase, accountId: string, optio
  const addable = kinds.filter((kind) => kind.fixable).map((kind) => studioKindWords(kind.label));
  return {
   headline: `This studio can make ${ready} of ${kinds.length} kinds of work.`, ready, total: kinds.length, kinds,
-  setupLine: addable.length === 0 ? null : `You can add ${studioWordList(addable)} in setup.`,
+  setupLine: addable.length === 0 ? null : `Available through setup: ${addable.join(", ")}.`,
  };
 }
