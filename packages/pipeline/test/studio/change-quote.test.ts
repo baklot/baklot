@@ -876,7 +876,7 @@ describe("recovered interpretation accounting", () => {
    expect(recovered.kind).toBe("proposal");
    expect((await studioSpendPage(db, address)).toSettle).toContainEqual(expect.objectContaining({
     operationId: operation.id, why: "answer_saved", reservedMicros: operation.maximumMicros,
-    whyLine: "The answer was saved, but the cost is not settled. Settling it records the reserved amount as spent.",
+    whyLine: "The answer was saved, but the cost is not settled.",
    }));
    await expect(archiveStudioProduction(rt, address, owner)).rejects.toMatchObject({ code: "busy" });
    if (boundary === "acknowledged") await writeOffManyForRecovery(db, owner, address, operation.id, clock);

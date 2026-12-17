@@ -80,8 +80,8 @@ export function sharedLibraryScreen(view: SharedLibraryView, actions: SharedLibr
   where.addEventListener("change", change);
 
   const lead = own
-    ? "What your series and productions take and keep: characters and voices, intros, looks and rules, music, sources and rights."
-    : `What every production for ${client.title} takes and keeps: its marks and colours, its products, its idents and its rules.`;
+    ? "What your series and productions share: characters, voices, intros, looks, rules, music, sources and rights."
+    : `What every production for ${client.title} shares: marks, colours, products, idents and rules.`;
   const make = h("button", { type: "button", class: "lit", "data-primary": true, "data-action": "new-asset" }, "New shared asset");
   make.addEventListener("click", () => openNewSharedAsset(view, view.where, placeLabel, actions.newAsset));
   return h(

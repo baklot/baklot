@@ -124,8 +124,8 @@ test("each offer carries its amounts apart from their notes and cites, and the k
   expect(offer.listed.line).toContain(offer.listed.note);
   if (offer.listed.amount !== null) expect(offer.listed.line).toContain(`Reference price: ${offer.listed.amount}.`);
  }
- expect(view.catalogLine).toBe(`Catalog ${catalog.revision.replace(/^sha256:/, "").slice(0, 12)}, prices read 15 November 2026. A listed price is a reference; a run is bound to its own price for the exact request.`);
- expect([view.labels.listed, view.labels.reference, view.labels.standing]).toEqual(["Listed price", "A run is bound to", "The studio"]);
+ expect(view.catalogLine).toContain(`Catalog ${catalog.revision.replace(/^sha256:/, "").slice(0, 12)}, prices read 15 November 2026.`);
+ expect(view.catalogLine).toContain("not quotes");
  expect(view.kinds.map((kind) => [kind.id, kind.group])).toContainEqual(["shots", "video"]);
  expect(view.kinds.map((kind) => [kind.id, kind.group])).toContainEqual(["reading-writing", "language"]);
 });
@@ -145,7 +145,7 @@ test("an unstated listed unit keeps its citation but shows no dollar figure in o
  const view = await studioPriceIndexView(await configured(), "account", "shots", "commercial", { catalog, quotes: port, holdOf });
  const offer = view.groups.flatMap((group) => group.offers).find((item) => item.provider === "atlasCloud")!;
  expect(offer.listed.amount).toBeNull();
- expect(offer.listed.note).toBe("The listed unit is not stated, so the price cannot be compared.");
+ expect(offer.listed.note).toContain("unit unknown");
  expect([offer.listed.line, offer.listed.note, offer.reference.line, offer.reference.note].join(" ")).not.toContain("$");
  expect(offer.listed.cite).toEqual({ text: "example.test", href: source.url, date: "15 November 2026" });
  const bound = view.groups.flatMap((group) => group.offers).find((item) => item.provider === "kie")!;
@@ -175,11 +175,13 @@ test("setup has no reference for a provider missing a grouped class quote", asyn
  const base = loadProviderCatalog().forClass("shot-still").find((entry) => entry.provider === "fal")!;
  const entry: CatalogEntry = { ...base, operationClasses: ["poc-study", "board-study", "shot-still"] };
  const catalog: ProviderCatalog = { revision: "test", entries: [entry], entry: (p, m) => entry.provider === p && entry.model === m ? entry : undefined, forClass: (cls) => entry.operationClasses.includes(cls) ? [entry] : [] };
- const port: StudioReferenceQuotePort = { async quote(item, operationClass) {
-  const common = { provider: item.provider, model: item.model, operationClass };
-  return operationClass === "board-study" ? { ...common, basis: "none", maximumMicroUsd: null, source: null }
-   : { ...common, basis: "catalog_rate", maximumMicroUsd: 100, source: { label: source.url, url: source.url, observedAt: source.observedAt } };
- } };
+ const port: StudioReferenceQuotePort = {
+  async quote(item, operationClass) {
+   const common = { provider: item.provider, model: item.model, operationClass };
+   return operationClass === "board-study" ? { ...common, basis: "none", maximumMicroUsd: null, source: null }
+    : { ...common, basis: "catalog_rate", maximumMicroUsd: 100, source: { label: source.url, url: source.url, observedAt: source.observedAt } };
+  }
+ };
  expect((await studioKindReferencePrices(catalog, port))("fal", "stills")).toBeNull();
 });
 

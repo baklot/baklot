@@ -1,6 +1,6 @@
 import { api, ApiError, type SessionView, type StudioProductionFrameView, type StudioResumeDeferral, type StudioResumeItem, type StudioResumePage } from "../api.ts";
 import { followOnWords } from "../frame/pause.ts";
-import { h } from "../dom.ts";
+import { h, svg } from "../dom.ts";
 import { resumeRefusal } from "../refusals.ts";
 import { workspaceHead } from "../review/notes-calls.ts";
 import { ruleRow } from "./providers.ts";
@@ -17,6 +17,13 @@ export interface StudioResumeHooks {
 
 const HEADING = "Review waiting work";
 const KIND: Readonly<Record<StudioResumeItem["kind"], string>> = { agent: "Agent work", renderer: "Render", continuation: "Next step", gate: "Check", study: "Study" };
+/** What Resume does, one fact to a row: what continues, what waits for the next Resume, and what does not wait behind that. */
+const ON_RESUME: readonly (readonly [label: string, fact: string])[] = [
+  ["Continues", "The waiting work above, except what is blocked. Work your own call creates can start."],
+  ["Waits for your next Resume", "New reviews, revisions and checks a next step creates, including after a send-back or reject. Free checks too."],
+  ["Does not wait", "Generation, locks and replans you approved. A waiting check has not started and costs nothing."],
+  ["Approved steps", "A step waiting on work you authorized continues once that work finishes."],
+];
 /** Whether Resume starts a piece: its stamp, its word and its line. Work blocked before the pause stays blocked. */
 const WHEN: Readonly<Record<StudioResumeItem["availability"], readonly [status: "pending" | "held", word: string, line: string]>> = {
   ready: ["pending", "Ready", "Can start after you resume."],
@@ -29,32 +36,41 @@ const COST: Readonly<Record<StudioResumeItem["cost"], string>> = {
   external: "Outside Studio: your connected agent's own costs",
   priced_at_start: "Priced when work starts",
 };
-/** The row a deferral leaves for every piece of waiting work: none of it starts, and all of it is kept for a later Resume. */
-const HELD_BY_DEFERRAL: readonly ["held", string, string] = ["held", "Held", "Stays held. A later Resume, once the plan compiles, can start it."];
+/** What a deferral does to every piece of waiting work, said once over the list; each row then carries only its Held stamp. */
+const HELD_BY_DEFERRAL = "All of it stays held. A later Resume, once the plan compiles, can start it.";
+/**
+ * The alert over Resume without the plan update. The plan-failure pane already names the findings and the way out, so the alert says
+ * only what is refused and what to press; the server's own reason is kept, once, in that pane's fold.
+ */
+const DEFERRED_REFUSAL = "Resume production is unavailable until the plan compiles. You can resume without the plan update.";
 
 /**
- * The compiler's findings, each naming its document and its reason, and what resuming without the plan update does: none of the waiting work
- * starts, the production is active again so its documents can be corrected, and a later Pause and Resume applies the corrected plan.
+ * The compiler's findings, each naming its document and its reason, then the way out as three steps: resume without the plan update
+ * (nothing waiting starts or is lost), correct the documents, then pause and resume so the corrected plan is reviewed first.
  */
-function deferralSection(deferral: StudioResumeDeferral): HTMLElement {
+function deferralSection(deferral: StudioResumeDeferral, reason: string): HTMLElement {
   const more = deferral.omitted === 1 ? "One more finding is" : `${deferral.omitted} more findings are`;
+  const chevron = svg("chevron");
+  chevron.classList.add("chev");
   return h(
     "section",
     { class: "glass-pane page-list resume-defer", "aria-labelledby": "resume-defer-title" },
     h("h2", { id: "resume-defer-title" }, "The plan does not compile"),
-    h("p", null, "Studio could not build the production's plan from its documents, so none of the waiting work can start. This is what it found:"),
+    h("p", null, "No waiting work can start until it does. Studio found:"),
     h("ul", { class: "plan-failures" }, deferral.failures.map((failure) => h(
       "li",
       { "data-document": failure.artifactId },
       failure.artifactId === null ? `${failure.field}: ${failure.reason}` : `${failure.artifactId}: ${failure.reason} (${failure.field})`,
     ))),
     deferral.omitted > 0 ? h("p", { class: "meta" }, `${more} not listed.`) : null,
+    reason === "" ? null : h("details", { class: "refusal-full" }, h("summary", null, chevron, "Studio's full reason"), h("p", null, reason)),
     h(
-      "p",
-      null,
-      "You can resume without the plan update. None of the waiting work starts and none of it is lost: it stays held and appears here again at your next Resume. "
-        + `Once the production is resumed, correct the documents named above${deferral.sharedEditable ? "; the documents it shares with its projects can be corrected now, too" : ""}. `
-        + "Then pause the production and resume it again, and the corrected plan is reviewed before anything starts.",
+      "div",
+      { class: "rules defer-steps" },
+      ruleRow("1. Resume", "Without the plan update, below. The production becomes active; nothing waiting starts or is lost."),
+      ruleRow("2. Correct", "The documents named above, once resumed."),
+      deferral.sharedEditable ? ruleRow("Shared documents", "Documents it shares with its projects can be corrected now.") : null,
+      ruleRow("3. Pause and resume", "The corrected plan is reviewed before anything starts."),
     ),
   );
 }
@@ -74,18 +90,20 @@ export function resumeScreen(frame: StudioProductionFrameView, view: StudioResum
   const limits = `/account/limits?${new URLSearchParams({ productionId })}`;
   const toolbar = h("div", { class: "toolbar" });
   const alert = h("p", { class: "call-alert", role: "alert", hidden: true });
-  // What Resume lets continue, then what can still wait after it; neither promises that held work goes on by itself.
-  const act = h("section", { class: "glass-pane page-list resume-act", "aria-label": "Resume" }, alert, toolbar,
+  // The refusal's box takes the pane's own spacing, so a refusal sits clear of the facts above it and the button below.
+  const alertBox = h("div", { class: "resume-alert", hidden: true }, alert);
+  // What Resume does, read before the button; a refusal sits between them, directly over the button it refuses.
+  const act = h("section", { class: "glass-pane page-list resume-act", "aria-labelledby": "resume-act-title" },
+    h("h2", { id: "resume-act-title" }, deferral === null ? "When you resume" : "Resume without the plan update"),
     deferral === null
-      ? [
-        h("p", { class: "meta" }, "Resume lets the waiting work listed here continue. Work created directly by your own call can start. Reviews and revisions that a next step creates, including after a send-back or a reject, wait for your next Resume, and so do new checks, free ones included."),
-        h("p", { class: "meta" }, "A check that waits for your next Resume has not started and carries no charge, so generation, locks and replans you already approved do not wait behind it. A step you approved that has to wait for work you already authorized to finish waits for that work and continues on its own."),
-      ]
-      : h("p", { class: "meta" }, "Resuming without the plan update makes the production active again so its documents can be corrected. None of the waiting work listed here starts, and all of it stays held for a later Resume."));
+      ? h("div", { class: "rules on-resume" }, ON_RESUME.map(([label, fact]) => ruleRow(label, fact)))
+      : h("p", { class: "meta" }, "Nothing listed here starts. It stays held for a later Resume."),
+    alertBox, toolbar);
   const back = h("a", { class: "button quiet", href: `/studio/${encodeURIComponent(productionId)}` }, "Back to the production");
   const say = (text: string | null, limitsLink = false): void => {
     alert.replaceChildren();
     alert.hidden = text === null;
+    alertBox.hidden = text === null;
     if (text !== null) alert.append(text);
     if (text !== null && limitsLink) alert.append(" ", h("a", { href: limits }, "Spending limits"));
   };
@@ -121,7 +139,7 @@ export function resumeScreen(frame: StudioProductionFrameView, view: StudioResum
     );
   };
   if (view.refusal !== null) {
-    say(view.refusal.message.trim() || "Resume is not available yet. Refresh to see where this production stands.", view.refusal.code === "budget_unavailable");
+    say(deferral === null ? view.refusal.message.trim() || "Resume is not available yet. Refresh to see where this production stands." : DEFERRED_REFUSAL, view.refusal.code === "budget_unavailable");
     const refresh = h("button", { type: "button", class: deferral === null ? "lit" : "quiet", "data-primary": deferral === null, "data-action": "resume-refresh" }, "Refresh");
     refresh.addEventListener("click", () => hooks.refresh());
     if (deferral === null) toolbar.append(refresh, back);
@@ -138,7 +156,7 @@ export function resumeScreen(frame: StudioProductionFrameView, view: StudioResum
   return h(
     "div",
     { class: "frame-content resume-page" },
-    workspaceHead(frame, HEADING, "This production is paused. Nothing on it starts until you resume it."),
+    workspaceHead(frame, HEADING, "Paused. Nothing starts until you resume."),
     alreadyPaused ? h("p", { class: "glass-pane page-notice", role: "status", "data-already-paused": true }, `${frame.title} was already paused, so nothing changed.`) : null,
     h(
       "section",
@@ -148,20 +166,21 @@ export function resumeScreen(frame: StudioProductionFrameView, view: StudioResum
       view.followOn > 0
         ? h("p", { class: "held-count" }, h("span", { class: "stamp", "data-status": "waiting_human" }, "Needs your approval"), h("span", null, followOnWords(view.followOn)))
         : null,
+      deferral === null || view.items.length === 0 ? null : h("p", { class: "meta resume-held-note" }, HELD_BY_DEFERRAL),
       view.items.length === 0
-        ? h("p", { class: "resume-empty" }, "Nothing is waiting. Resume lets new work start on this production again.")
+        ? h("p", { class: "resume-empty" }, "Nothing is waiting. Resume lets new work start again.")
         : h("div", { class: "scrolltable" }, h(
           "table",
           { class: "ledger held-table", "aria-labelledby": "resume-work-title" },
-          h("thead", null, h("tr", null, ["Work", "What it is", "When you resume", "Cost"].map((column) => h("th", { scope: "col" }, column)))),
+          h("thead", null, h("tr", null, ["Work", "Type", "When you resume", "Cost"].map((column) => h("th", { scope: "col" }, column)))),
           h("tbody", null, view.items.map((item) => {
-            const [status, word, line] = deferral === null ? WHEN[item.availability] : HELD_BY_DEFERRAL;
+            const [status, word, line] = deferral === null ? WHEN[item.availability] : ["held", "Held", null] as const;
             return h(
               "tr",
               { "data-item": item.id },
               h("th", { scope: "row" }, item.label),
-              h("td", { "data-label": "What it is" }, KIND[item.kind]),
-              h("td", { "data-label": "When you resume" }, h("div", { class: "held-when" }, h("span", { class: "stamp", "data-status": status }, word), h("span", null, line))),
+              h("td", { "data-label": "Type" }, KIND[item.kind]),
+              h("td", { "data-label": "When you resume" }, h("div", { class: "held-when" }, h("span", { class: "stamp", "data-status": status }, word), line === null ? null : h("span", null, line))),
               h("td", { "data-label": "Cost" }, COST[item.cost]),
             );
           })),
@@ -170,18 +189,18 @@ export function resumeScreen(frame: StudioProductionFrameView, view: StudioResum
     h(
       "section",
       { class: "glass-pane page-list", "aria-labelledby": "resume-spend-title" },
-      h("h2", { id: "resume-spend-title" }, "What it may spend"),
+      h("h2", { id: "resume-spend-title" }, "Spending"),
       h(
         "div",
-        { class: "rules" },
+        { class: "rules spend-rules" },
         ruleRow("Spent", h("span", { class: "num" }, view.amounts.spent)),
         ruleRow("Reserved for work in progress", h("span", { class: "num" }, view.amounts.reserved)),
         ruleRow("Production budget left to reserve", h("span", { class: "num" }, view.amounts.remaining)),
       ),
-      h("p", null, "The remaining budget is shared across the production. When a paid request starts, Studio quotes it and checks the job cap and any stage budget."),
+      h("p", null, "The budget left is shared across the production. Each paid start is quoted, then checked against the job cap and any stage budget."),
       h("p", null, h("a", { href: limits }, "Spending limits")),
     ),
-    deferral === null ? null : deferralSection(deferral),
+    deferral === null ? null : deferralSection(deferral, view.refusal?.message.trim() ?? ""),
     act,
   );
 }
@@ -195,7 +214,7 @@ export function resumeNotPausedScreen(frame: StudioProductionFrameView): HTMLEle
     h(
       "div",
       { class: "glass-pane page-list" },
-      h("p", { class: "resume-not-paused" }, "This production is not paused. Its work runs as it was asked."),
+      h("p", { class: "resume-not-paused" }, "Not paused, so there is nothing to resume. Its work runs as asked."),
       h("p", null, h("a", { href: `/studio/${encodeURIComponent(frame.productionId)}` }, "Open it")),
     ),
   );
@@ -214,8 +233,8 @@ export function resumeDoneScreen(frame: StudioProductionFrameView, deferred = fa
       "p",
       { class: "glass-pane page-notice", role: "status", "data-resumed": true, "data-deferred": deferred },
       deferred
-        ? `${frame.title} is resumed without the plan update. None of its waiting work has started, and all of it stays held for a later Resume. Correct the documents the plan failure named, then pause the production and resume it again so the corrected plan is reviewed before anything starts. `
-        : `${frame.title} is resumed. Its waiting work can continue, except what was blocked, and each paid start is checked against your limits. New reviews, revisions and checks that a next step creates wait for your next Resume, free checks included. A check that waits for your next Resume has not started, so approved generation, locks and replans do not wait behind it, and a step you approved waits for work you authorized to finish and then continues. `,
+        ? `${frame.title} is resumed without the plan update. Nothing waiting has started; it all stays held for a later Resume. Next: correct the documents the plan failure named, then pause and resume again so the corrected plan is reviewed before anything starts. `
+        : `${frame.title} is resumed. Waiting work continues, except what was blocked, and each paid start is checked against your limits. New reviews, revisions and checks a next step creates wait for your next Resume, free checks included; approved generation, locks and replans do not wait behind them. `,
       h("a", { href: `/studio/${encodeURIComponent(frame.productionId)}` }, "Open it"),
     ),
   );

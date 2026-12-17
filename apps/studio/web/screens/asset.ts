@@ -241,7 +241,7 @@ function stillWorking(actions: PageActions): HTMLElement {
   return h(
     "div",
     { class: "still-working", "data-still-working": true },
-    h("p", { class: "call-alert call-notice", role: "status" }, `Still working. This page stopped checking by itself after ${Math.round(MAKING_POLL.deadlineMs / 60_000)} minutes. Refresh to see where it stands.`),
+    h("p", { class: "call-alert call-notice", role: "status" }, `Still working. Checking stopped after ${Math.round(MAKING_POLL.deadlineMs / 60_000)} minutes; refresh to see where it stands.`),
     h("div", { class: "toolbar" }, refresh),
   );
 }
@@ -486,7 +486,7 @@ function valueSection(value: SharedAssetValue): HTMLElement {
       value.uses > 0 && value.costPerUse !== null ? ruleRow("Cost per use", value.costPerUse) : null,
       value.avoided === null ? null : ruleRow("Regeneration avoided", value.avoided),
     ),
-    value.avoided === null ? null : h("p", { class: "hint" }, "Regeneration avoided is an estimate, not a charge and not a profit: each verified use after the first would otherwise have made that version again."),
+    value.avoided === null ? null : h("p", { class: "hint" }, "Regeneration avoided is an estimate, not a charge or a profit: each verified use after the first would otherwise have made that version again."),
     value.versions.length === 0
       ? null
       : h(

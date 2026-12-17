@@ -1079,7 +1079,7 @@ test("a captured failed or cancelled Oxen response can be attested and replayed 
     expect(snapshot).toMatchObject({ failureRecordDigest: digest, pollEvidenceDigest, status, providerJobId: "oxen-job-1" });
     const providerFailure = (address: typeof METERED_ADDRESS, id: string) => prepareStudioProviderFailure(db, media, address, id);
     const line = (await studioSpendPage(db, METERED_ADDRESS, { providerFailure })).toSettle[0]?.whyLine;
-    expect(line).toBe(`The provider reported this job ${status === "cancelled" ? "was cancelled" : "failed"}. Settling it records the reserved amount as spent.`);
+    expect(line).toBe(`The provider reported this job ${status === "cancelled" ? "was cancelled" : "failed"}.`);
     expect(await db.get<ProviderOperation>(hostedOperationPath(METERED_ACCOUNT, operation.id))).toMatchObject({ state: "acknowledged", actualMicros: null });
     expect(await budget.getProductionBudget(METERED_PRODUCTION)).toMatchObject({ spentMicros: 0, reservedMicros: 530_000 });
   }

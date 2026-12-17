@@ -14,6 +14,7 @@ import { checkProviderCatalog } from "../../src/hosted/provider-catalog.ts";
 import { studioClassReadiness } from "../../src/hosted/studio/class-readiness.ts";
 import { studioPriceIndexView } from "../../src/hosted/studio/price-index.ts";
 import { studioCapabilityMatrix, studioCoverage } from "../../src/hosted/studio/provider-coverage.ts";
+import { studioSetupView } from "../../src/hosted/studio/provider-setup.ts";
 
 /**
  * The public starter pack ships no provider. These tests run the engine surfaces that read the catalog (selection,
@@ -62,6 +63,9 @@ test("the capability matrix offers nothing and the coverage reports no kind of w
   const coverage = await studioCoverage(db, account, { ...options, matrix });
   expect(coverage.headline).toBe(`This studio can make 0 of ${STUDIO_KINDS.length} kinds of work.`);
   expect(coverage.kinds.every((kind) => kind.state === "not_offered" && !kind.ready && kind.reason.includes("no provider offers it"))).toBe(true);
+  const setup = await studioSetupView(db, account, { ...options, matrix, coverage, priceOf: () => null });
+  expect(setup.keyProviders).toEqual([]);
+  expect(setup.steps).toEqual([]);
 });
 
 test("the price index lists no offer and picks nothing for any kind of work", async () => {

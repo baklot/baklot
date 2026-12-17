@@ -273,7 +273,7 @@ describe("E11b: a studio fal still settles from its billing event or its operato
   const options = { ...invoiceOptions([]), resolveCredential: async () => KEY, fetchImpl: billingFetch([]) };
   expect(await settleStudioOpenOperations(db, address, options)).toMatchObject([{ status: "waiting", reason: "billing_event_pending" }]);
   expect(await readStudioSettlementHold(db, ACCOUNT, op.id)).toMatchObject({ reason: "billing_pending" });
-  expect((await studioSpendPage(db, address)).toSettle).toMatchObject([{ operationId: op.id, why: "billing_pending", whyLine: "The provider has not reported a charge yet. It records the reserved amounts as spent." }]);
+  expect((await studioSpendPage(db, address)).toSettle).toMatchObject([{ operationId: op.id, why: "billing_pending", whyLine: "The provider has not reported a charge yet." }]);
   const actor = { kind: "person", accountId: ACCOUNT } as const;
   const authority = personAccountAuthority;
   const prepared = await prepareOwnerAct(db, ACCOUNT, { actor, act: { kind: "write_off", operationId: op.id } }, { authority, clock: () => CLOCK_MS });
@@ -295,7 +295,7 @@ describe("E11b: a studio fal still settles from its billing event or its operato
   const pendingOptions = { ...invoiceOptions([]), resolveCredential: async () => KEY, fetchImpl: billingFetch([]) };
   expect(await settleStudioOperation(db, address, op.id, pendingOptions)).toMatchObject({ status: "waiting", reason: "billing_event_pending" });
   expect(await readStudioSettlementHold(db, ACCOUNT, op.id)).toMatchObject({ reason: "billing_pending" });
-  expect((await studioSpendPage(db, address)).toSettle).toMatchObject([{ operationId: op.id, why: "billing_pending", whyLine: "The provider has not reported a charge yet. It records the reserved amounts as spent." }]);
+  expect((await studioSpendPage(db, address)).toSettle).toMatchObject([{ operationId: op.id, why: "billing_pending", whyLine: "The provider has not reported a charge yet." }]);
   const actor = { kind: "person", accountId: ACCOUNT } as const;
   const authority = personAccountAuthority;
   const prepared = await prepareOwnerAct(db, ACCOUNT, { actor, act: { kind: "write_off", operationId: op.id } }, { authority, clock: () => CLOCK_MS });

@@ -85,7 +85,7 @@ function exclusionLine(code: string | undefined): string {
   case "credential_missing": case "credential_revoked": return "Excluded: the provider key is not saved.";
   case "credential_failing": return "Excluded: the provider refused the key.";
   case "capability_missing": return "Excluded: the model cannot do this work.";
-  case "capability_unknown": return "Excluded: the model's ability to do this work is not confirmed.";
+  case "capability_unknown": return "Excluded: capability unconfirmed.";
   case "removal_date_passed": return "Excluded: the model is retired.";
   case "no_quote": case "invalid_quote": return "Excluded: no comparable reference price is known.";
   case "not_permitted": return "Excluded: the studio cannot use this route.";
@@ -117,7 +117,7 @@ export async function studioPriceIndexView(db: StateDatabase, accountId: string,
   const rate = "value" in entry.listPrice ? entry.listPrice.value : null;
   const unstated = rate?.unit === "unstated";
   const rateWords = rate === null || unstated ? null : `${studioMoney(rate.amountMicroUsd)} ${units[rate.unit]}${rate.outputAmountMicroUsd === undefined ? "" : ` and ${studioMoney(rate.outputAmountMicroUsd)} per million output tokens`}`;
-  const listedNote = unstated ? "The listed unit is not stated, so the price cannot be compared." : rateWords === null ? "Listed price unknown." : `${rateWords}.${listed === null ? " Reference price cannot be compared." : ""}`;
+  const listedNote = unstated ? "Not comparable: unit unknown." : rateWords === null ? "Listed price unknown." : `${rateWords}.${listed === null ? " Reference price cannot be compared." : ""}`;
   const listedLine = `${rateWords === null ? listedNote : `Listed price: ${rateWords}.${listed === null ? " Reference price cannot be compared." : ` Reference price: ${studioMoney(listed)}.`}`} ${sourceLine(listedSource)}`;
   const tier = "value" in entry.quoteRate ? entry.quoteRate.value.tier : null;
   const tierLine = tier === null ? "" : ` The sourced rate is for the ${tier} tier.`;
@@ -133,7 +133,7 @@ export async function studioPriceIndexView(db: StateDatabase, accountId: string,
   // A reference with no bound price cannot be compared, so the offer is excluded even where its class is not ranked (Checks).
   const unbound = quote.basis === "none";
   const status: StudioPriceIndexOffer["standing"] = isPick ? "picked" : isFallback ? "fallback" : excluded || unbound ? "excluded" : "eligible";
-  const standingLine = status === "picked" ? "Picked for the reference job." : status === "fallback" ? "Fallback for the reference job." : status === "eligible" ? "Eligible for the reference job." : hold?.kind === "deferred" || hold?.kind === "mesh_delivery" ? `Excluded: the studio holds this route: ${hold.reason}.` : excluded ? exclusionLine(excluded.code) : "Excluded: no bound price is confirmed.";
+  const standingLine = status === "picked" ? "Estimate pick" : status === "fallback" ? "Fallback" : status === "eligible" ? "Eligible" : hold?.kind === "deferred" || hold?.kind === "mesh_delivery" ? `Excluded: ${hold.reason}.` : excluded ? exclusionLine(excluded.code) : "Excluded: no bound price is confirmed.";
   const identity = "value" in entry.identity ? entry.identity.value : null;
   if (identity === null) unmatchedCount++;
   const key = identity === null ? "unmatched" : `identity:${identity.id}`;
@@ -155,8 +155,8 @@ export async function studioPriceIndexView(db: StateDatabase, accountId: string,
  const pick = pickedEntry === undefined ? (OPERATION_CLASSES[cls].routedByPrice ? "No estimate pick is available for this work." : "Checks keep the model their controls were confirmed on.") : `The estimate picks ${pickedEntry.name} on ${loadStudioPack().code.providerData.records[pickedEntry.provider]?.name ?? pickedEntry.provider} at ${amount === null ? "an unknown price" : studioMoney(amount)}, based on ${studioQuoteBasis(pickedQuote)}.${studioCeilingCaveat(pickedEntry, cls, pickedQuote)}${pickedHold?.kind === "result_route_unverified" ? ` The studio holds this route: ${pickedHold.reason}.` : ""}`;
  return {
   kind: kind.id, kindLabel: kind.label, use, title: "Prices", referenceJob: loadStudioPack().code.providerData.categories.find((category) => category.id === kind.category)?.referenceWords ?? "No reference job configured.",
-  referenceClass: cls, referenceClassLine: `This estimate uses ${OPERATION_CLASSES[cls].job.toLowerCase()} as its reference for this kind of work.`,
-  labels: { work: "Kind of work", use: "Use", listed: "Listed price", reference: "A run is bound to", standing: "The studio", fallbacks: "Fallback order", noFallbacks: "No fallback is available for this estimate.", revision: "Catalog revision" },
+  referenceClass: cls, referenceClassLine: `Based on ${OPERATION_CLASSES[cls].job.toLowerCase()}.`,
+  labels: { work: "Kind of work", use: "Use", listed: "Listed price", reference: "Run price", standing: "Status", fallbacks: "Fallback order", noFallbacks: "No fallback available.", revision: "Catalog revision" },
   kinds: STUDIO_KINDS.map(({ id, label, category }) => ({ id, label, group: loadStudioPack().code.providerData.categories.find((item) => item.id === category)?.label ?? category })), uses: [{ id: "commercial", label: "Commercial" }, { id: "non_commercial", label: "Noncommercial" }],
   pick, runDifference: atlasPicks ? "Atlas Cloud prices the exact request when it runs, so a run may pick it." : "This estimate is for the reference job. A run is priced for its own request.", fallbackOrder: selected?.fallbacks.map((item) => `${catalog.entry(item.provider, item.model)?.name ?? item.model} on ${loadStudioPack().code.providerData.records[item.provider]?.name ?? item.provider}`) ?? [],
   catalogRevision: catalog.revision, catalogLine: catalogLine(catalog.revision, studioReadRange(readDays)),
@@ -165,7 +165,7 @@ export async function studioPriceIndexView(db: StateDatabase, accountId: string,
 }
 
 function catalogLine(revision: string, read: string | null): string {
- return `Catalog ${revision.replace(/^sha256:/, "").slice(0, 12)}${read === null ? "" : `, prices read ${read}`}. A listed price is a reference; a run is bound to its own price for the exact request.`;
+ return `Catalog ${revision.replace(/^sha256:/, "").slice(0, 12)}${read === null ? "" : `, prices read ${read}`}. Listed prices are estimates, not quotes.`;
 }
 
 /** The cheapest known reference per provider and kind for setup's tie-break. */

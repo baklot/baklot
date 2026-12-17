@@ -45,7 +45,7 @@ export function capabilitiesSection(matrix: StudioCapabilityMatrix, coverage: St
     matrixCards(matrix),
     h(
       "details",
-      { class: "legend-box", open: true },
+      { class: "legend-box" },
       h("summary", null, chevron(), "What the marks mean"),
       h("dl", { class: "legend" }, matrix.legend.map((item) => h("div", null, h("dt", null, stateMark(item.state), item.label), h("dd", null, item.line)))),
       h("p", { class: "meta" }, matrix.legendNote),
@@ -101,7 +101,7 @@ export function coverageList(kinds: readonly StudioCoverageKind[]): HTMLUListEle
 }
 
 /** The key's stamp in the row: the server's word on its status patch, or plain words for a provider that takes no key. */
-function keyStamp(row: StudioCapabilityRow): HTMLElement {
+export function keyStamp(row: Pick<StudioCapabilityRow, "key">): HTMLElement {
   return row.key.status === null ? h("span", { class: "meta no-key-word" }, row.key.stamp) : h("span", { class: "stamp", "data-status": row.key.status }, row.key.stamp);
 }
 

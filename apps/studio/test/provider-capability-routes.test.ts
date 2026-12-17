@@ -39,7 +39,14 @@ test("owners see matrix and coverage and can skip and resume setup; members see 
   expect(nonCommercial.matrix.use).toBe("non_commercial");
   const setup = await request("GET", paths[2]!, session);
   expect(setup.status).toBe(200);
-  const steps = parsed<StudioSetupView>(setup).steps;
+  const { steps, keyProviders } = parsed<StudioSetupView>(setup);
+  const directory = page.matrix.rows.filter((row) => row.routed).map(({ provider, name, path, key }) => ({ provider, name, path, key }));
+  expect(keyProviders).toEqual(directory);
+  for (const id of ["atlasCloud", "oxen"]) {
+   expect(keyProviders.find((row) => row.provider === id)?.path).toBe(`/account/providers/${id}`);
+  }
+  const personal = parsed<StudioSetupView>(await request("GET", `${paths[2]}?use=non_commercial`, session));
+  expect(personal.keyProviders).toEqual(directory);
   expect(steps.length).toBeGreaterThan(0);
   const selected = steps[0]!.provider;
   const skipPath = "/api/studio/account/setup/skip";
@@ -53,6 +60,7 @@ test("owners see matrix and coverage and can skip and resume setup; members see 
   const after = parsed<StudioSetupView>(await request("GET", paths[2]!, session));
   expect(after.skipped.map((row) => row.provider)).toContain(selected);
   expect(after.steps.map((step) => step.provider)).not.toContain(selected);
+  expect(after.keyProviders).toEqual(directory);
   const resumed = parsed<StudioSetupView>(await request("POST", skipPath, session, { provider: selected, skipped: false }));
   expect(resumed.steps.map((step) => step.provider)).toContain(selected);
  });

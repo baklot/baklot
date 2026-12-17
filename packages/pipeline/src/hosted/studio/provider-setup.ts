@@ -5,7 +5,7 @@ import { STUDIO_KEY_PROVIDERS } from "../../../../core/src/provider-endpoints.ts
 import { probeDestinationOf } from "../../../../core/src/provider-probes.ts";
 
 import { hostedAccountKey, StateConflict, type StateDatabase } from "../production-state.ts";
-import { studioCapabilityMatrix, studioCoverage, studioKindWords, studioWordList, type StudioCapabilityMatrix, type StudioCapabilityState, type StudioCoverage, type StudioCoverageOptions } from "./provider-coverage.ts";
+import { studioCapabilityMatrix, studioCoverage, studioKindWords, studioWordList, type StudioCapabilityMatrix, type StudioCapabilityRow, type StudioCapabilityState, type StudioCoverage, type StudioCoverageOptions } from "./provider-coverage.ts";
 import { studioMoney } from "./stage-view.ts";
 
 export type StudioReferencePrice = (provider: string, kind: StudioKindId) => number | null;
@@ -14,6 +14,8 @@ export interface StudioSetupView {
  readonly title: string;
  readonly headline: string;
  readonly coverage: StudioCoverage;
+ /** All providers that accept keys, including those not needed for the suggested steps. */
+ readonly keyProviders: readonly Pick<StudioCapabilityRow, "provider" | "name" | "path" | "key">[];
  readonly steps: readonly {
   readonly provider: string; readonly name: string; readonly title: string;
   /** Each kind this step adds, with the provider's own cell state for it. */
@@ -182,10 +184,11 @@ export async function studioSetupView(db: StateDatabase, accountId: string, opti
  const limits = limitKinds.length === 0 ? null : { title: "Set the making caps", classes: limitKinds.flatMap((kind) => [...kind.missingCaps, ...kind.insufficientCaps.map(({ operationClass, label }) => ({ operationClass, label }))]), path: "/account/limits", text: "Set the making caps" };
  const limitsLine = limitKinds.some((kind) => kind.insufficientCaps.length > 0) ? `Check the making caps for ${studioWordList(limitKinds.map((kind) => studioKindWords(kind.label)))} before spending.`
   : limitKinds.length > 0 ? `Nothing is spent on ${studioWordList(limitKinds.map((kind) => studioKindWords(kind.label)))} until each has a making cap.`
-  : coverage.ready > 0 ? "Every kind of work the studio can make has a making cap." : "Each kind of work you add needs a making cap before anything is spent on it.";
+   : coverage.ready > 0 ? "Every kind of work the studio can make has a making cap." : "Each kind of work you add needs a making cap before anything is spent on it.";
  const skippedNames = skipped.map((provider) => loadStudioPack().code.providerData.records[provider]!.name);
  return {
   title: "Set up providers", headline: studioSetupHeadline(chosenRows.length, wanted.length, wanted.filter((id) => !universe.includes(id)).map((id) => STUDIO_KINDS.find((kind) => kind.id === id)!.label)), coverage, steps, limits, limitsLine,
+  keyProviders: matrix.rows.filter((row) => row.routed).map(({ provider, name, path, key }) => ({ provider, name, path, key })),
   skipped: skipped.map((provider) => ({ provider, name: loadStudioPack().code.providerData.records[provider]!.name, text: `${loadStudioPack().code.providerData.records[provider]!.name} is skipped.`, resumeText: `Include ${loadStudioPack().code.providerData.records[provider]!.name}` })),
   skippedLine: skippedNames.length === 0 ? null : `Skipped: ${studioWordList(skippedNames)}.`,
   uncovered: wanted.filter((id) => !universe.includes(id)).map((id) => ({ id, label: STUDIO_KINDS.find((kind) => kind.id === id)!.label, reason: "Every provider that could cover this is skipped." })),

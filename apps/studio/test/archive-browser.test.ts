@@ -838,8 +838,10 @@ describe("Archive in the browser", () => {
       ["agent:work_2", "Script: review", "Agent work", "WaitingStarts after the work it waits for.", "Outside Studio: your connected agent's own costs"],
       ["renderer:step_1", "Shot SH071: still renderer", "Render", "BlockedBlocked before the pause. Resume does not start it.", "Priced when work starts"],
     ]);
-    expect(await page.$$eval("main .resume-page .rule", (rules) => rules.map((rule) => rule.textContent))).toEqual(["Spent$0.40", "Reserved for work in progress$0.10", "Production budget left to reserve$4.50"]);
-    expect(await page.textContent('main section[aria-labelledby="resume-spend-title"] p')).toBe("The remaining budget is shared across the production. When a paid request starts, Studio quotes it and checks the job cap and any stage budget.");
+    expect(await page.$$eval("main .resume-page .spend-rules .rule", (rules) => rules.map((rule) => rule.textContent))).toEqual(["Spent$0.40", "Reserved for work in progress$0.10", "Production budget left to reserve$4.50"]);
+    expect(await page.textContent('main section[aria-labelledby="resume-spend-title"] p')).toBe("The budget left is shared across the production. Each paid start is quoted, then checked against the job cap and any stage budget.");
+    // What Resume does is read as rows over the button, with any refusal directly above it.
+    expect(await page.evaluate(() => Array.from(document.querySelector("main .resume-act")?.children ?? [], (child) => child.tagName === "H2" ? `h2:${child.textContent}` : child.className))).toEqual(["h2:When you resume", "rules on-resume", "resume-alert", "toolbar"]);
     expect(await page.getAttribute('main .resume-page a[href^="/account/limits"]', "href")).toBe("/account/limits?productionId=prod_night");
     expect(await page.locator("main .paused-line").count()).toBe(0);
 
@@ -855,7 +857,7 @@ describe("Archive in the browser", () => {
     resumeStub.changed = true;
     const reads = resumeStub.reads;
     await page.click('main [data-action="resume-refresh"]');
-    await page.waitForFunction(() => document.querySelectorAll("main .resume-page .rule")[2]?.textContent === "Production budget left to reserve$1.50");
+    await page.waitForFunction(() => document.querySelectorAll("main .resume-page .spend-rules .rule")[2]?.textContent === "Production budget left to reserve$1.50");
     expect([resumeStub.reads, resumeStub.posts.length]).toEqual([reads + 1, 1]);
     await page.dblclick('main [data-action="resume"]');
     await page.waitForSelector("main .page-notice[data-resumed]");
@@ -863,12 +865,12 @@ describe("Archive in the browser", () => {
       notice: document.querySelector("main .page-notice[data-resumed]")?.textContent ?? null,
       open: document.querySelector("main .page-notice[data-resumed] a")?.getAttribute("href") ?? null,
       paused: document.querySelectorAll("main .paused-line").length,
-    }))).toEqual({ notice: "Overnight, Episode 2 is resumed. Its waiting work can continue, except what was blocked, and each paid start is checked against your limits. New reviews, revisions and checks that a next step creates wait for your next Resume, free checks included. A check that waits for your next Resume has not started, so approved generation, locks and replans do not wait behind it, and a step you approved waits for work you authorized to finish and then continues. Open it", open: "/studio/prod_night", paused: 0 });
+    }))).toEqual({ notice: "Overnight, Episode 2 is resumed. Waiting work continues, except what was blocked, and each paid start is checked against your limits. New reviews, revisions and checks a next step creates wait for your next Resume, free checks included; approved generation, locks and replans do not wait behind them. Open it", open: "/studio/prod_night", paused: 0 });
     expect(resumeStub.posts.slice(1)).toEqual([{ path: "/api/studio/productions/prod_night/resume", body: { holdId: HOLD_ID, previewDigest: `sha256:${"b".repeat(64)}` }, csrf: CSRF }]);
 
     // A production that is not paused has nothing to resume.
     await open(page, "/studio/prod_night/resume", "resume");
-    expect(await page.textContent("main .resume-not-paused")).toBe("This production is not paused. Its work runs as it was asked.");
+    expect(await page.textContent("main .resume-not-paused")).toBe("Not paused, so there is nothing to resume. Its work runs as asked.");
     expect(await page.locator('main [data-action="resume"]').count()).toBe(0);
   }, TIMEOUT_MS);
 
@@ -877,17 +879,35 @@ describe("Archive in the browser", () => {
     Object.assign(resumeStub, { reads: 0, posts: [], refusals: [], changed: false });
     Object.assign(production("prod_night"), { paused: true, heldFollowOn: 2, planFailure: true });
     await open(page, "/studio/prod_night/resume", "resume");
-    // The refusal stays in the compiler's own words, with each finding named, and every piece of waiting work is listed as held.
-    expect(await page.textContent("main .resume-act .call-alert")).toBe(PLAN_REFUSAL);
+    // The alert over the button says what is refused and what to press. The findings are named once in the plan pane, the server's
+    // whole reason is folded there once, and the waiting work is said to be held once over its rows.
+    expect(await page.textContent("main .resume-act .call-alert")).toBe("Resume production is unavailable until the plan compiles. You can resume without the plan update.");
+    expect(await page.getAttribute("main .resume-act .call-alert", "role")).toBe("alert");
+    expect(await page.evaluate(() => {
+      const fold = document.querySelector<HTMLDetailsElement>("main .resume-defer details.refusal-full");
+      return { open: fold?.open ?? null, summary: fold?.querySelector("summary")?.textContent ?? null, reason: fold?.querySelector("p")?.textContent ?? null, alerts: document.querySelectorAll('main [role="alert"]:not([hidden])').length };
+    })).toEqual({ open: false, summary: "Studio's full reason", reason: PLAN_REFUSAL, alerts: 1 });
+    expect(await page.locator("main .resume-defer details.refusal-full p").isVisible()).toBe(false);
+    await page.click("main .resume-defer details.refusal-full summary");
+    // The fold flows open rather than cutting; once settled, the whole reason is shown.
+    await page.waitForFunction(() => document.querySelector("main details.refusal-full p")?.checkVisibility() === true);
+    expect(await page.locator("main .resume-defer details.refusal-full p").isVisible()).toBe(true);
+    expect((await page.textContent("main")) ?? "").not.toContain("Stays held. A later Resume");
     expect(await page.$$eval("main .plan-failures li", (items) => items.map((item) => item.textContent))).toEqual([
       "script: names no beat of the beat map: missing-beat (lines[0].beatId)",
       "beats: a second finding with no document",
     ]);
     expect(await page.textContent("main .resume-defer .meta")).toBe("2 more findings are not listed.");
-    expect(await page.$$eval("main .held-table tbody tr", (rows) => rows.map((row) => row.children[2]?.textContent))).toEqual(
-      Array.from({ length: 4 }, () => "HeldStays held. A later Resume, once the plan compiles, can start it."),
-    );
-    expect(await page.textContent("main .resume-act .meta")).toBe("Resuming without the plan update makes the production active again so its documents can be corrected. None of the waiting work listed here starts, and all of it stays held for a later Resume.");
+    expect(await page.textContent("main .resume-held-note")).toBe("All of it stays held. A later Resume, once the plan compiles, can start it.");
+    expect(await page.$$eval("main .held-table tbody tr", (rows) => rows.map((row) => row.children[2]?.textContent))).toEqual(Array.from({ length: 4 }, () => "Held"));
+    expect(await page.textContent("main .resume-act .meta")).toBe("Nothing listed here starts. It stays held for a later Resume.");
+    expect(await page.textContent("main .resume-act h2")).toBe("Resume without the plan update");
+    expect(await page.$$eval("main .resume-defer .defer-steps .rule", (rules) => rules.map((rule) => rule.textContent))).toEqual([
+      "1. ResumeWithout the plan update, below. The production becomes active; nothing waiting starts or is lost.",
+      "2. CorrectThe documents named above, once resumed.",
+      "Shared documentsDocuments it shares with its projects can be corrected now.",
+      "3. Pause and resumeThe corrected plan is reviewed before anything starts.",
+    ]);
     expect(await page.locator('main [data-action="resume"]').count()).toBe(0);
     expect(await page.$$eval("main .resume-act .toolbar button", (buttons) => buttons.map((button) => [button.getAttribute("data-action"), button.hasAttribute("data-primary")]))).toEqual([["resume-defer", true], ["resume-refresh", false]]);
 
@@ -909,7 +929,7 @@ describe("Archive in the browser", () => {
       deferred: document.querySelector("main .page-notice[data-resumed]")?.hasAttribute("data-deferred") ?? null,
       open: document.querySelector("main .page-notice[data-resumed] a")?.getAttribute("href") ?? null,
     }))).toEqual({
-      notice: "Overnight, Episode 2 is resumed without the plan update. None of its waiting work has started, and all of it stays held for a later Resume. Correct the documents the plan failure named, then pause the production and resume it again so the corrected plan is reviewed before anything starts. Open it",
+      notice: "Overnight, Episode 2 is resumed without the plan update. Nothing waiting has started; it all stays held for a later Resume. Next: correct the documents the plan failure named, then pause and resume again so the corrected plan is reviewed before anything starts. Open it",
       deferred: true, open: "/studio/prod_night",
     });
     const body = { holdId: HOLD_ID, previewDigest: `sha256:${"a".repeat(64)}`, deferPlanUpdate: true };
@@ -1370,7 +1390,7 @@ describe("Pause in the browser", () => {
         stamp: list?.querySelector(".held-count .stamp")?.getAttribute("data-status") ?? null,
         rows: list?.querySelectorAll(".held-table tbody tr").length ?? 0,
         notice: document.querySelectorAll("main [data-already-paused]").length,
-        act: Array.from(document.querySelectorAll("main .resume-act .meta"), (paragraph) => paragraph.textContent ?? ""),
+        act: Array.from(document.querySelectorAll("main .resume-act .on-resume .rule"), (row) => row.textContent ?? ""),
       };
     })).toEqual({
       order: ["heading", "count", "work"],
@@ -1379,8 +1399,10 @@ describe("Pause in the browser", () => {
       rows: 4,
       notice: 0,
       act: [
-        "Resume lets the waiting work listed here continue. Work created directly by your own call can start. Reviews and revisions that a next step creates, including after a send-back or a reject, wait for your next Resume, and so do new checks, free ones included.",
-        "A check that waits for your next Resume has not started and carries no charge, so generation, locks and replans you already approved do not wait behind it. A step you approved that has to wait for work you already authorized to finish waits for that work and continues on its own.",
+        "ContinuesThe waiting work above, except what is blocked. Work your own call creates can start.",
+        "Waits for your next ResumeNew reviews, revisions and checks a next step creates, including after a send-back or reject. Free checks too.",
+        "Does not waitGeneration, locks and replans you approved. A waiting check has not started and costs nothing.",
+        "Approved stepsA step waiting on work you authorized continues once that work finishes.",
       ],
     });
     expect([resumeStub.reads, resumeStub.posts]).toEqual([1, []]);

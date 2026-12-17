@@ -90,8 +90,13 @@ export function teamScreen(frame: StudioProductionFrameView, view: StudioTeamVie
         "section",
         { class: "team-agents" },
         h("h2", null, "Agents"),
-        h("p", null, "Agents do the work and report what they find. They read and report; they never decide."),
-        h("div", { class: "rules" }, view.agents.map((agent) => rule(agent.label, agent.does))),
+        h("p", null, "They do the work and report what they find. They never decide."),
+        view.agents.length === 0 ? null : h(
+          "details",
+          { class: "import-record" },
+          h("summary", null, `Each agent's job (${view.agents.length})`),
+          h("div", { class: "rules" }, view.agents.map((agent) => rule(agent.label, agent.does))),
+        ),
       ),
       h("h2", null, "Changes"),
       view.changes.length === 0

@@ -58,8 +58,15 @@
 .provider .training, .provider .models { padding: 20px 24px 16px; }
 .provider .training > h2 { margin-bottom: 12px; }
 .provider .training .meta { margin-top: 6px; }
-.provider .models > h3 { margin: 22px 0 4px; scroll-margin-top: 16px; }
-.provider .models > h2 + h3 { margin-top: 12px; }
+/* Each category folds under its name and how many models it holds: the page scans by category, and a row opens its table. */
+.provider .model-category { border-top: 1px solid var(--hair); }
+.provider .models > h2 + .model-category { margin-top: 12px; }
+.provider .model-category > summary { gap: 10px; min-height: 48px; padding: 4px 0; }
+.provider .model-category > summary h3 { font-size: var(--size-h3); }
+.provider .model-category > summary .model-count { margin-left: auto; font-size: var(--size-meta); font-weight: 600; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.provider .model-category[open] > summary { margin-bottom: 4px; }
+.provider .model-category > .scrolltable { padding-bottom: 14px; }
+.provider .models h3 { scroll-margin-top: 16px; }
 .model-table .row-note { display: block; margin-top: 2px; font-size: var(--size-meta); font-weight: 500; color: var(--ink-2); }
 .model-table .can-do { margin: 0; padding: 0; list-style: none; }
 .model-table .can-do li + li { margin-top: 4px; }

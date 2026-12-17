@@ -66,7 +66,7 @@ export function openNewSharedAsset(view: SharedLibraryView, where: string | null
     h("p", { class: "hint", id: "asset-files-hint" }, "Marks, guides or photos, as PNG, JPEG or WebP. The studio never draws a client's mark or product from words."),
     files,
     h("label", { for: "asset-rights" }, "Rights for this picture"),
-    h("p", { class: "hint", id: "asset-rights-hint" }, "The studio records this as your source licence for the picture, under Sources & rights, where you can withdraw it. It edits the picture for pay, so the rights must allow commercial editing and use."),
+    h("p", { class: "hint", id: "asset-rights-hint" }, "Recorded as your source licence under Sources & rights, where you can withdraw it. The studio edits it for pay, so the rights must allow commercial editing and use."),
     rights,
     h("label", { for: "asset-licence" }, "Where the licence is (optional)"),
     licence,

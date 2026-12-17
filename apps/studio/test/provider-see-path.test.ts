@@ -69,6 +69,7 @@ test("the owner sees the matrix, coverage, setup and prices through the running 
 
     const setup = await get<StudioSetupView>("/api/studio/account/setup");
     expect(setup.steps.map((step) => step.provider)).not.toContain("openai");
+    expect(setup.keyProviders.find((row) => row.provider === "openai")?.key).toEqual(after.matrix.rows.find((row) => row.provider === "openai")!.key);
     expect(setup.steps.length).toBeGreaterThan(0);
     const skipped = setup.steps[0]!.provider;
     const skip = await send(stack, "POST", "/api/studio/account/setup/skip", { ...session, json: { provider: skipped, skipped: true } });

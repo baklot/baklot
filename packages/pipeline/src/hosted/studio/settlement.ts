@@ -125,12 +125,12 @@ export async function captureStudioSynchronousReceipt(db: StateDatabase, account
 
 export interface StudioSettlementHold { readonly reason: "unreported" | "billing_pending" | "billing_unreadable" | "unrated"; readonly evidenceDigest: string; readonly revision?: number }
 
-/** Complete server-written reason and action lines for settlement holds. */
+/** Per-run reasons. The shared settlement consequence appears beside the confirmation button. */
 export const STUDIO_SETTLEMENT_HOLD_LINES: Readonly<Record<StudioSettlementHold["reason"], string>> = {
- unreported: "The provider does not report what it charged. It records the reserved amounts as spent.",
- billing_pending: "The provider has not reported a charge yet. It records the reserved amounts as spent.",
- billing_unreadable: "The studio could not read the provider's charge with this key. It records the reserved amounts as spent.",
- unrated: "The provider reported its usage, but the studio could not price it. It records the reserved amounts as spent.",
+ unreported: "The provider does not report what it charged.",
+ billing_pending: "The provider has not reported a charge yet.",
+ billing_unreadable: "The studio could not read the provider's charge with this key.",
+ unrated: "The provider reported usage, but the studio could not price it.",
 };
 
 /** The routes an owner may write off without provider proof. */
