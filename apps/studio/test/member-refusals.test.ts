@@ -12,6 +12,8 @@ import { studioDigest, studioReviewConsumedPath } from "../../../packages/pipeli
 import { studioWebAuthnChallenge } from "../../../packages/pipeline/src/hosted/studio/greenlight.ts";
 import { escalationDecision } from "../../../packages/pipeline/src/hosted/studio/production-handlers.ts";
 import { readStudioReviewChallenge } from "../../../packages/pipeline/src/hosted/studio/review.ts";
+import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
+import { studioStageNotePath, studioStageNotesHeadPath } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import type { StudioStageView } from "../web/api.ts";
 import { STUDIO_STAGE_MODULES } from "../../../packages/pipeline/src/hosted/studio/stages/index.ts";
 import { STUDIO_TITLE_FORMAT, studioTitlePath } from "../../../packages/pipeline/src/hosted/studio/title.ts";
@@ -19,9 +21,10 @@ import { ACCOUNT, ADDRESS, OPTIONS, clock, opening, person } from "../../../pack
 import { DEPS, acceptStage, acceptedWorld, exhaustedStillWorld, stillRoundOpen, takesMade } from "../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
 import { studioRuntimeOf } from "../server/app.ts";
 import { assertionFor } from "./greenlight-support.ts";
+import { send } from "./integration-change-support.ts";
 import {
   changedBetween, closeMemberWorlds, counterOf, errorOf, ownerConfirmsPrice, prepareCall as prepare, recordCall as record,
-  serveMemberWorld as serve, storeOf, viewOf, type MemberWorld as World,
+  serveMemberWorld as serve, stagePath, storeOf, viewOf, type MemberWorld as World,
 } from "./member-support.ts";
 
 /*
@@ -117,6 +120,13 @@ test("a member's choose is refused and writes no consent and no challenge", asyn
   const choice = paidChoice(ownerView);
   const memberView = await viewOf(world, world.member, "shot-review");
   const before = storeOf(world.db);
+  expect(memberView.call).toMatchObject({ kind: "waiting", line: "The owner chooses how this shot goes on." });
+  expect(JSON.stringify(memberView.call)).not.toContain(choice);
+  for (const call of ["accept", "send_back"]) {
+    const reply = await prepare(world, world.member, "shot-review", { viewDigest: memberView.viewDigest, call });
+    expect(reply.status, reply.body).toBe(409);
+    expect(JSON.parse(reply.body)).toEqual({ error: "not_open" });
+  }
   const refused = await prepare(world, world.member, "shot-review", { viewDigest: memberView.viewDigest, call: "choose", choice });
   expect(refused.status).toBe(403);
   expect(errorOf(refused)).toBe("not_eligible");
@@ -210,6 +220,52 @@ test("control: the owner's choose still prepares and records", async () => {
   expect(JSON.parse(recorded.body).decisionIds).toHaveLength(1);
 }, 300_000);
 
+test("an open member review still needs a note for Send back and an owner price for paid work", async () => {
+  const world = await stillRoundWorld();
+  const view = await viewOf(world, world.member, "sources");
+  expect(view.call).toMatchObject({ kind: "decide", accept: { enabled: true }, sendBack: { enabled: true } });
+  const before = storeOf(world.db);
+  for (const [call, status, error] of [["send_back", 400, "note_required"], ["accept", 409, "price_unconfirmed"]] as const) {
+    const reply = await prepare(world, world.member, "sources", { viewDigest: view.viewDigest, call });
+    expect(reply.status, reply.body).toBe(status);
+    expect(errorOf(reply)).toBe(error);
+  }
+  expect(changedBetween(before, storeOf(world.db))).toEqual([]);
+}, 300_000);
+
+test("an open note on an unseen timeline blocks both member calls until the owner withdraws it", async () => {
+  const world = await stillRoundWorld();
+  const { db, address, member, owner } = world;
+  const id = "note_hidden_v1";
+  const body = "Owner note on the earlier timeline";
+  await db.transaction(async (tx) => {
+    tx.create(studioStageNotePath(address, "sources", id), {
+      schemaVersion: 1, id, productionId: address.productionId, stageId: "sources",
+      madeOn: { version: 1, bindingDigest: studioDigest("previous version") },
+      anchor: { kind: "timeline", start: 12, duration: 2, rate: 24, track: "V1", trackLabel: "Video", item: "shot", itemLabel: "Opening" },
+      author: person(owner.accountId), body, createdAt: new Date(clock()).toISOString(),
+    });
+    tx.create(studioStageNotesHeadPath(address, "sources"), {
+      format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId: address.productionId, stageId: "sources",
+      notes: [{ id, answer: false, withdrawal: false }],
+    });
+  });
+  const view = await viewOf(world, member, "sources");
+  expect(view.call.kind).toBe("waiting");
+  expect(JSON.stringify(view)).not.toContain(id);
+  expect(JSON.stringify(view)).not.toContain(body);
+  const before = storeOf(db);
+  for (const call of ["accept", "send_back"]) {
+    const reply = await prepare(world, member, "sources", { call, viewDigest: view.viewDigest });
+    expect(reply.status, reply.body).toBe(409);
+    expect(JSON.parse(reply.body)).toEqual({ error: "not_open" });
+  }
+  expect(changedBetween(before, storeOf(db))).toEqual([]);
+  const withdrawn = await send(world.stack, "POST", stagePath(world, "sources", `/notes/${id}/withdraw`), { ...owner, json: {} });
+  expect(withdrawn.status, withdrawn.body).toBe(200);
+  expect((await viewOf(world, member, "sources")).call.kind).toBe("decide");
+}, 300_000);
+
 test("control: a member's round accept still prepares and records", async () => {
   const world = await stillRoundWorld();
   await ownerConfirmsPrice(world, "sources");
@@ -223,17 +279,13 @@ test("control: a member's round accept still prepares and records", async () => 
   expect(JSON.parse(recorded.body).decisionIds.length).toBeGreaterThan(0);
 }, 300_000);
 
-test("control: a member's take-round accept prepares and records through the Shot review handler as a take challenge", async () => {
+test("a legacy Takes-only copy cannot prompt for a decision the member cannot play on Shot review", async () => {
   const world = await takeRoundWorld();
-  // The take round's accept starts no priced work (the owner's page shows no price to confirm), so there is nothing for the owner to confirm first.
   const view = await viewOf(world, world.member, "shot-review");
-  const prepared = await prepare(world, world.member, "shot-review", { viewDigest: view.viewDigest, call: "accept" });
-  expect(prepared.status).toBe(200);
-  const { challengeId, webAuthnChallenge } = JSON.parse(prepared.body) as { challengeId: string; webAuthnChallenge: string };
-  const challenge = await readStudioReviewChallenge(world.db, ADDRESS, challengeId);
-  expect(challenge?.challenge.stage).toBe("take");
-  expect(challenge?.challenge.outcome).toBeUndefined();
-  const recorded = await record(world, world.member, "shot-review", challengeId, assertionFor(world.stack, world.memberAuth, webAuthnChallenge));
-  expect(recorded.status).toBe(200);
-  expect(JSON.parse(recorded.body).decisionIds.length).toBeGreaterThan(0);
+  expect(view.call.kind).toBe("waiting");
+  const before = storeOf(world.db);
+  const refused = await prepare(world, world.member, "shot-review", { viewDigest: view.viewDigest, call: "accept" });
+  expect(refused.status, refused.body).toBe(409);
+  expect(errorOf(refused)).toBe("not_open");
+  expect(changedBetween(before, storeOf(world.db))).toEqual([]);
 }, 300_000);

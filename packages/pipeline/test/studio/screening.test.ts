@@ -323,7 +323,9 @@ describe("the screening decision", () => {
     const member = await readScopedStudioStageView(viewRuntime, access, "screening", options, ownerAgentGrants);
     expect(member).toMatchObject({ stage: { id: "screening" } });
     const shown = await handler().view(viewRuntime, ADDRESS, SCREENER, f.reads);
-    expect(await assertStudioMemberDecisionCurrent(viewRuntime, access, "screening", member.viewDigest, options, ownerAgentGrants)).toBe(shown.viewDigest);
+    const checked = await assertStudioMemberDecisionCurrent(viewRuntime, access, "screening", member.viewDigest, options, ownerAgentGrants);
+    expect(checked.handlerDigest).toBe(shown.viewDigest);
+    expect(checked.view.viewDigest).toBe(member.viewDigest);
     await reviseAnimatic(f);
     await expect(assertStudioMemberDecisionCurrent(viewRuntime, access, "screening", member.viewDigest, options, ownerAgentGrants)).rejects.toMatchObject({ code: "view_changed" });
   });

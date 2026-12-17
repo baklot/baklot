@@ -26,7 +26,7 @@ import { assertStudioAccessCurrent, type StudioAccess } from "./access.ts";
 import { memberFencedDatabase, memberRequestDatabase } from "./member-fence.ts";
 import { STUDIO_MEMBER_DECISION_HANDLERS } from "./member-decision.ts";
 import type { StudioReviewChallengeRecord } from "./review.ts";
-import { assertStudioMemberDecisionCurrent, readScopedStudioStageView, type StudioOwnerAgentGrants } from "./scope.ts";
+import { assertStudioMemberDecisionCurrent, readScopedStudioStageView, STUDIO_MEMBER_NOTHING_OPEN, STUDIO_MEMBER_OWNER_CHOOSES, type StudioMemberStageView, type StudioOwnerAgentGrants } from "./scope.ts";
 import { assertStudioNoteStageAccess, assertStudioReviewFence, StudioReviewRefused, writeStudioNoteWithdrawal } from "./review-pages.ts";
 import { isStudioMediaAnchor, type StudioAnchorTargets } from "./anchors.ts";
 import { studioReviewMediaFor, studioReviewMediaFrom, type StudioReviewMediaRead } from "./review-media.ts";
@@ -387,7 +387,9 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
   throw new StudioStageCallRefused("not_a_decision", "this stage has no decision open");
  }
  if (member !== undefined && input.ownerAgentGrants === undefined) throw new Error("member decision requires an owner grant reader");
- const handlerDigest = member === undefined ? null : await assertStudioMemberDecisionCurrent(rt, member, input.stageId, input.viewDigest, options, input.ownerAgentGrants!);
+ const memberRead = member === undefined ? null : await assertStudioMemberDecisionCurrent(rt, member, input.stageId, input.viewDigest, options, input.ownerAgentGrants!);
+ const memberCall = memberRead?.view.call;
+ if (memberCall && memberCall.kind !== "decide") throw new StudioStageCallRefused("not_open", STUDIO_MEMBER_NOTHING_OPEN);
  const priceFence = await studioPriceFence(rt.db, address);
  const view = await readStudioStageCallView(rt, address, member === undefined ? input.person : { kind: "person", accountId: address.accountId }, input.stageId, options);
  if (!view.decisionStage) throw new StudioStageCallRefused("not_a_decision", "this stage has no decision open");
@@ -409,6 +411,7 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
   candidateBinding = { stageId: input.stageId, ...input.candidate };
  }
  const notes = await decisionNotes(rt.db, address, input.stageId, view, decisionCandidate);
+ if (memberRead !== null) assertMemberNotesAsShown(memberRead.view.notes, notes);
  // A choice is the call of a decision with choices: it is decided like an accept, and never carries a candidate.
  if (input.call === "choose" && (typeof input.choice !== "string" || input.choice.length === 0 || input.candidate !== undefined || handler.id !== "escalation")) throw new StudioStageCallRefused("invalid_body", "choose names one of the choices this stage offers");
  if (input.call !== "choose" && input.choice !== undefined && input.choice !== null) throw new StudioStageCallRefused("invalid_body", "only a choose call names a choice");
@@ -416,14 +419,16 @@ export async function studioPrepareStageDecision(rt: StudioRuntime, address: Stu
  const choice = input.call === "choose" ? input.choice! : null;
  let reason: string | null = null;
  if (handlerCall === "accept") assertStageNotesCanAccept(notes);
- else {
+ if (memberCall && !(handlerCall === "accept" ? memberCall.accept : memberCall.sendBack).enabled) {
+  throw new StudioStageCallRefused("not_open", STUDIO_MEMBER_NOTHING_OPEN);
+ }
+ if (handlerCall === "send_back") {
   assertStageNotesCanSendBack(notes);
   reason = openNoteBodies(notes).join("\n\n");
  }
- const freshDigest = (await handler.view(rt, address, input.person, options.reads)).viewDigest;
+ const shownDigest = memberRead?.handlerDigest ?? (await handler.view(rt, address, input.person, options.reads)).viewDigest;
  // What the person was shown is what the call is prepared on: a handler digest that moved since this view was read (a limit raised, a choice closed) is a different call, so the passkey never commits an amount they did not see.
- if (member === undefined && view.decisionViewDigest != null && freshDigest !== view.decisionViewDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while the decision was prepared");
- const shownDigest = handlerDigest ?? freshDigest;
+ if (member === undefined && view.decisionViewDigest != null && shownDigest !== view.decisionViewDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while the decision was prepared");
  await assertDecisionFence(rt.db, address, view);
  // The price this decision was prepared under travels with its challenge to the passkey step that records it: the fence of the
  // settings it stood on, and the amount the page showed, which the work the decision starts then counts against. It is written
@@ -624,11 +629,10 @@ async function recordStageDecision(rt: StudioRuntime, address: StudioAddress, in
  * is the owner's alone, and so is an escalation, which spends money on a model the owner chooses. Both refuse before the handler runs.
  */
 const OWNER_DECIDES = "This decision is the owner's to make.";
-const OWNER_CHOOSES = "The owner chooses how this shot goes on.";
 
 function assertMemberMayPrepare(handlerId: StudioStageDecisionHandler["id"], call: "accept" | "send_back" | "choose"): void {
  if (!STUDIO_MEMBER_DECISION_HANDLERS.has(handlerId)) throw new StudioStageCallRefused("not_eligible", OWNER_DECIDES);
- if (call === "choose") throw new StudioStageCallRefused("not_eligible", OWNER_CHOOSES);
+ if (call === "choose") throw new StudioStageCallRefused("not_eligible", STUDIO_MEMBER_OWNER_CHOOSES);
 }
 
 /**
@@ -638,7 +642,7 @@ function assertMemberMayPrepare(handlerId: StudioStageDecisionHandler["id"], cal
 function assertMemberMayRecord(handlerId: StudioStageDecisionHandler["id"], challenge: StudioReviewChallengeRecord | null, person: StudioPerson): void {
  if (!STUDIO_MEMBER_DECISION_HANDLERS.has(handlerId)) throw new StudioStageCallRefused("not_eligible", OWNER_DECIDES);
  if (challenge === null || canonicalStateJson(challenge.actor) !== canonicalStateJson(person)) return;
- if (challenge.challenge.stage === "escalation" || challenge.challenge.outcome !== undefined) throw new StudioStageCallRefused("not_eligible", OWNER_CHOOSES);
+ if (challenge.challenge.stage === "escalation" || challenge.challenge.outcome !== undefined) throw new StudioStageCallRefused("not_eligible", STUDIO_MEMBER_OWNER_CHOOSES);
 }
 
 function decisionHandler(stageId: StageId, medium: "picture" | "audio"): StudioStageDecisionHandler {
@@ -652,6 +656,21 @@ function decisionHandler(stageId: StageId, medium: "picture" | "audio"): StudioS
  return handler;
 }
 
+
+/** The call reads notes again as the owner. Never use a different set for the member's decision or send-back reason. */
+function assertMemberNotesAsShown(shown: StudioMemberStageView["notes"], notes: readonly StudioNoteState[]): void {
+ if (shown.length === 0 && notes.length === 0) return;
+ const moved = () => new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
+ const pending = new Map<string, StudioMemberStageView["notes"][number]>();
+ for (const note of shown) if (note.state === "open" || note.state === "sent") pending.set(note.id, note);
+ for (const { note, state } of notes) {
+  if (state !== "open" && state !== "sent") continue;
+  const visible = pending.get(note.id);
+  if (visible?.state !== state || visible.body !== note.body) throw moved();
+  pending.delete(note.id);
+ }
+ if (pending.size !== 0) throw moved();
+}
 
 async function decisionNotes(db: StudioReader, address: StudioAddress, stageId: StageId, view?: StudioStageCallView, candidate?: StudioAgentCandidate): Promise<readonly StudioNoteState[]> {
  if (view !== undefined) await assertDecisionFence(db, address, view);

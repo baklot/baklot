@@ -26,7 +26,7 @@ import { studioStageModuleFor } from "./stages/modules.ts";
 import { studioShownDocumentAllowed, studioShownDocuments } from "./shown-documents.ts";
 import {
   prepareStudioStageDocumentHold, readStudioHomeView, readStudioProductionFrame, readStudioStageView, STUDIO_DELIVERY_MEMBER_WHY, studioDayMonth, studioNothingMade,
-  type StageId, type StageLink, type StudioHomeView, type StudioLoudnessChoice, type StudioMediaRef, type StudioProductionFrameView,
+  type StageId, type StageLink, type StudioEscalationChoice, type StudioHomeView, type StudioLoudnessChoice, type StudioMediaRef, type StudioProductionFrameView,
   type StudioStageCall, type StudioStageMade, type StudioMadeBy, type StudioStageNote, type StudioBlock, type StudioStageView, type StudioStageViewOptions, type StudioStageFile, type StudioDeliveryView,
 } from "./stage-view.ts";
 import type { StudioReads } from "./views.ts";
@@ -238,7 +238,7 @@ export interface StudioMemberProjectionInput {
   readonly versionAuthors: ReadonlyMap<number, Principal>;
   readonly callActor: Principal | null;
   /** The handler's view of this call for the authenticated member, or null when no handler exists. */
-  readonly memberDecision: { readonly ready: boolean; readonly why: string | null; readonly viewDigest: string } | null;
+  readonly memberDecision: { readonly ready: boolean; readonly why: string | null; readonly viewDigest: string; readonly choices?: readonly StudioEscalationChoice[] | null } | null;
   readonly hasPasskey: boolean;
   readonly madeAuthor: Principal | null;
   readonly timeZone: string;
@@ -372,6 +372,9 @@ function nextVisible(registry: StudioStageRegistry, id: StageId, visible: Readon
   return next === undefined ? null : { id: next.id, label: next.label };
 }
 
+export const STUDIO_MEMBER_OWNER_CHOOSES = "The owner chooses how this shot goes on.";
+export const STUDIO_MEMBER_NOTHING_OPEN = "Nothing is open for your call here yet.";
+
 function memberCall(input: StudioMemberProjectionInput, visible: ReadonlySet<StageId>,
   notes: readonly StudioStageNote[], hideCurrent: boolean, restricted: boolean): StudioStageCall {
   const { stage, access, registry } = input;
@@ -383,7 +386,8 @@ function memberCall(input: StudioMemberProjectionInput, visible: ReadonlySet<Sta
   }
   const shownNoteIds = new Set(notes.map((note) => note.id));
   const hiddenOpen = input.notes.some((note) => (note.state === "open" || note.state === "sent") && !shownNoteIds.has(note.note.id));
-  if (hideCurrent || hiddenOpen) return waiting("Nothing is open for your call here yet.");
+  if (hideCurrent || hiddenOpen) return waiting(STUDIO_MEMBER_NOTHING_OPEN);
+  if (input.memberDecision?.choices != null) return waiting(STUDIO_MEMBER_OWNER_CHOOSES);
   const call = stage.call;
   if (input.memberDecision?.ready === true && stage.status.stamp === "waiting_human") {
     const notesOpen = notes.some((note) => note.state === "open" || note.state === "sent");
@@ -421,7 +425,7 @@ function memberCall(input: StudioMemberProjectionInput, visible: ReadonlySet<Sta
       next: call.next !== null && visible.has(call.next.id) ? call.next : null, links: [],
     };
   }
-  return waiting("Nothing is open for your call here yet.");
+  return waiting(STUDIO_MEMBER_NOTHING_OPEN);
 }
 
 export interface StudioMemberDigestFence {
@@ -1175,13 +1179,13 @@ export async function readScopedStudioStageView(rt: StudioRuntime, access: Studi
   return readStudioStageView(rt, access.address, access.person, stageId, options, () => checkAccess(rt, access), captureFence);
 }
 
-/** Rebuilds the same member view as GET; only its freshly checked handler digest may be forwarded. */
+/** Return the post-consent view and handler digest from the same checked read. */
 export async function assertStudioMemberDecisionCurrent(rt: StudioRuntime, access: StudioAccess, stageId: StageId,
-  presentedDigest: string, options: StudioStageViewOptions, ownerAgentGrants: StudioOwnerAgentGrants): Promise<string> {
+  presentedDigest: string, options: StudioStageViewOptions, ownerAgentGrants: StudioOwnerAgentGrants): Promise<{ readonly view: StudioMemberStageView; readonly handlerDigest: string }> {
   if (access.viewer.kind !== "member") throw new StudioAccessRefused();
   const result = await memberStage(rt, access as StudioAccess & { viewer: Extract<StudioViewer, { kind: "member" }> }, stageId, options, ownerAgentGrants);
   await finishScopedRead(rt, access, result.assertCurrent);
   if (result.view.viewDigest !== presentedDigest) throw new StudioStageCallRefused("view_changed", "the stage changed while it was being read");
   if (result.handlerDigest === null) throw new StudioStageCallRefused("not_eligible", "this stage has no decision handler");
-  return result.handlerDigest;
+  return { view: result.view, handlerDigest: result.handlerDigest };
 }

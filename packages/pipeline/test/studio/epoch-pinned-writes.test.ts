@@ -8,12 +8,12 @@ import { hostedProductionPath, ProductionRepository, type Json, type Production,
 import { StudioAccessRefused, studioAccessOf, studioInvitationPath, studioInvitationWithdrawalPath, studioMemberIndexPath } from "../../src/hosted/studio/access.ts";
 import { readStudioArtifact, writeStudioArtifact, type StudioArtifactWrite } from "../../src/hosted/studio/artifact-store.ts";
 import { ensureStudioIndexEntry, ensureStudioTitle } from "../../src/hosted/studio/commission.ts";
-import { INTENT_UNIT, studioDigest, studioPolicyPath } from "../../src/hosted/studio/contract.ts";
+import { INTENT_UNIT, studioDigest, studioPolicyPath, studioReviewHeadPath } from "../../src/hosted/studio/contract.ts";
 import { enqueueStudioGateAction, finishStudioGateAction, recompileStudioPlan, startStudioIntent } from "../../src/hosted/studio/controller.ts";
 import { fenceStudioWorkDatabase } from "../../src/hosted/studio/controller-core.ts";
 import { confirmStudioDecisionPrice, studioDecisionPricePath } from "../../src/hosted/studio/decision-price.ts";
 import { readStudioStageCallView } from "../../src/hosted/studio/stage-view.ts";
-import { studioPrepareStageDecision } from "../../src/hosted/studio/front-door.ts";
+import { studioPinStageNote, studioPrepareStageDecision } from "../../src/hosted/studio/front-door.ts";
 import { memberFencedDatabase } from "../../src/hosted/studio/member-fence.ts";
 import { prepareStudioGreenlight, readStudioGreenlightView } from "../../src/hosted/studio/greenlight.ts";
 import { planStudioInvitation, studioInvitationIndexPath, studioInviteeIndexPath } from "../../src/hosted/studio/invitations.ts";
@@ -21,6 +21,8 @@ import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision }
 import { readStudioWorkFence, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { readScopedStudioStageView } from "../../src/hosted/studio/scope.ts";
 import { seedStudioStarter } from "../../src/hosted/studio/starter.ts";
+import { addGeneratedRevision } from "../../../../apps/studio/test/ledger-support.ts";
+import { acceptStage } from "./fixtures/l-prod-world.ts";
 import { runtimeWithFixedReadiness } from "./fixtures/readiness-port.ts";
 import { gateReleaseFor } from "./fixtures/synthetic-production.ts";
 import { hostedActionPath, type Action } from "../../src/hosted/production-state.ts";
@@ -149,6 +151,7 @@ function pausingAtSecondHoldRead(db: MemoryStateDatabase): { readonly db: StateD
 async function passedGatesWorld() {
   const db = await studioWorld();
   const release = gateReleaseFor(address.productionId);
+  await addGeneratedRevision(db, { ...address, now: NOW });
   await startStudioIntent(db, address, { clock });
   for (const [gate, authority] of [["plan", "instrument"], ["plan", "agent"], ["board", "instrument"]] as const) {
     const queued = await enqueueStudioGateAction(db, address, { unit: INTENT_UNIT, gate, authority }, { clock, maxClockSkewMs: 1000, release });
@@ -162,6 +165,8 @@ async function passedGatesWorld() {
 /** A ready greenlight for an owner, with a member approver invited to it. The member's access and view are read through the real paths. */
 async function memberWorld() {
   const { db, release } = await passedGatesWorld();
+  await acceptStage(db, "references", release, address, owner);
+  await acceptStage(db, "shot-plan", release, address, owner);
   const production = await db.get<Production>(hostedProductionPath(accountId, address.productionId));
   const policyVersion = (production?.state as Record<string, unknown> | undefined)?.["policyVersion"];
   if (typeof policyVersion !== "number") throw new Error("policy version is missing");
@@ -183,7 +188,7 @@ async function memberWorld() {
     tx.set(`studioAccounts/${accountId}`, { format: "studio-account-v1", email: OWNER_EMAIL });
     tx.set(`studioAccounts/${MEMBER_ACCOUNT}`, { format: "studio-account-v1", email: MEMBER_EMAIL });
   });
-  const options = { reads: { release, agentGrants: [] }, hasPasskey: false, timeZone: "UTC" };
+  const options = { reads: { release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
   const rt = { ...runtimeWithFixedReadiness({ db, clock, leaseMs: 60_000, maxClockSkewMs: 1000, isProven: () => false, interpreter: null }), release };
   const greenlight = await readStudioGreenlightView(db, address, release);
   if (!greenlight.ok) throw new Error(`greenlight fixture is not ready: ${JSON.stringify(greenlight.reasons)}`);
@@ -268,6 +273,52 @@ describe("epoch-pinned writes", () => {
     if (!current.ok) throw new Error(`greenlight is not ready after the hold: ${JSON.stringify(current.reasons)}`);
     const prepared = await prepareStudioGreenlight(db, address, { actor: owner, release, viewingDigest: current.digest }, { clock });
     expect(prepared.challengeId).toStartWith("challenge-");
+  });
+
+  test("a member without a passkey cannot prepare either disabled action", async () => {
+    const { db, rt, options, input } = await memberWorld();
+    const disabled = { ...options, hasPasskey: false };
+    const view = await readScopedStudioStageView(rt, input.access, "storyboard", disabled, noGrants);
+    expect(view.call).toMatchObject({ kind: "decide", accept: { enabled: false }, sendBack: { enabled: false } });
+    const observed = countingWrites(db);
+    for (const call of ["accept", "send_back"] as const) {
+      await expect(studioPrepareStageDecision({ ...rt, db: observed.db }, address, { ...input, call, viewDigest: view.viewDigest }, disabled))
+        .rejects.toMatchObject({ code: "not_open" });
+    }
+    expect(observed.writes).toEqual([]);
+  });
+
+  test.each(["accept", "send_back"] as const)("a note added after the member read stops %s before a challenge is written", async (call) => {
+    const { db, rt, options, input } = await memberWorld();
+    const addNote = async (body: string) => {
+      const view = await readStudioStageCallView(rt, address, owner, "storyboard", options);
+      await studioPinStageNote(rt, address, { person: owner, stageId: "storyboard", viewDigest: view.viewDigest, body, expectedEpoch: null }, options);
+    };
+    if (call === "send_back") await addNote("Shown before the decision.");
+    const shown = await readScopedStudioStageView(rt, input.access, "storyboard", options, noGrants);
+    const withdrawal = studioInvitationWithdrawalPath(address, INVITATION);
+    const head = studioReviewHeadPath(accountId, address.productionId);
+    let added = false;
+    const observed = countingWrites({
+      get: db.get.bind(db), listActions: db.listActions.bind(db),
+      transaction: async <T>(body: (tx: StateTransaction) => Promise<T>) => {
+        const reads = new Set<string>();
+        const result = await db.transaction((tx) => body({
+          get: <V>(path: string) => { reads.add(path); return tx.get<V>(path); },
+          create: tx.create.bind(tx), set: tx.set.bind(tx), delete: tx.delete.bind(tx),
+        }));
+        // The final scoped read verifies both membership and the review head.
+        if (!added && reads.has(withdrawal) && reads.has(head)) {
+          added = true;
+          await addNote("Added in the owner's tab.");
+        }
+        return result;
+      },
+    });
+    await expect(studioPrepareStageDecision({ ...rt, db: observed.db }, address, { ...input, call, viewDigest: shown.viewDigest }, options))
+      .rejects.toMatchObject({ code: "view_changed" });
+    expect(added).toBe(true);
+    expect(observed.writes).toEqual([]);
   });
 
   test("C2 control: a current member's greenlight prepare is accepted", async () => {

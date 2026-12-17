@@ -49,6 +49,7 @@ test("an invited approver plays the bound shot review and decides with a passkey
   const { challengeId, webAuthnChallenge } = JSON.parse(prepared.body) as { challengeId: string; webAuthnChallenge: string };
   const challenge = await readStudioReviewChallenge(world.db, world.address, challengeId);
   expect(challenge?.challenge.stage).toBe("take");
+  expect(challenge?.challenge.outcome).toBeUndefined();
   const recorded = await recordCall(world, world.member, "shot-review", challengeId, assertionFor(world.stack, world.memberAuth, webAuthnChallenge));
   expect(recorded.status, recorded.body).toBe(200);
   expect(JSON.parse(recorded.body).decisionIds.length).toBeGreaterThan(0);
