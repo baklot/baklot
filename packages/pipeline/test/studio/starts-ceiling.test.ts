@@ -533,6 +533,7 @@ import type { StudioPolicySnapshot } from "../../../core/src/studio/policy.ts";
 import { studioAccessOf, studioInvitationPath, studioMemberIndexPath } from "../../src/hosted/studio/access.ts";
 import { INTENT_UNIT, studioPolicyPath } from "../../src/hosted/studio/contract.ts";
 import { openStudioIntentReview } from "../../src/hosted/studio/controller.ts";
+import { openStudioScreening } from "../../src/hosted/studio/screening.ts";
 import { confirmStudioDecisionPrice } from "../../src/hosted/studio/decision-price.ts";
 import { planStudioInvitation, studioInvitationIndexPath, studioInviteeIndexPath } from "../../src/hosted/studio/invitations.ts";
 import { readScopedStudioStageView } from "../../src/hosted/studio/scope.ts";
@@ -586,16 +587,19 @@ test("a screening decision records its printed ceiling and the still action inhe
   const root = hostedProductionPath(F3_ACCOUNT, F3_ADDRESS.productionId), at = new Date(f3Clock()).toISOString();
   await db.transaction(async (tx) => {
     tx.set(`${root}/reviewMedia/${mediaId}`, { schemaVersion: 1, id: mediaId, productionId: F3_ADDRESS.productionId, stageId: "animatic", version: 1, sourceDigest, profile: "review-h264-v1", requestedAt: at, requestedBy: null });
-    tx.set(`${root}/reviewMedia/${mediaId}/state/current`, { schemaVersion: 1, state: "finished", attempt: 1, runner: null, leaseUntil: null, updatedAt: at, failure: null,
-      outputs: { rate: 30, frames: 30, timeline: { digest: copy, bytes: 50 }, proxies: [{ key: "DEFAULT_MEDIA", digest: copy, bytes: 50, mediaType: "video/mp4", frames: 30, width: 320, height: 180, audio: true, keyframeInterval: 15, bFrames: 0, moovFirst: true }], windows: [], tool: { name: "ffmpeg", version: "fixture" }, preview: null, strip: null } });
+    tx.set(`${root}/reviewMedia/${mediaId}/state/current`, {
+      schemaVersion: 1, state: "finished", attempt: 1, runner: null, leaseUntil: null, updatedAt: at, failure: null,
+      outputs: { rate: 30, frames: 30, timeline: { digest: studioDigest("screening timeline"), bytes: 50 }, proxies: [{ key: "DEFAULT_MEDIA", digest: copy, bytes: 50, mediaType: "video/mp4", frames: 30, width: 320, height: 180, audio: true, keyframeInterval: 15, bFrames: 0, moovFirst: true }], windows: [], tool: { name: "ffmpeg", version: "fixture" }, preview: null, strip: null }
+    });
     tx.set(`${root}/reviewMediaIndex/animatic/versions/${String(1).padStart(20, "0")}`, { schemaVersion: 1, id: mediaId });
   });
-  await openStudioIntentReview(db, F3_ADDRESS, "screening", { ...opening(release, owner), viewingDigests: [copy], eligibleReviewersByRole: { screener: [SCREENER] } }, F3_OPTIONS);
+  await openStudioScreening(rt, F3_ADDRESS);
   const detail = await studioCallStartsDetailed(rt, F3_ADDRESS, "screening"), amount = detail?.ceilings.accept;
   if (typeof amount !== "number") throw new Error("screening has no finite price");
   expect(detail?.starts.accept?.line).toContain(`at most ${studioExactMoney(amount)}`);
   const grants = async () => [];
   const before = await readScopedStudioStageView(rt, access, "screening", options, grants);
+  expect(before.call).toMatchObject({ kind: "decide", accept: { enabled: true } });
   await expect(studioPrepareStageDecision(rt, F3_ADDRESS, { person: SCREENER, stageId: "screening", call: "accept", viewDigest: before.viewDigest, access, ownerAgentGrants: grants }, options)).rejects.toMatchObject({ code: "price_unconfirmed" });
   const shown = await readStudioStageCallView(rt, F3_ADDRESS, owner, "screening", options);
   if (shown.startsDigest === undefined) throw new Error("screening starts digest missing");

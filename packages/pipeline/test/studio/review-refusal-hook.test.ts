@@ -19,6 +19,8 @@ import { readScopedStudioStageView } from "../../src/hosted/studio/scope.ts";
 import type { StudioStageViewOptions } from "../../src/hosted/studio/stage-view.ts";
 import { StudioStageCallRefused } from "../../src/hosted/studio/stage-calls.ts";
 import { seedStudioStarter } from "../../src/hosted/studio/starter.ts";
+import { addGeneratedRevision } from "../../../../apps/studio/test/ledger-support.ts";
+import { acceptStage } from "./fixtures/l-prod-world.ts";
 import { runtimeWithFixedReadiness } from "./fixtures/readiness-port.ts";
 import { gateReleaseFor } from "./fixtures/synthetic-production.ts";
 
@@ -61,6 +63,7 @@ async function memberWorld(): Promise<World> {
   const compiled = await recompileStudioPlan(db, address, { clock });
   if (compiled.failures.length > 0 || compiled.pointer === null) throw new Error(JSON.stringify(compiled.failures));
   const release = gateReleaseFor(address.productionId);
+  await addGeneratedRevision(db, { ...address, now: NOW });
   await startStudioIntent(db, address, { clock });
   for (const [gate, authority] of [["plan", "instrument"], ["plan", "agent"], ["board", "instrument"]] as const) {
     const queued = await enqueueStudioGateAction(db, address, { unit: INTENT_UNIT, gate, authority }, { clock, maxClockSkewMs: 1000, release });
@@ -68,6 +71,8 @@ async function memberWorld(): Promise<World> {
     if (lease === null) throw new Error("gate fixture could not claim action");
     await finishStudioGateAction(db, address, { lease, expectedRevision: queued.production.revision, outcome: { result: "pass", evidenceId: queued.action.id, instrumentAvailable: true, detail: "refusal fixture" } }, { clock, maxClockSkewMs: 1000 });
   }
+  await acceptStage(db, "references", release, address, owner);
+  await acceptStage(db, "shot-plan", release, address, owner);
   const production = await db.get<Production>(hostedProductionPath(accountId, address.productionId));
   const policyVersion = (production?.state as Record<string, unknown> | undefined)?.["policyVersion"];
   if (typeof policyVersion !== "number") throw new Error("policy version is missing");
@@ -89,7 +94,7 @@ async function memberWorld(): Promise<World> {
     tx.set(`studioAccounts/${accountId}`, { format: "studio-account-v1", email: OWNER_EMAIL });
     tx.set(`studioAccounts/${MEMBER_ACCOUNT}`, { format: "studio-account-v1", email: MEMBER_EMAIL });
   });
-  const options = { reads: { release, agentGrants: [] }, hasPasskey: false, timeZone: "UTC" };
+  const options = { reads: { release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
   const rt = { ...runtimeWithFixedReadiness({ db, clock, leaseMs: 60_000, maxClockSkewMs: 1000, isProven: () => false, interpreter: null }), release };
   const greenlight = await readStudioGreenlightView(db, address, release);
   if (!greenlight.ok) throw new Error(`greenlight fixture is not ready: ${JSON.stringify(greenlight.reasons)}`);
