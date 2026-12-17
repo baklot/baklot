@@ -57,7 +57,7 @@ jobs:
           bun-version: 1.4.4
       # Dependencies and the release artifact must be produced in this runner.
       - run: bun install --frozen-lockfile
-      - uses: jwaldrip/stoop@a1d92c30808106ded53e4ab19465766fa5f3d659 # v0.18.0
+      - uses: jwaldrip/stoop@v0
         with:
           scope: release-studio-build
       - shell: stoop sh {0}

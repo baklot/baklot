@@ -84,7 +84,7 @@ function violations(name: string, source: string): string[] {
     if (!value || typeof value !== "object") return;
     if (Array.isArray(value)) { for (const item of value) check(item, job); return; }
     const record = object(value);
-    if (typeof record.uses === "string" && !record.uses.startsWith("./") && !/^[^@\s]+@[0-9a-f]{40}$/.test(record.uses)) errors.push("unpinned uses");
+    if (typeof record.uses === "string" && !record.uses.startsWith("./") && !/^[^@\s]+@[0-9a-f]{40}$/.test(record.uses) && !/^jwaldrip\/stoop(?:\/[^@\s]+)?@v0$/.test(record.uses)) errors.push("unpinned uses");
     if (record.permissions) {
       const permissions = record.permissions;
       if ((typeof permissions === "string" && (permissions === "write-all" || permissions === "write")) ||
@@ -209,6 +209,16 @@ describe("workflow policy", () => {
   }
   const valid = `on: [pull_request, workflow_call, schedule]\npermissions:\n  contents: read\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@0123456789012345678901234567890123456789\n`;
   test("rejects an unpinned action", () => expect(violations("ci.yml", valid.replace(/0123456789012345678901234567890123456789/, "v4"))).toContain("unpinned uses"));
+  test("allows stoop v0 and its sub-actions", () => {
+    for (const action of ["jwaldrip/stoop@v0", "jwaldrip/stoop/report@v0"]) {
+      expect(violations("ci.yml", valid.replace(/actions\/checkout@[0-9]+/, action))).toEqual([]);
+    }
+  });
+  test("rejects other mutable refs", () => {
+    for (const action of ["jwaldrip/stoop@v1", "jwaldrip/stoop-other@v0", "other/stoop@v0", "jwaldrip/stoop/report@main"]) {
+      expect(violations("ci.yml", valid.replace(/actions\/checkout@[0-9]+/, action))).toContain("unpinned uses");
+    }
+  });
   test("rejects pull_request_target", () => expect(violations("ci.yml", valid.replace("pull_request,", "pull_request_target,"))).toContain("forbidden trigger"));
   test("rejects a write permission", () => expect(violations("ci.yml", valid.replace("contents: read", "contents: write"))).toContain("write permission"));
   const release = `on:\n  workflow_run:\n    workflows: [Release request]\n    types: [completed]\npermissions: {}\njobs:\n  gate:\n    permissions: {contents: read, actions: read}\n  images:\n    permissions: {contents: read, actions: read, packages: write, id-token: write, attestations: write}\n`;
