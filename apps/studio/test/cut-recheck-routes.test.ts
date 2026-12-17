@@ -4,7 +4,7 @@ import { studioAgentWorkRecordSchema } from "../../../packages/core/src/studio/a
 import { agentWorkIndexPath, agentWorkOpenPath, agentWorkPath, readAgentWork, readAgentWorkIndex, readAgentWorkOpen } from "../../../packages/pipeline/src/hosted/studio/agent-records.ts";
 import { studioEditorialMakeBudgetId } from "../../../packages/pipeline/src/hosted/studio/call-budget.ts";
 import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../../packages/pipeline/src/hosted/studio/kind.ts";
-import { studioResumeHoldPath } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
+import { readStudioResumeAct, readStudioResumeHold, studioResumeActPath, studioResumeHoldPath } from "../../../packages/pipeline/src/hosted/studio/resume-hold.ts";
 import { studioStageNotesHeadPath } from "../../../packages/pipeline/src/hosted/studio/stage-calls.ts";
 import { pauseProduction } from "../../../packages/pipeline/test/studio/fixtures/hold.ts";
 import { MemoryStateDatabase } from "../../../packages/pipeline/src/hosted/memory-state.ts";
@@ -67,6 +67,43 @@ test("a stale or successful recheck leaves an unconfirmed editorial make and bot
     // The normal page read still performs its price hold on this exact queue.
     expect((await request(port, "GET", stage, owner)).status).toBe(200);
     expect((await readAgentWork(db, address, workId))?.state).toBe("held");
+  });
+}, 60_000);
+
+test("a missing, legacy or mismatched Resume act hides the offer and refuses an old press without writing", async () => {
+  const db = new MemoryStateDatabase();
+  const deps = testDeps({ db, clock: { now: clock } });
+  const owner = await signIn(deps, "cut-owner");
+  const { address, releaseB } = await seedRecheckableCut(db, { ownerAccountId: "cut-owner", hold: "resumed", prior: true });
+  await ensureStudioTitle(db, address, "Resumed cut");
+  const hold = await readStudioResumeHold(db, address);
+  if (hold?.state !== "released") throw new Error("fixture has no released hold");
+  const reviewed = await readStudioResumeAct(db, address, hold.holdId);
+  if (reviewed?.format !== "studio-resume-act-v2") throw new Error("fixture has no reviewed Resume");
+  const { act, holdId, previewDigest, at, by, instrumentGates } = reviewed;
+  const path = studioResumeActPath(address, holdId);
+  const rt = { ...studioRuntimeOf(deps), release: releaseB };
+  await withServer(deps, [stageRoutes(rt), editorialRoutes(rt)], async (port) => {
+    const stage = `/api/studio/productions/${address.productionId}/stages/cut-review`;
+    const view = await request(port, "GET", stage, owner);
+    expect(view.body.recheck).toMatchObject({ state: "offered" });
+    const body = { viewDigest: view.body.viewDigest, recheckDigest: (view.body.recheck as StudioCutRecheckOffer).digest };
+    for (const record of [
+      null,
+      { format: "studio-resume-act-v1" as const, act, holdId, previewDigest, at, by, instrumentGates },
+      { ...reviewed, previewDigest: `sha256:${"b".repeat(64)}` },
+    ]) {
+      await db.transaction(async (tx) => record === null ? tx.delete(path) : tx.set(path, record));
+      expect(await readStudioResumeAct(db, address, holdId)).toEqual(record);
+      const visible = await request(port, "GET", stage, owner);
+      expect(visible.status).toBe(200);
+      expect(visible.body.recheck).toBeUndefined();
+      const before = db.exportDocuments();
+      expect(await request(port, "POST", `${stage}/recheck-cut`, owner, body)).toMatchObject({
+        status: 409, body: { error: "not_offered", reason: "not_ready" },
+      });
+      expect(db.exportDocuments()).toEqual(before);
+    }
   });
 }, 60_000);
 

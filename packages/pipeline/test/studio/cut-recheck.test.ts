@@ -16,7 +16,7 @@ import { pauseProduction, resumedHold } from "./fixtures/hold.ts";
 import { clock, editDocument, OPTIONS } from "./fixtures/produce-flow.ts";
 import { studioRecordingsThrough } from "../../src/hosted/studio/audio/recording-gate.ts";
 import { editorialRenderFor, editorialRenderPath } from "../../src/hosted/studio/editorial/renders.ts";
-import { studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
+import { studioResumeActPath, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { STUDIO_INSTRUMENTS, type StudioInstrumentEntry, type StudioMediaInstrumentEntry } from "../../src/hosted/studio/instruments/index.ts";
 import { admitStudioSend } from "../../src/hosted/studio/send-cutoff.ts";
@@ -335,6 +335,29 @@ test("a real plan recompile after claim cannot replan or publish a gate receipt"
   expect(db.exportDocuments()).toEqual(expected);
   expect((await readStudioProductionView(db, fixture.address, fixture.releaseB)).run!.evidence.length).toBe(count);
   expect(await readStudioCutRecheck(rt, fixture.address)).toEqual({ state: "none", reason: "not_ready" });
+}, 20000);
+
+test("losing the reviewed Resume after the offer read prevents both enqueue and reuse", async () => {
+  const seed = new MemoryStateDatabase();
+  const { address, releaseB } = await seedRecheckableCut(seed, { hold: "resumed", prior: true });
+  const offer = await readStudioCutRecheck(studioRuntime(seed, releaseB), address);
+  if (offer.state !== "offered") throw new Error("fixture has no offer");
+  const act = studioResumeActPath(address, offer.epoch);
+  for (const reuse of [false, true]) {
+    const db = MemoryStateDatabase.fromDocuments(seed.exportDocuments());
+    if (reuse) await enqueueStudioGateAction(db, address, { unit: CUT_UNIT, gate: "cut_lock", authority: "instrument", cost: "free" }, { ...OPTIONS, release: releaseB, expectedEpoch: offer.epoch });
+    let afterRemoval: ReadonlyMap<string, unknown> | undefined;
+    const wrapped = interceptReads(db, async (path, value) => {
+      if (afterRemoval || path !== act || !value) return;
+      await db.transaction(async (tx) => tx.delete(act));
+      afterRemoval = db.exportDocuments();
+    });
+    const rt = { ...studioRuntime(db, releaseB), db: wrapped };
+    await expect(recheckStudioCut(rt, address, { stageId: "cut-review", expectedEpoch: offer.epoch, recheckDigest: offer.digest, ownerFence: async () => true }))
+      .rejects.toMatchObject({ code: "not_offered", reason: "not_ready" });
+    if (!afterRemoval) throw new Error("the fixture did not remove the Resume act");
+    expect(db.exportDocuments()).toEqual(afterRemoval);
+  }
 }, 20000);
 
 test("a same-version render requeue refuses before an enqueue or reused claim", async () => {
