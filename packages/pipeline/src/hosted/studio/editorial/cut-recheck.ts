@@ -18,7 +18,7 @@ import { studioStageRequiresRenderedGateInputs } from "../rendered-gate-inputs.t
 import { StudioSendCutoff, withStudioSendCutoff } from "../send-cutoff.ts";
 import type { StudioMeasurePort } from "../instruments/media/port.ts";
 import type { StudioPointer } from "../../../../../core/src/studio/revision.ts";
-import { assertStudioWorkActive, readStudioWorkFence, studioReleaseScope, StudioWorkStopped } from "../resume-hold.ts";
+import { assertStudioWorkActive, readStudioReviewedRelease, readStudioWorkFence, studioReleaseScope, StudioWorkStopped } from "../resume-hold.ts";
 import { loadStudioStageRegistry } from "../stage-registry.ts";
 import { editorialRenderFor } from "./renders.ts";
 
@@ -54,6 +54,16 @@ type RecheckRead = { readonly state: StudioCutRecheckState; readonly consentMove
   readonly plan: StudioPointer; readonly headDigest: string; readonly renderDigest: string;
   readonly productionRevision: number; readonly decisionRevision: number; readonly consent: StudioConsentFence; readonly media: boolean;
 } };
+
+// A released hold alone is insufficient: gateAuthorized also requires the matching reviewed Resume act.
+async function hasReviewedResume(reader: Pick<StateTransaction, "get">, address: StudioAddress, epoch: string): Promise<boolean> {
+  try {
+    return await readStudioReviewedRelease(reader, address, epoch) !== null;
+  } catch (error) {
+    if (error instanceof StudioWorkStopped || !(error instanceof StateConflict)) throw error;
+    return false;
+  }
+}
 
 /** Read the same subject used for the offer and retain its admission fences for a request. */
 async function readCutRecheck(rt: StudioRuntime, address: StudioAddress, stageId: StudioCutRecheckStage): Promise<RecheckRead> {
@@ -98,6 +108,7 @@ async function readCutRecheck(rt: StudioRuntime, address: StudioAddress, stageId
   if (!prior) return { state: { state: "none", reason: "no_prior_check" } };
   const keys = ["artifactDigest", "inputDigest", "rubricDigest", "configDigest", "controlDigest"] as const;
   if (keys.some((key) => prior.binding[key] !== binding[key]) || prior.binding.implementationDigest === binding.implementationDigest) return { state: { state: "none", reason: "changed" } };
+  if (!await hasReviewedResume(rt.db, address, work.epoch)) return { state: { state: "none", reason: "not_ready" } };
   const actionId = hostedActionId(address.productionId, `gate/${CUT_UNIT.id}/cut_lock/instrument`, bindingDigest);
   const actions = await outstandingStudioActions(rt.db, address);
   const same = actions.find((action) => action.id === actionId);
@@ -172,7 +183,11 @@ export async function recheckStudioCut(rt: StudioRuntime, address: StudioAddress
   let expectedRevision = admitted.productionRevision;
   const admit = async (reader: Pick<StateTransaction, "get">, phase: "enqueue" | "claim" | "run" | "send") => {
     if (phase !== "send" && !await input.ownerFence(reader as StateTransaction)) throw new StudioCutRecheckRefused("not_found");
-    await assertStudioWorkActive(reader, address, state.epoch);
+    if (phase === "enqueue" || phase === "claim") {
+      if (!await hasReviewedResume(reader, address, state.epoch)) throw new StudioCutRecheckRefused("not_offered", "not_ready");
+    } else {
+      await assertStudioWorkActive(reader, address, state.epoch);
+    }
     if (!sameStudioCommitFence(before, await studioCommitFence(reader, address))) throw new StudioCutRecheckRefused("view_changed");
     const plan = await readStudioPlanPointer(reader, address);
     if (studioDigest(plan) !== studioDigest(admitted.plan)) throw new StudioCutRecheckRefused("view_changed");
