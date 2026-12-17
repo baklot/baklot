@@ -24,6 +24,9 @@ export type ReloadSpend = (notice: string) => Promise<void>;
 export function spendScreen(frame: StudioProductionFrameView, view: StudioSpendPage, session: SessionView, reload: ReloadSpend, notice = ""): HTMLElement {
   const status = h("p", { class: "frame-notice glass-pane status-line", role: "status", id: "spend-status" }, notice);
   const amount = (text: string) => h("span", { class: "num" }, text);
+  // The frame's top bar already shows this production's spend line and meter; the page says it again only when it differs.
+  const inChrome = "spend" in frame && frame.spend.line === view.headline.line && frame.spend.budgetMicros === view.headline.budgetMicros
+    && frame.spend.spentMicros === view.headline.spentMicros && frame.spend.reservedMicros === view.headline.reservedMicros;
   return h(
     "div",
     { class: "frame-content spend-page" },
@@ -31,7 +34,7 @@ export function spendScreen(frame: StudioProductionFrameView, view: StudioSpendP
     h(
       "div",
       { class: "glass-pane page-list" },
-      spendBlock(view.headline),
+      inChrome ? null : spendBlock(view.headline),
       h(
         "div",
         { class: "rules" },
@@ -40,10 +43,10 @@ export function spendScreen(frame: StudioProductionFrameView, view: StudioSpendP
         ruleRow("Budget", amount(view.amounts.budget)),
         ruleRow("Left", amount(view.amounts.left)),
         ruleRow(view.keysLabel, view.keysLine),
+        ruleRow("Provider keys", "Your account only. No shared key."),
+        ruleRow("Each run", "Reserves the quote, then settles at the reported cost."),
       ),
-      h("p", null, "Generation runs on this account's own provider keys. There is no shared platform key."),
-      h("p", null, "Each generation reserves its quoted cost before it runs and settles what the provider charged after it."),
-      h("p", { class: "spend-link" }, h("a", { href: "/account/limits" }, "Spending limits")),
+      h("p", { class: "spend-link" }, h("a", { href: `/account/limits?productionId=${encodeURIComponent(view.productionId)}` }, "Spending limits")),
       view.empty !== null ? h("p", { class: "spend-empty" }, view.empty) : [
         h("h2", { id: "by-stage-title" }, "By stage"),
         h("div", { class: "scrolltable" }, h(
@@ -90,13 +93,13 @@ export function spendScreen(frame: StudioProductionFrameView, view: StudioSpendP
 
 /** The runs whose most they could cost stays reserved, what each is and why, and the one passkey-confirmed settle. */
 function settleSection(view: StudioSpendPage, status: HTMLElement, session: SessionView, reload: ReloadSpend): HTMLElement {
-  const button = h("button", { type: "button", class: "lit", "data-primary": true, "data-action": "settle", "aria-describedby": "spend-status" }, "Settle at the amounts reserved");
+  const button = h("button", { type: "button", class: "lit", "data-primary": true, "data-action": "settle", "aria-describedby": "settle-effect spend-status" }, "Settle at the amounts reserved");
   button.addEventListener("click", () => void settle(view, status, session, reload));
   return h(
     "section",
     { class: "glass-pane page-list settle", "aria-labelledby": "settle-title" },
     h("h2", { id: "settle-title" }, "Waiting for you to settle"),
-    h("p", null, "The most these runs could cost stays reserved until you settle them."),
+    h("p", null, "Each run holds the most it could cost until you settle it."),
     h("div", { class: "scrolltable" }, h(
       "table",
       { class: "ledger settle-table", "aria-labelledby": "settle-title" },
@@ -108,11 +111,12 @@ function settleSection(view: StudioSpendPage, status: HTMLElement, session: Sess
         h("td", { "data-label": "Provider" }, row.providerName),
         h("td", { "data-label": "Reserved", class: "num" }, row.reserved),
         h("td", { "data-label": "Why" }, row.whyLine,
-          row.why === "unverified" ? h("p", { class: "hint" }, "Charge the full reserved amount and close this job. The provider never confirmed whether it failed or finished, so nothing is refunded and the job is not sent again.") : null),
+          row.why === "unverified" ? h("p", { class: "hint" }, "Nothing is refunded and it is not sent again.") : null),
       ))),
     )),
-    h("div", { class: "actions" }, button),
-    h("p", { class: "hint" }, "Settling asks for your passkey. It records the reserved amounts as spent."),
+    h("div", { class: "actions" }, button, h("span", { id: "settle-effect", class: "meta" },
+      view.toSettle.length > SETTLE_BATCH ? `First ${SETTLE_BATCH} runs only. ` : "",
+      "Your passkey confirms the full reserved amounts as spent.")),
   );
 }
 

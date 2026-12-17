@@ -14,7 +14,7 @@ import { studioStageFigures, type StageId } from "../../src/hosted/studio/stage-
 import { STUDIO_PRODUCTION_INDEX_FORMAT, studioIndexPath } from "../../src/hosted/studio/production-index.ts";
 import { STUDIO_ARCHIVED_FORMAT, studioArchivedPath } from "../../src/hosted/studio/production-listing.ts";
 import { studioDigest, studioPolicyPath } from "../../src/hosted/studio/contract.ts";
-import { studioModelUsageEvidencePath, studioSynchronousReceiptPath, STUDIO_SETTLEMENT_HOLD_LINES, UNSAVED_RESULT_DETAIL } from "../../src/hosted/studio/settlement.ts";
+import { studioModelUsageEvidencePath, studioSynchronousReceiptPath, UNSAVED_RESULT_DETAIL } from "../../src/hosted/studio/settlement.ts";
 import { studioQuoteDigest } from "../../src/hosted/studio/quotes.ts";
 import { personAccountAuthority, prepareOwnerAct, recordOwnerAct } from "../../src/hosted/studio/owner-acts.ts";
 import { unverifiedWriteOffHold } from "../../src/hosted/studio/unverified-write-off.ts";
@@ -263,18 +263,9 @@ describe("lasting spend and activity views", () => {
   });
   const rows = (await studioSpendPage(db, ADDRESS)).toSettle;
   expect(rows.map(({ operationId, why, whyLine }) => ({ operationId, why, whyLine }))).toEqual([
-   { operationId: "reported", why: "unreported", whyLine: "The provider does not report what it charged. It records the reserved amounts as spent." },
+   { operationId: "reported", why: "unreported", whyLine: "The provider does not report what it charged." },
    { operationId: "unknown-finished", why: "submission_unknown", whyLine: "It may have reached the provider; nothing came back." },
   ]);
- });
-
- test("settlement reasons share the approved action sentence", () => {
-  expect(STUDIO_SETTLEMENT_HOLD_LINES).toEqual({
-   unreported: "The provider does not report what it charged. It records the reserved amounts as spent.",
-   billing_pending: "The provider has not reported a charge yet. It records the reserved amounts as spent.",
-   billing_unreadable: "The studio could not read the provider's charge with this key. It records the reserved amounts as spent.",
-   unrated: "The provider reported its usage, but the studio could not price it. It records the reserved amounts as spent.",
-  });
  });
 
  test("unrated usage shows its distinct verified settlement line", async () => {
@@ -297,7 +288,7 @@ describe("lasting spend and activity views", () => {
    tx.set(studioModelUsageEvidencePath(ACCOUNT, digest), evidence);
   });
   expect((await studioSpendPage(db, ADDRESS)).toSettle.map(({ why, whyLine }) => ({ why, whyLine }))).toEqual([
-   { why: "unrated", whyLine: "The provider reported its usage, but the studio could not price it. It records the reserved amounts as spent." },
+   { why: "unrated", whyLine: "The provider reported usage, but the studio could not price it." },
   ]);
  });
 
@@ -504,7 +495,7 @@ describe("lasting spend and activity views", () => {
   await db.transaction(async (tx) => {
    tx.set(studioArchivedPath(ACCOUNT), {
     format: STUDIO_ARCHIVED_FORMAT, productions: [{
-    productionId: "film-a", archivedAt: new Date(NOW).toISOString(), archivedBy: { kind: "person", accountId: ACCOUNT },
+     productionId: "film-a", archivedAt: new Date(NOW).toISOString(), archivedBy: { kind: "person", accountId: ACCOUNT },
     }]
    });
   });

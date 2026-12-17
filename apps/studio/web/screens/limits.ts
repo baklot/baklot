@@ -52,7 +52,7 @@ export function limitsScreen(view: StudioLimitsView, session: SessionView, actio
       "header",
       { class: "screen-head glass-rail stacked" },
       h("h1", { id: "limits-title" }, "Spending limits"),
-      h("p", { class: "lead" }, "Each limit caps what the studio may spend on your own keys. Saving limits asks for your passkey."),
+      h("p", { class: "lead" }, "What the studio may spend on your own keys."),
     ),
     h("div", { class: "ledger-pane glass-pane" }, table(view)),
     form(view, session, actions, notice),
@@ -105,7 +105,7 @@ function form(view: StudioLimitsView, session: SessionView, actions: LimitsActio
       "fieldset",
       { class: "limits-group" },
       h("legend", null, "Stage budgets (USD), optional"),
-      h("p", { class: "hint" }, "A stage with no budget of its own can spend up to the production budget and the cap per request. A stage budget only ever makes that limit tighter. To stop a stage spending, set its budget to 0."),
+      h("p", { class: "hint" }, "Stage budgets can only lower the production budget and per-request caps. Set 0 to stop a stage spending."),
       values.stages.map((phase) => h(
         "details",
         { class: "limits-phase", open: phase.stages.some((stage) => stage.limitMicros !== null) },

@@ -231,9 +231,9 @@ async function pageFrom(db: StateDatabase, address: StudioAddress, failures: Rea
     why === "unverified" ? UNVERIFIED_SETTLE_LINE :
      why === "result_unsaved" ? "The provider accepted this job, but its result was not saved. You can write it off at the full reserved amount." :
       why === "unreported" && operation?.endpointId === "fal.flux" && operation.providerJobId === null
-       ? "The provider returned a result without a request ID. Settling it records the reserved amount as spent." :
-       why === "answer_saved" ? "The answer was saved, but the cost is not settled. Settling it records the reserved amount as spent." :
-        why === "provider_failed" ? `The provider reported this job ${failure?.status === "cancelled" ? "was cancelled" : "failed"}. Settling it records the reserved amount as spent.` : STUDIO_SETTLEMENT_HOLD_LINES[why],
+       ? "The provider returned a result without a request ID." :
+       why === "answer_saved" ? "The answer was saved, but the cost is not settled." :
+        why === "provider_failed" ? `The provider reported this job ${failure?.status === "cancelled" ? "was cancelled" : "failed"}.` : STUDIO_SETTLEMENT_HOLD_LINES[why],
   });
  }
  return {

@@ -8,7 +8,7 @@ import { externalGlyph, kindGlyph, stateMark } from "../icons.ts";
 import { providersApi } from "../providers-api.ts";
 import { keyTestRefusal, passkeyRefusal } from "../refusals.ts";
 import { signWithPasskey } from "../webauthn.ts";
-import { coverageList, useSwitch } from "./capabilities.ts";
+import { coverageList, keyStamp, useSwitch } from "./capabilities.ts";
 
 type SetupStep = StudioSetupView["steps"][number];
 
@@ -47,7 +47,6 @@ export function setupScreen(first: StudioSetupView, session: SessionView, use: S
         "header",
         { class: "screen-head glass-rail stacked" },
         h("h1", { tabindex: "-1" }, "Set up your studio"),
-        h("p", { class: "lead" }, "The fewest providers that add what this studio cannot make yet, the one that adds most first. Skip any step and come back to it."),
         // What the studio can make, beside the switch that changes it, as on Providers.
         h(
           "div",
@@ -56,6 +55,7 @@ export function setupScreen(first: StudioSetupView, session: SessionView, use: S
           useSwitch("setup-use", use, onUse),
         ),
       ),
+      keysPane(),
       h(
         "section",
         { class: "setup-coverage glass-pane", "aria-labelledby": "cov-title" },
@@ -67,7 +67,7 @@ export function setupScreen(first: StudioSetupView, session: SessionView, use: S
       current < steps.length ? null : statusLine(),
       h(
         "ol",
-        { class: "setup-steps" },
+        { class: "setup-steps", "aria-label": "Recommended steps" },
         steps.map((step, index) => (saved !== null && index === 0 ? savedStep(saved, total, index === current) : providerStep(step, index, total, index === current))),
         limitsStep(steps.length, total, current === steps.length),
         doneStep(total, current === total - 1),
@@ -75,6 +75,22 @@ export function setupScreen(first: StudioSetupView, session: SessionView, use: S
     );
     if (focus !== null) root.querySelector<HTMLElement>(focus === "current" ? '[aria-current="step"] h2' : focus)?.focus();
   };
+
+  /**
+   * Every provider that takes a key, in the matrix's order: its name, linked to its page where the key is saved, and the
+   * key's stamp. It sits above the steps and outside them, so a provider no step recommends (held, skipped, or beaten on
+   * price) is one tap away and the step count is unchanged. An API that predates the list sends none, and none hides it.
+   */
+  function keysPane(): HTMLElement | null {
+    const rows = view.keyProviders ?? [];
+    if (rows.length === 0) return null;
+    return h(
+      "section",
+      { class: "setup-keys glass-pane", "aria-labelledby": "keys-title" },
+      h("h2", { id: "keys-title" }, "Your keys"),
+      h("ul", { class: "key-list" }, rows.map((row) => h("li", { "data-key-provider": row.provider }, h("a", { href: row.path }, row.name), keyStamp(row)))),
+    );
+  }
 
   const statusLine = () => h("p", { class: "status-line", role: "status", id: "setup-status" }, status);
   const open = (index: number) => {
@@ -139,7 +155,8 @@ export function setupScreen(first: StudioSetupView, session: SessionView, use: S
       hint,
       statusLine(),
       h("div", { class: "step-actions" }, skip),
-      h("p", { class: "meta skip-line", id: `step-skip-${step.provider}` }, step.skipLine),
+      // What skipping does is the Skip button's description, heard with it rather than read as another line.
+      h("p", { class: "visually-hidden skip-line", id: `step-skip-${step.provider}` }, step.skipLine),
     ];
   }
 

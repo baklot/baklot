@@ -38,7 +38,7 @@ export function settingsScreen(frame: StudioProductionFrameView, view: StudioPro
   if (view.limitsLink) {
     spending.push(
       h("div", { class: "toolbar" }, h("a", { class: "button", href: `/account/limits?productionId=${encodeURIComponent(view.productionId)}` }, "Spending limits")),
-      h("p", { class: "meta" }, "The limit is changed on Spending limits, with your passkey."),
+      h("p", { class: "meta" }, "Changing a limit asks for your passkey."),
     );
   }
   return h(

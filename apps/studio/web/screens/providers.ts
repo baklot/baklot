@@ -18,7 +18,7 @@ export function providersScreen(view: StudioProvidersView, capabilities: HTMLEle
       "header",
       { class: "screen-head glass-rail stacked" },
       h("h1", { tabindex: "-1" }, "Providers"),
-      h("p", { class: "lead" }, "The companies whose models the studio runs, on your own keys. For every job, the studio picks the model that can do it at the lowest price."),
+      h("p", { class: "lead" }, "The studio runs on your own keys. For each job it picks the lowest-priced model that can do it."),
     ),
     capabilities,
     spendPane([

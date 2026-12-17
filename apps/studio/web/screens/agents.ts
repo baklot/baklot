@@ -10,12 +10,12 @@ const CHOICES: readonly { readonly value: ExecutorChoice; readonly label: string
   {
     value: "assistant",
     label: "Your connected assistant",
-    about: "It makes and reads each piece of work through the connection below. The studio spends nothing on it.",
+    about: "Connects through the address above. The studio spends nothing.",
   },
   {
     value: "studio",
     label: "The studio, on your keys",
-    about: "The studio makes and reads each piece of work with your own model keys, within your spending limits.",
+    about: "Uses your own model keys, within your spending limits.",
   },
 ];
 
@@ -34,9 +34,9 @@ export function agentsScreen(view: StudioAgentsView, session: SessionView, refre
       "header",
       { class: "screen-head glass-rail stacked" },
       h("div", { class: "head-line" }, h("h1", { id: "agents-title" }, "Connected agents"), h("a", { class: "button lit", href: "/studio", "data-primary": true }, "Back to the studio")),
-      h("p", { class: "lead" }, "A connected agent makes and reads the work your stages give it. It cannot accept, send back, decide, change keys or limits."),
-      h("p", { class: "agent-address" }, "To connect an assistant, give it this address: ", h("code", null, address)),
-      h("p", { class: "agent-address" }, "In Claude Code, run: ", h("code", null, `claude mcp add --transport http baklot ${address}`)),
+      h("p", { class: "lead" }, "Agents make and read your stages' work. They cannot accept, send back, decide, or change keys or limits."),
+      h("p", { class: "agent-address" }, "Assistant address: ", h("code", null, address)),
+      h("p", { class: "agent-address" }, "Claude Code: ", h("code", null, `claude mcp add --transport http baklot ${address}`)),
       h("p", { class: "status-line", role: "status" }, notice),
     ),
     executorPane(view, session, ""),
@@ -91,13 +91,13 @@ function executorPane(view: StudioAgentsView, session: SessionView, saved: strin
       "div",
       { class: "executor-head" },
       h("h2", { id: "executor-title" }, "Who does the agent work"),
-      h("p", { class: "meta" }, "Every stage names who makes it and who reads it. Choose who does that work for all your productions."),
+      h("p", { class: "meta" }, "For every stage in all your productions."),
     ),
     h("fieldset", { class: "executor-choices", "aria-labelledby": "executor-title" }, options),
     h(
       "div",
       { class: "executor-foot" },
-      h("p", { class: "meta", id: "executor-open" }, view.openWork.line, " Work already taken stays with whoever took it. Work nobody has taken yet follows the choice you save."),
+      h("p", { class: "meta", id: "executor-open" }, view.openWork.line, " Changes apply to unclaimed work. Work in progress stays with whoever took it."),
       h("div", { class: "executor-actions" }, save),
       status,
     ),

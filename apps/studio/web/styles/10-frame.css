@@ -41,10 +41,11 @@ body:has(.shell) { --room-x: 236px; --room-y: 112px; }
 
 main { width: 100%; max-width: 1400px; margin: 0 auto; padding: 28px var(--gutter) 88px; }
 main:has(> .shell) { max-width: none; padding: 20px var(--gutter) 72px; }
-/* Productions and every page of a production keep the maker's seal out of the page's way at every width: it sits at the
+/* Every studio page keeps the maker's seal out of the page's way at every width, as Productions first did: it sits at the
    right edge after the content, above the stage tabs along a narrow window's foot (identity.js sets --seal-lift to their
-   height), and never over a row, a line or a control as the page scrolls. */
-main[data-screen="studio"] ~ .maker-seal, main:has(> .shell) ~ .maker-seal {
+   height), and never over a row, a line, a field or a control as the page scrolls. The rule is in the eager sheet, so it
+   holds before and after any page's lazy chunk loads. */
+main ~ .maker-seal {
   position: relative;
   inset: auto;
   display: block;

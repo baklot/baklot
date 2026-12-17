@@ -51,7 +51,7 @@ export function pricesScreen(view: StudioPriceIndexView, hooks: PricesHooks): HT
       "header",
       { class: "screen-head glass-rail stacked" },
       h("h1", { tabindex: "-1" }, "Prices"),
-      h("p", { class: "lead" }, "What each provider charges for the same job, one model at a time, and which provider the studio would use."),
+      h("p", { class: "lead" }, "Each provider's price for the same job, and the one the studio would use."),
       h("p", { class: "meta revision", title: view.catalogRevision }, view.catalogLine),
     ),
     controls,

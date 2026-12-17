@@ -280,7 +280,7 @@ function productionRow(item: HomeItem, heading: "h2" | "h3" | "h4", titleId: str
     h("div", null, h(heading, { id: titleId }, item.title), h("p", { class: "project-form" }, item.scope), spend === null ? null : spendBlock(spend), followOn),
     h("p", { class: "project-stage" }, h("span", null, item.waiting.label), h("span", { class: "stamp", "data-status": item.waiting.stamp }, item.waiting.word)),
   );
-  const limits = spend !== null && (spend.budgetMicros === null || spend.budgetMicros === 0) ? h("a", { href: "/account/limits" }, "Spending limits") : null;
+  const limits = spend !== null && (spend.budgetMicros === null || spend.budgetMicros === 0) ? h("a", { href: `/account/limits?productionId=${encodeURIComponent(item.productionId)}` }, "Spending limits") : null;
   return limits === null && archive === null ? row : [row, h("div", { class: "row-limits" }, limits, archive)];
 }
 
