@@ -87,7 +87,7 @@ async function fixture(): Promise<Fixture> {
       },
       tool: null,
       jobs: { async start() { throw new Error("the screening fixture starts no media jobs"); } },
-      async notify() {},
+      async notify() { },
     },
   };
   return { db, rt, reads: { release, agentGrants: [] } };
@@ -124,7 +124,8 @@ async function reviseAnimatic(f: Fixture): Promise<void> {
   const state = await loadStudioBindingState(f.db, ADDRESS, f.rt.release!);
   const input = studioArtifactInputDigest(state, "animatic");
   if (!input.ok) throw new Error(input.reasons.join(", "));
-  await writeStudioArtifact(f.db, { lineage: { from: "no_recording_content" },
+  await writeStudioArtifact(f.db, {
+    lineage: { from: "no_recording_content" },
     ...ADDRESS, artifactId: "animatic", type: "animatic", baseRevision: existing?.revision.revision ?? null, content: null, digest,
     inputDigest: input.digest, inputs: [], author: SYSTEM, origin: "transform", summary: "An animatic of the changed plan.",
   }, { clock });
@@ -336,7 +337,7 @@ describe("the screening decision", () => {
     expect(current.authorization).not.toEqual(access.authorization);
     const refreshed = await assertStudioMemberDecisionCurrent(viewRuntime, current, "screening", member.viewDigest, options, ownerAgentGrants);
     expect(refreshed.view).toEqual(checked.view);
-    expect(refreshed.handlerDigest).not.toBe(shown.viewDigest);
+    expect(refreshed.handlerDigest).toBe(shown.viewDigest);
     expect(refreshed.handlerDigest).toBe((await handler().view(viewRuntime, ADDRESS, SCREENER, f.reads)).viewDigest);
     await reviseAnimatic(f);
     await expect(assertStudioMemberDecisionCurrent(viewRuntime, current, "screening", member.viewDigest, options, ownerAgentGrants)).rejects.toMatchObject({ code: "view_changed" });
@@ -366,6 +367,16 @@ describe("the screening decision", () => {
     expect(again).toMatchObject({ ready: false, why: "You are not asked to make this call." });
     await expect(handler().prepare(f.rt, ADDRESS, { person: APPROVER, viewDigest: again.viewDigest, call: "accept", reason: null })).rejects.toMatchObject({ code: "not_found" });
     expect(await handler().view(f.rt, ADDRESS, SCREENER, f.reads)).toMatchObject({ ready: true });
+  });
+
+  test("a new screener does not change an existing screener's pending decision on the same copy", async () => {
+    const f = await opened();
+    const shown = await handler().view(f.rt, ADDRESS, SCREENER, f.reads);
+    const prepared = await handler().prepare(f.rt, ADDRESS, { person: SCREENER, viewDigest: shown.viewDigest, call: "accept", reason: null });
+    await invite(f, { kind: "person", accountId: "another-screener" }, "screener", "inv_another");
+    expect(await studioRoundRosterChanged(f.rt, ADDRESS, SCREENING_ROUND, f.reads)).toBe(true);
+    const result = await handler().record(f.rt, ADDRESS, { person: SCREENER, challengeId: prepared.challengeId, response: { challengeId: prepared.challengeId } }, { verifier: verifier().verifier });
+    expect(result.decisionIds).toHaveLength(1);
   });
 
   test("a screener invited after the screening opened is not named by it and cannot decide it, until it opens again for both", async () => {
