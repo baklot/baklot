@@ -432,8 +432,10 @@ function memberCall(input: StudioMemberProjectionInput, visible: ReadonlySet<Sta
 export function studioMemberViewDigest(view: Omit<StudioMemberStageView, "viewDigest">,
   { access, stage, binding }: Pick<StudioMemberProjectionInput, "access" | "stage" | "binding">): string {
   if (access.authorization.kind !== "member") throw new StudioAccessRefused();
-  // The member can still see an older timeline. A render or unanchored note targets the current version.
-  const player = stage.made.kind === "player" ? stage.made.player : null;
+  // A consent hold with no visible revision must not disclose changes to the withheld document.
+  // An older playable timeline still needs the current target of a render or an unanchored note.
+  const player = view.made.kind === "player" && stage.made.kind === "player" ? stage.made.player : null;
+  const hasSubject = view.version !== null || player !== null || view.call.kind === "decide";
   // The owner can replace a confirmed ceiling without changing the member's "confirmed" label.
   const prices = view.call.kind === "decide" && stage.call.kind === "decide" ? stage.call.priceConfirmation : null;
   const noteOf = (note: StudioStageNote) => ({
@@ -467,12 +469,12 @@ export function studioMemberViewDigest(view: Omit<StudioMemberStageView, "viewDi
   });
   return studioDigest({
     format: "studio-member-view-v1", accountId: access.person.accountId, invitationId: access.authorization.invitationId,
-    subject: {
+    subject: hasSubject ? {
       binding: binding.digest, version: stage.version,
       player: player === null ? null : { stageId: player.stageId, current: player.current },
       accept: prices?.accept?.state === "confirmed" ? prices.accept : null,
       sendBack: prices?.sendBack?.state === "confirmed" ? prices.sendBack : null,
-    },
+    } : null,
     view: {
       ...view, made, madeWhen: null, notes: view.notes.map(noteOf),
       versions: view.versions.map((version) => ({ ...version, when: "" })), tools, agents,
