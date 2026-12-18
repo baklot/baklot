@@ -1,5 +1,6 @@
 import type { ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
-import type { Cast } from "../../../../core/src/studio/documents/cast.ts";
+import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
+import { castVoicePin, type Cast } from "../../../../core/src/studio/documents/cast.ts";
 import { atlasRequestShape } from "../../../../core/src/atlas-request-shape.ts";
 import { elevenLabsRequestShape } from "../../../../core/src/elevenlabs-request-shape.ts";
 import { validateScript } from "../../../../core/src/studio/documents/script.ts";
@@ -36,19 +37,19 @@ export interface StudioAnimaticHoldTiming {
  * there is no current animatic evidence or no script to name the holds.
  */
 export function studioAnimaticHoldTiming(state: StudioBindingState): StudioAnimaticHoldTiming | null {
-  const animatic = state.artifacts.get("animatic");
-  const evidence = animatic?.animatic;
-  const content = state.artifacts.get("script")?.content;
-  if (animatic === undefined || evidence === undefined || content === undefined || content === null) return null;
-  const script = validateScript(content);
-  if (!script.valid) return null;
-  const frames: Record<string, number> = {};
-  for (const line of script.value.lines) {
-    if (line.hold === undefined) continue;
-    const measured = evidence.measurement.lines.find((entry) => entry.lineId === line.id);
-    if (measured !== undefined) frames[line.hold.id] = measured.endFrame;
-  }
-  return { animatic: { artifactId: "animatic", revision: animatic.revision, digest: animatic.digest }, framesByHoldId: frames };
+ const animatic = state.artifacts.get("animatic");
+ const evidence = animatic?.animatic;
+ const content = state.artifacts.get("script")?.content;
+ if (animatic === undefined || evidence === undefined || content === undefined || content === null) return null;
+ const script = validateScript(content);
+ if (!script.valid) return null;
+ const frames: Record<string, number> = {};
+ for (const line of script.value.lines) {
+  if (line.hold === undefined) continue;
+  const measured = evidence.measurement.lines.find((entry) => entry.lineId === line.id);
+  if (measured !== undefined) frames[line.hold.id] = measured.endFrame;
+ }
+ return { animatic: { artifactId: "animatic", revision: animatic.revision, digest: animatic.digest }, framesByHoldId: frames };
 }
 
 export type StudioProductionScorePlan =
@@ -72,7 +73,7 @@ type SpeechDraft = {
 };
 
 type VoiceDraftResult =
- | { readonly kind: "ready"; readonly draft: SpeechDraft }
+ | { readonly kind: "ready"; readonly draft: SpeechDraft; readonly pin?: ModelRef }
  | { readonly kind: "held"; readonly reason: "rights_missing" | "route_unavailable"; readonly detail: string };
 
 interface ShotSpan {
@@ -154,25 +155,28 @@ export function studioProductionSpeechDraft(line: StudioProductionVoiceLine, cas
    : null;
  if (voice === null || !voice.provider || !voice.id) return { kind: "held", reason: "rights_missing", detail: "This speaker has no voice on record." };
  if (voice.provider !== "elevenLabs" && voice.provider !== "atlasCloud") return { kind: "held", reason: "route_unavailable", detail: "This speaker's voice provider has no speech route." };
- return { kind: "ready", draft: { kind: "speech", text: line.text, voice: { provider: voice.provider, id: voice.id }, languageCode: line.languageCode, settings: voice.settings as Json | null } };
+ const pin = castVoicePin(member);
+ return {
+  kind: "ready", ...(pin === null ? {} : { pin }),
+  draft: { kind: "speech", text: line.text, voice: { provider: voice.provider, id: voice.id }, languageCode: line.languageCode, settings: voice.settings as Json | null },
+ };
 }
 
 /**
  * The cast voice's settings the speech route would refuse, named. A setting the route does not take (or takes with a value it does not)
  * holds the line at admission with nothing sent, so the page names it before a Send back asks for the line again.
  */
-export function studioUnsupportedVoiceSettings(provider: string, settings: unknown): readonly string[] {
+export function studioUnsupportedVoiceSettings(provider: string, settings: unknown, model?: string): readonly string[] {
  if (settings === null || typeof settings !== "object" || Array.isArray(settings)) return [];
+ if (provider !== "elevenLabs" && provider !== "atlasCloud") return [];
  const voice = { provider, id: "voice" };
- return Object.entries(settings).flatMap(([name, value]) => {
-  const one = { [name]: value };
-  const refused = provider === "elevenLabs"
-   ? !elevenLabsRequestShape({ model: "eleven_v4", operationClass: "final-voice" }, { kind: "speech", voice, settings: one }).usable
-   : provider === "atlasCloud"
-    ? !atlasRequestShape({ model: "elevenlabs/v3/text-to-speech", operationClass: "final-voice" }, { kind: "speech", text: "x", voice: { provider: "atlasCloud", id: "voice" }, languageCode: null, settings: one } as never).usable
-    : false;
-  return refused ? [name] : [];
- });
+ const offer = { model: model ?? (provider === "elevenLabs" ? "eleven_v4" : "elevenlabs/v3/text-to-speech"), operationClass: "final-voice" };
+ const accepts = (values: unknown) => provider === "elevenLabs"
+  ? elevenLabsRequestShape(offer, { kind: "speech", voice, settings: values }).usable
+  : atlasRequestShape(offer, { kind: "speech", voice, settings: values }).usable;
+ // A route that rejects the model even without settings has no setting to correct.
+ if (model !== undefined && !accepts(null)) return [];
+ return Object.keys(settings).filter((name) => !accepts({ [name]: (settings as Record<string, unknown>)[name] }));
 }
 
 /**

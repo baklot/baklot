@@ -5,6 +5,7 @@ import { agentExecutorPath } from "../../src/hosted/studio/agent-records.ts";
 import type { StudioPerson, StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { studioLayerRoot, writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
 import { readStudioAssetState, StudioSharedRefused } from "../../src/hosted/studio/shared-change.ts";
+import { readStudioAssetView } from "../../src/hosted/studio/shared-views.ts";
 import { advanceStudioSharedWork, askStudioSharedChange, createStudioSharedAsset, listStudioSharedWork, readStudioSharedWork, readStudioSharedWorkBrief, readStudioSharedWorkById, recordStudioSharedAgentOutput, sendBackStudioSharedWork, StudioSharedWorkRefused, studioSharedKindHolders } from "../../src/hosted/studio/shared-work.ts";
 import { createStudioProject } from "../../src/hosted/studio/projects.ts";
 
@@ -31,6 +32,24 @@ async function accepted(): Promise<{ readonly db: MemoryStateDatabase; readonly 
 async function selectStudio(db: MemoryStateDatabase): Promise<void> {
   await db.transaction(async (tx) => { tx.set(agentExecutorPath(accountId), { schemaVersion: 1, revision: 1, executor: "studio", setAt: new Date(clock()).toISOString(), setBy: person }); });
 }
+
+test("a shared cast shows the selected model for both kinds of speaker", async () => {
+  const db = new MemoryStateDatabase();
+  const voice = { provider: "elevenLabs", voiceId: "v1", model: "eleven_v4", settings: {} };
+  const members = [
+    { role: "narrator", id: asset.key, name: "Reader", ...voice },
+    { role: "character", id: "guide", name: "Guide", visualIdentity: "Blue jacket", voice: { ...voice, model: "eleven_multilingual_v2" } },
+  ];
+  await writeStudioLayerArtifacts(db, accountId, [{
+    layer: own, artifactId: "cast", type: "cast", baseRevision: null,
+    content: { schemaVersion: 1, members }, author: person, origin: "human_edit", lineage: { from: "human_input" }, summary: "Cast"
+  }], { clock });
+  const rt = runtimeOf(db);
+  for (const [key, model] of [[asset.key, voice.model], ["guide", "eleven_multilingual_v2"]] as const) {
+    const view = await readStudioAssetView(rt, accountId, person, { ...asset, key });
+    expect(view.blocks).toContainEqual(expect.objectContaining({ type: "rows", rows: expect.arrayContaining([["Voice model", model]]) }));
+  }
+});
 
 test("Ask for a change queues exactly one revise on the accepted version, and the same act finds it", async () => {
   const { db, rt } = await accepted();
@@ -103,7 +122,7 @@ test("a send back of a proposal an agent made queues exactly one revise for the 
 
 /** A database whose writes to one kind of path fail, to prove that the two writes of one act commit together or not at all. */
 class FailingWrites implements StateDatabase {
-  constructor(private readonly inner: StateDatabase, private readonly marker: string) {}
+  constructor(private readonly inner: StateDatabase, private readonly marker: string) { }
   get<T>(path: string): Promise<T | null> { return this.inner.get<T>(path); }
   listActions(accountId: string, productionId?: string) { return this.inner.listActions(accountId, productionId); }
   transaction<T>(body: (tx: StateTransaction) => Promise<T>): Promise<T> {

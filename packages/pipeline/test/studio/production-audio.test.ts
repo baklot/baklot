@@ -49,10 +49,12 @@ describe("production audio planning", () => {
   const timing = { animatic: { artifactId: "animatic", revision: 2, digest: `sha256:${"a".repeat(64)}` }, framesByHoldId: { "hold-1": 240 } };
   expect(studioProductionScorePlan(picture, policy, null)).toEqual({ kind: "held", reason: "waits for the animatic's timing" });
   expect(studioProductionScorePlan(picture, { cueBreaks: ["missing"] }, timing)).toEqual({ kind: "held", reason: "waits for the animatic's timing" });
-  expect(studioProductionScorePlan(picture, policy, timing)).toEqual({ kind: "ready", cues: [
-   { number: 1, startFrame: 0, endFrame: 240, durationSeconds: 10 },
-   { number: 2, startFrame: 240, endFrame: 480, durationSeconds: 10 },
-  ] });
+  expect(studioProductionScorePlan(picture, policy, timing)).toEqual({
+   kind: "ready", cues: [
+    { number: 1, startFrame: 0, endFrame: 240, durationSeconds: 10 },
+    { number: 2, startFrame: 240, endFrame: 480, durationSeconds: 10 },
+   ]
+  });
   expect(() => studioProductionScorePlan(picture, { cueBreaks: "hold-1" }, timing)).toThrow("invalid score cue break ids");
  });
 
@@ -78,10 +80,34 @@ describe("production audio planning", () => {
   expect(studioProductionSpeechDraft(line!, { schemaVersion: 1, members: [] })).toMatchObject({ kind: "held", reason: "rights_missing" });
  });
 
+ test("each speaker keeps their own model out of the vendor settings and on the job", () => {
+  const cast: Cast = {
+   schemaVersion: 1, members: [
+    { role: "narrator", id: "reader", name: "Reader", provider: "elevenLabs", model: "eleven_v4", voiceId: "reader-voice" },
+    {
+     role: "character", id: "guide", name: "Guide", visualIdentity: "Blue jacket",
+     voice: { provider: "atlasCloud", model: "elevenlabs/v3/text-to-speech", voiceId: "guide-voice", settings: { stability: 0.2 } }
+    },
+   ]
+  };
+  const [line] = studioProductionVoiceLines(plan([shot("one", "a", 5)], [{ id: "line-1", speakerId: "reader", text: "Which way?", placement: { shotId: "one", offsetFrames: 0 } }]));
+  expect(studioProductionSpeechDraft(line!, cast)).toMatchObject({
+   kind: "ready", pin: { provider: "elevenLabs", model: "eleven_v4" }, draft: { voice: { id: "reader-voice" }, settings: null },
+  });
+  expect(studioProductionSpeechDraft({ ...line!, speakerId: "guide" }, cast)).toEqual({
+   kind: "ready", pin: { provider: "atlasCloud", model: "elevenlabs/v3/text-to-speech" },
+   draft: { kind: "speech", voice: { provider: "atlasCloud", id: "guide-voice" }, settings: { stability: 0.2 }, text: "Which way?", languageCode: null },
+  });
+ });
+
  test("does not invent a timeline position for dialogue without a placement", () => {
   const picture = plan([shot("one", "a", 5)]);
-  const dialogueShot = { ...picture.shots[0]!, performance: { source: { kind: "generated" }, characters: { kind: "present", ids: ["speaker"] },
-   audio: { mode: "native_joint", sceneIntent: "Talk", dialogue: [{ id: "spoken", speakerId: "speaker", text: "Hello", language: "en" }] } } };
+  const dialogueShot = {
+   ...picture.shots[0]!, performance: {
+    source: { kind: "generated" }, characters: { kind: "present", ids: ["speaker"] },
+    audio: { mode: "native_joint", sceneIntent: "Talk", dialogue: [{ id: "spoken", speakerId: "speaker", text: "Hello", language: "en" }] }
+   }
+  };
   const withDialogue = { ...picture, shots: [dialogueShot] } as ProductionPlanV3;
   expect(studioProductionVoiceLines(withDialogue)).toMatchObject([{ id: "spoken", shotId: "one", startFrame: null }]);
  });

@@ -16,7 +16,7 @@ import { OPERATION_CLASSES } from "../../../packages/core/src/operation-classes.
 import { BudgetRepository, legacyAccountBudgetPath, type Reservation } from "../../../packages/pipeline/src/hosted/budget-state.ts";
 import { operationClassSettingsPath } from "../../../packages/pipeline/src/hosted/operation-class-settings.ts";
 import { loadProviderCatalog } from "../../../packages/pipeline/src/hosted/provider-catalog.ts";
-import { readStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
+import { loadStudioArtifacts, readStudioArtifact, writeStudioArtifact } from "../../../packages/pipeline/src/hosted/studio/artifact-store.ts";
 import { enqueueFundedMediaJob as enqueueStudioMediaJob } from "../../../packages/pipeline/test/studio/funding.ts";
 import { createStudioMediaStore, STUDIO_MEDIA_MAX_BYTES, STUDIO_MEDIA_PREFIX } from "../../../packages/pipeline/src/hosted/studio/media-store.ts";
 import { commissionStudioProduction, readStudioPolicy } from "../../../packages/pipeline/src/hosted/studio/production.ts";
@@ -257,14 +257,14 @@ async function directAudioWorld(options: { cacheBytes?: number; spoolBytes?: num
  await studioVault(deps).save({ accountId: target.accountId }, "atlasCloud", "atlas-fake-key");
  const studio: StudioRuntime = { db, clock, leaseMs: 30_000, maxClockSkewMs: 1_000, isProven: () => false, agentReadiness: fixedAgentReadiness(), interpreter: null };
  const work = studioWorkRuntime(deps, studio, { directAudioSpool: spool, log: () => { } });
- async function enqueue(id: string, provider: "elevenLabs" | "atlasCloud" = "elevenLabs") {
+ async function enqueue(id: string, provider: "elevenLabs" | "atlasCloud" = "elevenLabs", type: "voice-take" | "scratch-narration" = "voice-take") {
   const station = OPERATION_CLASSES["final-voice"].owningStation;
   if (station.kind !== "fixed") throw new Error("final-voice has no fixed stage");
   return enqueueStudioMediaJob(db, target, {
    operationClass: "final-voice", unit: { kind: "test", id }, stationId: creativeStationSchema.parse(station.station), scope: null,
    draft: { kind: "speech", text: "A spoken line.", voice: { provider, id: "voice-1" }, languageCode: null, settings: null },
    technique: null, pin: { provider, model: provider === "elevenLabs" ? "eleven_v4" : "elevenlabs/v3/text-to-speech" }, attempt: 1,
-   result: { artifactId: `voice/${id}/1`, type: "voice-take", summary: "A spoken line", inputs: [] },
+   result: { artifactId: type === "voice-take" ? `voice/${id}/1` : `scratch-narration/${id}`, type, summary: "A spoken line", inputs: [] },
   }, { clock });
  }
  async function action(id: string) { return db.get<Action>(hostedActionPath(target.accountId, id)); }
@@ -1022,6 +1022,77 @@ describe("studio work composition", () => {
    if (finished) await rm(dir, { recursive: true, force: true });
    else void settled.then(() => rm(dir, { recursive: true, force: true })).catch((error: unknown) => console.error("studio test cleanup failed", error));
   }
+ });
+});
+
+describe("speech evidence", () => {
+ test("a voice take reports a model only when its operation, pin and draft agree", async () => {
+  const w = await directAudioWorld();
+  try {
+   const queued = await w.enqueue("spoken");
+   expect(await w.work.stepMedia(w.target, queued.actionId, Date.now() + 10_000)).toBe("finished");
+   const take = async () => (await loadStudioArtifacts(w.db, w.target, ["voice-take"]))[0]!;
+   const voice = { provider: "elevenLabs", voiceId: "voice-1", settings: null };
+   const recorded = await take();
+   expect(recorded.voice).toStrictEqual({ ...voice, model: "eleven_v4" });
+   expect(recorded.scratchGenerator).toBeUndefined();
+
+   const source = await readStudioArtifact(w.db, { ...w.target, artifactId: queued.payload.result.artifactId });
+   const path = hostedOperationPath(w.target.accountId, source!.revision.operationId!);
+   const operation = (await w.db.get<ProviderOperation>(path))!;
+   const { model, ...withoutModel } = operation;
+   expect(model).toBe("eleven_v4");
+   for (const changed of [withoutModel, { ...operation, model: "eleven_v3" }, { ...operation, provider: "atlasCloud" }]) {
+    await w.db.transaction(async (tx) => { tx.set(path, changed); });
+    expect((await take()).voice).toBeUndefined();
+   }
+   await w.db.transaction(async (tx) => { tx.set(path, operation); });
+
+   const action = (await w.action(queued.actionId))!;
+   const { draft, pin } = queued.payload;
+   if (draft.kind !== "speech" || pin === null) throw new Error("expected pinned speech");
+   for (const [change, expected] of [
+    [{ pin: { ...pin, model: "eleven_v3" } }, undefined],
+    [{ pin: { provider: pin.provider } }, undefined],
+    [{ pin: { ...pin, extra: true } }, undefined],
+    [{ draft: { ...draft, voice: { ...draft.voice, provider: "atlasCloud" } } }, undefined],
+    [{ pin: null }, voice],
+   ] as const) {
+    await w.db.transaction(async (tx) => {
+     tx.set(hostedActionPath(w.target.accountId, queued.actionId), { ...action, payload: { ...queued.payload, ...change } });
+    });
+    expect((await take()).voice).toStrictEqual(expected);
+   }
+  } finally { await w.close(); }
+ });
+
+ test("a kept take resolves its original scratch operation even after the scratch is replaced", async () => {
+  const w = await directAudioWorld();
+  try {
+   const queued = await w.enqueue("intro", "elevenLabs", "scratch-narration");
+   expect(await w.work.stepMedia(w.target, queued.actionId, Date.now() + 10_000)).toBe("finished");
+   const first = (await loadStudioArtifacts(w.db, w.target, ["scratch-narration"]))[0]!;
+   expect(first.scratchGenerator).toStrictEqual({ provider: "elevenLabs", model: "eleven_v4" });
+   expect(first.voice).toBeUndefined();
+   const inputs = [{ artifactId: first.artifactId, revision: first.revision, digest: first.digest }];
+   const transform = {
+    ...w.target, origin: "transform" as const, author: { kind: "system" as const, component: "studio.audio" },
+    content: null, digest: first.digest, inputDigest: first.inputDigest!,
+   };
+   await writeStudioArtifact(w.db, {
+    ...transform, artifactId: "voice-take/intro/1", type: "voice-take", baseRevision: null, summary: "Kept narration",
+    inputs, lineage: { from: "sources", refs: inputs },
+   });
+   await writeStudioArtifact(w.db, {
+    ...transform, artifactId: first.artifactId, type: "scratch-narration", baseRevision: first.revision, summary: "Replaced narration",
+    inputs: [], lineage: { from: "no_recording_content" },
+   });
+   const replacement = (await loadStudioArtifacts(w.db, w.target, ["scratch-narration"]))[0]!;
+   expect(replacement.revision).toBe(first.revision + 1);
+   expect(replacement.scratchGenerator).toBeUndefined();
+   const [kept] = await loadStudioArtifacts(w.db, w.target, ["voice-take"]);
+   expect(kept?.voice).toStrictEqual({ provider: "elevenLabs", voiceId: "voice-1", settings: null, model: "eleven_v4" });
+  } finally { await w.close(); }
  });
 });
 

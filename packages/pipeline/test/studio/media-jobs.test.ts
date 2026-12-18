@@ -122,11 +122,14 @@ const TEST_MODELS: Partial<Record<OperationClass, Record<string, string>>> = {
  "temp-score": { kie: "suno/v6", atlasCloud: "suno/chirp-v6" },
  "score": { kie: "suno/v6", atlasCloud: "suno/chirp-v6" },
 };
-async function world(operationClass: OperationClass, providers: readonly string[], options: { library?: boolean; routing?: boolean; prices?: Readonly<Record<string, number>>; models?: Readonly<Record<string, string>> } = {}): Promise<Harness> {
+async function world(operationClass: OperationClass, providers: readonly string[], options: { library?: boolean; routing?: boolean; prices?: Readonly<Record<string, number>>; models?: Readonly<Record<string, string | readonly string[]>> } = {}): Promise<Harness> {
  const picture = operationClass === "still-edit" || operationClass === "shot-edit" || operationClass === "lip-sync" ? await seedWorld() : null;
  const db = picture?.db ?? new MemoryStateDatabase();
  const store = new MemoryArtifacts();
- const entries = providers.map((provider) => entry(provider, options.models?.[provider] ?? TEST_MODELS[operationClass]?.[provider] ?? `test-${provider}`, operationClass));
+ const entries = providers.flatMap((provider) => {
+  const models = options.models?.[provider] ?? TEST_MODELS[operationClass]?.[provider] ?? `test-${provider}`;
+  return typeof models === "string" ? entry(provider, models, operationClass) : models.map((model) => entry(provider, model, operationClass));
+ });
  const catalog = catalogOf(entries);
  const routing = defaultClassRoutingRecords({ productionId: ADDRESS.productionId, catalog: entries }).records;
  if (picture === null) {
@@ -183,7 +186,8 @@ async function world(operationClass: OperationClass, providers: readonly string[
   async quote({ candidate, request }) {
    if (!("kind" in request)) throw new Error("media fake received a shot quote");
    quoted.push(request);
-   return { ...candidate, accountId: ACCOUNT, ref: `${candidate.provider}/${candidate.model}`, maximumMicroUsd: options.prices?.[candidate.provider] ?? 100, source: "provider_facts", current: true };
+   const ref = `${candidate.provider}/${candidate.model}`;
+   return { ...candidate, accountId: ACCOUNT, ref, maximumMicroUsd: options.prices?.[ref] ?? options.prices?.[candidate.provider] ?? 100, source: "provider_facts", current: true };
   }
  };
  const runtime: StudioMediaRuntime = {
@@ -762,16 +766,20 @@ describe("studio media jobs", () => {
   const oldId = await confirmMediaBudget(w, "quote-race-old", "poc-study");
   const queued = await enqueueUnfundedMediaJob(w.db, ADDRESS, input, { spendBudgetId: oldId, clock: () => NOW });
   let changed = false;
-  const runtime: StudioMediaRuntime = { ...w.runtime, quotes: { async quote(args) {
-   const quote = await w.runtime.quotes.quote(args);
-   await w.db.transaction(async (tx) => {
-    const budget = await tx.get<StudioCallBudget>(studioCallBudgetPath(ADDRESS, oldId));
-    if (budget === null) throw new Error("budget missing");
-    tx.set(studioCallBudgetPath(ADDRESS, oldId), { ...budget, ceilingMicros: null });
-   });
-   changed = true;
-   return quote;
-  } } };
+  const runtime: StudioMediaRuntime = {
+   ...w.runtime, quotes: {
+    async quote(args) {
+     const quote = await w.runtime.quotes.quote(args);
+     await w.db.transaction(async (tx) => {
+      const budget = await tx.get<StudioCallBudget>(studioCallBudgetPath(ADDRESS, oldId));
+      if (budget === null) throw new Error("budget missing");
+      tx.set(studioCallBudgetPath(ADDRESS, oldId), { ...budget, ceilingMicros: null });
+     });
+     changed = true;
+     return quote;
+    }
+   }
+  };
   expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, runtime)).kind).toBe("held");
   expect(changed).toBe(true);
   expect((await readStudioMediaJob(w.db, ADDRESS, queued.actionId)).outcome).toMatchObject({ outcome: "held", reason: "spend_refused" });
@@ -803,9 +811,11 @@ describe("studio media jobs", () => {
    providerInput: () => ({ sign: async () => ({ url: "https://storage.googleapis.com/signed", expiresAtMs: NOW + 100_000 }), minValidityMs: 10, maxValidityMs: 100_000, allowedHosts: ["storage.googleapis.com"] }),
   };
   const base = { artifactId: still.revision.artifactId, revision: still.revision.revision, digest: still.revision.digest, mediaType: "image/png", durationSeconds: null };
-  const input: StudioMediaJobInput = { operationClass: "still-edit", unit: { kind: "shot", id: "SH02" }, stationId: "sources", scope: null,
+  const input: StudioMediaJobInput = {
+   operationClass: "still-edit", unit: { kind: "shot", id: "SH02" }, stationId: "sources", scope: null,
    draft: { kind: "image_edit", base, instruction: "Change the light", area: null }, technique: "stage-real-product", pin: null, attempt: 2,
-   result: { artifactId: "shot-still/SH02/2", type: "shot-still", summary: "Edited still", inputs: [] } };
+   result: { artifactId: "shot-still/SH02/2", type: "shot-still", summary: "Edited still", inputs: [] }
+  };
   const queued = await enqueueStudioMediaJob(actual.db, ADDRESS, input, { release: actual.release, clock: () => NOW });
   expect((await advanceStudioMediaJob(actual.db, ADDRESS, queued.actionId, runtime)).kind).toBe("sent");
   expect(fake.jobs).toHaveLength(1);
@@ -1841,6 +1851,57 @@ describe("studio media jobs", () => {
    expect(await w.store.verify(view.outcome.digest as never)).toBe(true);
    expect((await w.budget.getProductionBudget(ADDRESS.productionId))?.reservedMicros).toBe(pin === null ? 100 : 200);
    expect((await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId))[0]?.stationId).toBe(input.stationId);
+  }
+ });
+
+ describe("final-voice model admission", () => {
+  const provider = "elevenLabs";
+  const premium = "eleven_multilingual_v2";
+  const cheaper = "eleven_v4";
+  const speechWorld = (premiumPrice: number) => world("final-voice", [provider], {
+   models: { [provider]: [premium, cheaper] },
+   prices: { [`${provider}/${premium}`]: premiumPrice, [`${provider}/${cheaper}`]: 100 },
+  });
+
+  for (const pin of [{ provider, model: premium }, null]) {
+   test(pin ? "prepares, quotes and sends only the pinned model" : "quotes both models and sends the cheaper one", async () => {
+    const w = await speechWorld(200);
+    const input = await inputFor(w, "final-voice");
+    const queued = await enqueueStudioMediaJob(w.db, ADDRESS, { ...input, pin });
+    expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("finished");
+    const view = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
+    const model = pin?.model ?? cheaper;
+    expect(w.prepared.map((request) => request.model).sort()).toEqual(pin ? [premium] : [premium, cheaper]);
+    expect(w.quoted).toEqual(w.prepared);
+    expect(w.sent).toEqual([expect.objectContaining({ kind: "speech", provider, model })]);
+    expect(view.outcome).toMatchObject({ outcome: "result", provider, model });
+    expect(await w.db.get(hostedOperationPath(ACCOUNT, view.operationId!))).toMatchObject({
+     stationId: "voice", provider, model, quoteRef: `${provider}/${model}`, maximumMicros: pin ? 200 : 100,
+    });
+   });
+  }
+
+  for (const [failure, model, price, settings] of [
+   ["unavailable", "missing-model", 200, null],
+   ["over cap", premium, 1001, null],
+   ["unsupported clone_strength", premium, 200, { clone_strength: 0.5 }],
+  ] as const) {
+   test(`${failure}: holds the pin without substituting or spending`, async () => {
+    const w = await speechWorld(price);
+    const input = await inputFor(w, "final-voice");
+    if (input.draft.kind !== "speech") throw new Error("expected speech");
+    const queued = await enqueueStudioMediaJob(w.db, ADDRESS, { ...input, draft: { ...input.draft, settings }, pin: { provider, model } });
+    expect((await advanceStudioMediaJob(w.db, ADDRESS, queued.actionId, w.runtime)).kind).toBe("held");
+    const { outcome } = await readStudioMediaJob(w.db, ADDRESS, queued.actionId);
+    const overCap = failure === "over cap";
+    expect(outcome).toMatchObject({ outcome: "held", reason: overCap ? "spend_refused" : "route_unavailable" });
+    if (settings && outcome?.outcome === "held") expect(outcome.detail).toContain("clone_strength");
+    expect(w.prepared.map((request) => request.model)).toEqual(overCap ? [premium] : []);
+    expect(w.quoted).toEqual(w.prepared);
+    expect(w.sent).toEqual([]);
+    expect(await readOperationLedger(w.db, ACCOUNT, ADDRESS.productionId)).toEqual([]);
+    expect(await w.budget.getProductionBudget(ADDRESS.productionId)).toMatchObject({ reservedMicros: 0, spentMicros: 0 });
+   });
   }
  });
 

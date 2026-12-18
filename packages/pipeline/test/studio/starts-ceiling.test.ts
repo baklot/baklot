@@ -8,7 +8,7 @@ import type { StudioGateRelease } from "../../../core/src/studio/gate-release.ts
 import type { StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
 import { studioArtifactCurrency, studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
-import { planStudioStudies } from "../../src/hosted/studio/intent-generation.ts";
+import { planStudioAnimaticSources, planStudioStudies } from "../../src/hosted/studio/intent-generation.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { studioClassCeiling } from "../../src/hosted/studio/spend.ts";
 import { readStageBinding, studioStageCallPath, studioStageCallsHeadPath } from "../../src/hosted/studio/stage-calls.ts";
@@ -81,10 +81,10 @@ async function acceptStage(world: World, stageId: "shot-plan" | "directions"): P
 }
 
 /** F3's narrator has a voice id but names no provider; the speech route needs both. */
-async function giveNarratorVoice(world: World): Promise<void> {
+async function giveNarratorVoice(world: World, model?: string): Promise<void> {
   const cast = await readStudioArtifact(world.db, { ...world.address, artifactId: "cast" });
   if (cast === null || cast.content === null || typeof cast.content !== "object" || Array.isArray(cast.content) || !Array.isArray(cast.content.members)) throw new Error("F3 cast is missing");
-  const members = cast.content.members.map((member) => ({ ...(member as object), provider: "elevenLabs" }));
+  const members = cast.content.members.map((member) => ({ ...(member as object), provider: "elevenLabs", ...(model === undefined ? {} : { model }) }));
   await writeStudioArtifact(world.db, { lineage: { from: "human_input" }, ...world.address, artifactId: "cast", type: "cast", baseRevision: cast.revision.revision, content: { ...cast.content, members }, author: person(world), origin: "human_edit", summary: "Narrator voice" });
 }
 
@@ -339,6 +339,19 @@ test("a call that starts studies is priced for the reads of those studies, which
   expect(free.accept.operations.some((item) => item.operationClass === "model-review")).toBe(false);
 });
 
+test("the scratch narration priced for the storyboard uses the model shown on People", async () => {
+  const world = await seeded(STUDY_CAP, { editorial: true });
+  await chooseDirection(world);
+  await giveNarratorVoice(world, "eleven_v4");
+  await world.db.transaction(async (tx) => { tx.set(studioTitlePath(world.address.accountId, world.address.productionId), { format: STUDIO_TITLE_FORMAT, title: "Harbor reading" }); });
+  const people = await readStudioStageView(world.rt, world.address, person(world), "people", { reads: { release: world.release, agentGrants: [] }, hasPasskey: false, timeZone: "UTC" });
+  expect(JSON.stringify(people.made)).toContain("eleven_v4");
+  const made = await planStudioAnimaticSources(world.rt, world.address, { pricing: true });
+  if (made.kind !== "jobs") throw new Error(`expected pending narration, got ${made.kind}`);
+  expect(made.jobs.find(({ input }) => input.operationClass === "scratch-narration")?.input.pin).toEqual({ provider: "elevenLabs", model: "eleven_v4" });
+  expect(made.jobs.find(({ input }) => input.operationClass === "temp-score")?.input.pin).toBeNull();
+});
+
 test("the storyboard's greenlight is priced for the scratch narration and temporary score the animatic then buys, and no call is while the greenlight does not stand", async () => {
   const world = await seeded(STUDY_CAP, { editorial: true });
   await chooseDirection(world);
@@ -455,16 +468,20 @@ test("a Takes send-back records the printed amount for the room admission reads"
     tx.create(hostedArtifactPath(address.accountId, digest), { digest, mediaType: "video/mp4", bytes: 1, verifiedAtMs: rt.clock!() });
     tx.create(hostedArtifactProductionGrantPath(address.accountId, digest, address.productionId), { digest, productionId: address.productionId });
   });
-  await writeStudioArtifact(db, { lineage: { from: "no_recording_content" }, ...address, artifactId: "reel/takes", type: "takes-reel", baseRevision: null, content: null,
+  await writeStudioArtifact(db, {
+    lineage: { from: "no_recording_content" }, ...address, artifactId: "reel/takes", type: "takes-reel", baseRevision: null, content: null,
     digest, inputs: [], inputDigest: studioDigest("takes-input"),
-    author: { kind: "system", component: "test" }, origin: "transform", summary: "Takes reel" }, { clock: rt.clock! });
+    author: { kind: "system", component: "test" }, origin: "transform", summary: "Takes reel"
+  }, { clock: rt.clock! });
   const stage = loadStudioStageRegistry().byId.takes;
   const { binding, source } = await readStageBinding(db, address, stage, world.release);
   const noteId = "note_takes_SH02";
   await db.transaction(async (tx) => {
-    tx.set(studioStageNotePath(address, "takes", noteId), { schemaVersion: 1, id: noteId, productionId: address.productionId, stageId: "takes",
+    tx.set(studioStageNotePath(address, "takes", noteId), {
+      schemaVersion: 1, id: noteId, productionId: address.productionId, stageId: "takes",
       madeOn: { version: 1, bindingDigest: binding.digest }, anchor: { kind: "object", objectId: "SH02", digest: studioDigest("SH02") },
-      author: person(world), body: "Change SH02.", createdAt: new Date(rt.clock!()).toISOString() });
+      author: person(world), body: "Change SH02.", createdAt: new Date(rt.clock!()).toISOString()
+    });
     tx.set(studioStageNotesHeadPath(address, "takes"), { format: STUDIO_STAGE_NOTE_HEAD_FORMAT, productionId: address.productionId, stageId: "takes", notes: [{ id: noteId, answer: false, withdrawal: false }] });
   });
   const callsHead = await readStageCallsHead(db, address, "takes"), notesHead = await readStageNotesHead(db, address, "takes");
@@ -472,9 +489,11 @@ test("a Takes send-back records the printed amount for the room admission reads"
   const notes = noteStates(records, await readStageNoteSends(db, address, "takes", calls));
   const current = stageCallState(calls, binding.digest);
   const status = { stamp: "waiting_human", word: "Waiting for you" };
-  const view = { stageId: "takes" as const, decisionStage: false, waiting: true, version: 1, binding,
+  const view = {
+    stageId: "takes" as const, decisionStage: false, waiting: true, version: 1, binding,
     viewDigest: stageViewDigest({ binding, status, notes, current, decisionViewDigest: null }),
-    fence: stageCallFence(binding, callsHead, notesHead, source) };
+    fence: stageCallFence(binding, callsHead, notesHead, source)
+  };
   const detail = await studioCallStartsDetailed(rt, address, "takes");
   const amount = detail?.ceilings.sendBack;
   if (typeof amount !== "number") throw new Error("Takes send-back has no finite price");
@@ -568,14 +587,20 @@ test("a screening decision records its printed ceiling and the still action inhe
   const access = await studioAccessOf(db, { accountId: SCREENER.accountId, email: memberEmail }, F3_ADDRESS.productionId);
   const animatic = await readStudioArtifact(db, { ...F3_ADDRESS, artifactId: "animatic" });
   if (!animatic) throw new Error("animatic missing");
-  const source = { schemaVersion: 1, productionId: F3_ADDRESS.productionId, stageId: "animatic", version: 1, label: "Version 1", title: "Animatic",
-    rate: 30, frames: 30, programs: [{ key: "DEFAULT_MEDIA", digest: animatic.revision.digest, mediaType: "video/mp4" }], tracks: [], markers: [], joins: null };
+  const source = {
+    schemaVersion: 1, productionId: F3_ADDRESS.productionId, stageId: "animatic", version: 1, label: "Version 1", title: "Animatic",
+    rate: 30, frames: 30, programs: [{ key: "DEFAULT_MEDIA", digest: animatic.revision.digest, mediaType: "video/mp4" }], tracks: [], markers: [], joins: null
+  };
   const sourceBytes = Buffer.from(JSON.stringify(source)), sourceDigest = `sha256:${createHash("sha256").update(sourceBytes).digest("hex")}`;
   const base = studioRuntime(db, release);
-  const rt = { ...base, media: { ...base.media, store: {
-    stat: async (_address: unknown, digest: string) => digest === sourceDigest ? { digest, bytes: sourceBytes.length, mediaType: "application/json", durationSeconds: null } : null,
-    readRange: async (_address: unknown, digest: string, range: { start: number; end: number }) => digest === sourceDigest ? sourceBytes.subarray(range.start, range.end + 1) : null,
-  } } } as unknown as StudioRuntime;
+  const rt = {
+    ...base, media: {
+      ...base.media, store: {
+        stat: async (_address: unknown, digest: string) => digest === sourceDigest ? { digest, bytes: sourceBytes.length, mediaType: "application/json", durationSeconds: null } : null,
+        readRange: async (_address: unknown, digest: string, range: { start: number; end: number }) => digest === sourceDigest ? sourceBytes.subarray(range.start, range.end + 1) : null,
+      }
+    }
+  } as unknown as StudioRuntime;
   const options = { reads: { release, agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
   for (const [gate, authority] of [["plan", "instrument"], ["plan", "agent"], ["board", "instrument"], ["animatic", "instrument"], ["greenlight", "instrument"]] as const) await runGate(db, release, INTENT_UNIT, gate, authority);
   const board = await openStudioIntentReview(db, F3_ADDRESS, "board", opening(release, owner), F3_OPTIONS);

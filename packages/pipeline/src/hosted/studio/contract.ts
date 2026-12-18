@@ -172,8 +172,10 @@ export type StudioArtifactSnapshot = {
   readonly animatic?: StudioAnimaticEvidenceRecord;
   /** Present on a take a lip sync made: the take and the voice take it joined, as recorded. Its input digest names both, so its currency reads them. */
   readonly joined?: readonly { readonly artifactId: string; readonly revision: number; readonly digest: string }[];
-  /** Speech operation facts resolved from a voice take's recorded lineage. */
-  readonly voice?: { readonly provider: string; readonly voiceId: string; readonly settings: Json };
+  /** Speech operation facts from a voice take's lineage. Only a verified pin supplies the model. */
+  readonly voice?: { readonly provider: string; readonly voiceId: string; readonly settings: Json; readonly model?: string };
+  /** The generator recorded on a scratch narration revision, for deciding whether to keep it. */
+  readonly scratchGenerator?: { readonly provider: string; readonly model: string };
 };
 
 type StudioBindingLayer = { readonly kind: "project"; readonly projectId: string };
@@ -257,8 +259,10 @@ export interface StudioBindingState {
     readonly timelineDigest: string;
     readonly archiveDigest: string;
     readonly mediaDigests: readonly string[];
-    readonly timeline: { readonly takes: readonly { readonly digest: string; readonly inFrame: number; readonly outFrame: number }[];
-      readonly transitions: readonly ({ readonly method: "cut" | "dissolve"; readonly frames: number } | { readonly method: "effect"; readonly frames: number; readonly effect: string })[] };
+    readonly timeline: {
+      readonly takes: readonly { readonly digest: string; readonly inFrame: number; readonly outFrame: number }[];
+      readonly transitions: readonly ({ readonly method: "cut" | "dissolve"; readonly frames: number } | { readonly method: "effect"; readonly frames: number; readonly effect: string })[]
+    };
   };
   /** The series the production's own `series-state` names, with its artifacts, or null when the production has no episode state (L95). Absent: no series resolves. */
   readonly series?: { readonly seriesId: string; readonly artifacts: ReadonlyMap<string, StudioArtifactSnapshot> } | null;

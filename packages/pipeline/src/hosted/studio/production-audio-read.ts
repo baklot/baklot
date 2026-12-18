@@ -6,6 +6,8 @@
  */
 import type { ProductionPlanV3 } from "../../../../core/src/production-plan-v3.ts";
 import type { OperationClass } from "../../../../core/src/operation-classes.ts";
+import type { ModelRef } from "../../../../core/src/provider-vocabulary.ts";
+import { castVoicePin, validateCast } from "../../../../core/src/studio/documents/cast.ts";
 import type { StageNoteAnchor } from "../../../../core/src/studio/stage-note.ts";
 import { hostedActionPath, type Action } from "../production-state.ts";
 import type { StudioArtifactSnapshot, StudioBindingState, StudioMediaOutcome } from "./contract.ts";
@@ -38,6 +40,7 @@ export interface StudioAudioUnit {
   readonly label: string;
   readonly operationClass: AudioClass;
   readonly mediaUnit: { readonly kind: "narration" | "score" | "sound"; readonly id: string };
+  readonly voicePin?: ModelRef;
   /** The newest take, current or not. */
   readonly take: StudioArtifactSnapshot | null;
   readonly current: boolean;
@@ -59,6 +62,8 @@ export function studioAudioScratchOf(state: StudioBindingState, unit: StudioAudi
   const id = unit.stage === "voice" ? `scratch-narration/${unit.mediaUnit.id}` : unit.stage === "score" && units.length === 1 ? "temp-score" : null;
   const snapshot = id === null ? undefined : state.artifacts.get(id);
   if (snapshot === undefined || snapshot.content !== null) return null;
+  // The graph binds the cast and line. A pinned voice also needs the generator that actually made the scratch take.
+  if (unit.voicePin !== undefined && (snapshot.scratchGenerator?.provider !== unit.voicePin.provider || snapshot.scratchGenerator.model !== unit.voicePin.model)) return null;
   const digest = studioArtifactInputDigest(graphStateOf(state), snapshot.artifactId);
   return digest.ok && snapshot.inputDigest === digest.digest ? snapshot : null;
 }
@@ -96,12 +101,20 @@ export function studioAudioUnitsOf(state: StudioBindingState, stage: StudioAudio
   try {
     if (stage === "voice") {
       const takes = latestByGroup(state, "voice-take");
+      const cast = validateCast(state.artifacts.get("cast")?.content);
+      const pins = new Map<string, ModelRef>();
+      if (cast.valid) for (const member of cast.value.members) {
+        const pin = castVoicePin(member);
+        if (pin !== null) pins.set(member.id, pin);
+      }
       return {
         kind: "ready",
         units: studioProductionVoiceLines(plan).map((line, index): StudioAudioUnit => {
           const take = takes.get(line.id) ?? null;
+          const pin = pins.get(line.speakerId);
           return {
             stage, key: `line/${line.id}`, label: `Line ${index + 1}`, operationClass: "final-voice", mediaUnit: { kind: "narration", id: line.id },
+            ...(pin === undefined ? {} : { voicePin: pin }),
             take, current: isCurrent(state, take), nextArtifactId: `voice-take/${line.id}/${(take?.n ?? 0) + 1}`, nextAttempt: (take?.n ?? 0) + 1,
             startFrame: line.startFrame, endFrame: null, text: line.text, speakerId: line.speakerId, shotId: line.shotId, seconds: null,
           };

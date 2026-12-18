@@ -77,7 +77,7 @@ export function studioVoiceSettingWarning(state: StudioBindingState): string | n
   studioProductionVoiceLines(state.plan.plan).forEach((line, index) => {
     const drafted = studioProductionSpeechDraft(line, cast.value);
     if (drafted.kind !== "ready") return;
-    const names = studioUnsupportedVoiceSettings(drafted.draft.voice.provider, drafted.draft.settings);
+    const names = studioUnsupportedVoiceSettings(drafted.draft.voice.provider, drafted.draft.settings, drafted.pin?.model);
     if (names.length > 0) found.push(`Line ${index + 1}: ${names.join(", ")}`);
   });
   return found.length === 0 ? null : `This voice setting is not supported by the route and will hold the line when it is made again (${found.join("; ")}). Change the cast voice's settings first.`;
