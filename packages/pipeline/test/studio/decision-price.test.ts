@@ -194,13 +194,46 @@ describe("owner prices for member decisions", () => {
   test("a moved cap invalidates the old price and a held price cannot be confirmed", async () => {
     const world = await sourcesWorld();
     const confirmed = await confirm(world);
+    const shown = await memberView(world);
     const prepared = await prepare(world);
     await world.db.transaction(async (tx) => { tx.set(operationClassSettingsPath(ACCOUNT), { schemaVersion: 1, revision: 2, classes: { "shot-still": { maxOperationMicroUsd: 1_000_000 }, "shot-video": { maxOperationMicroUsd: 10_000 } } }); });
+    const trace = observed(world.db);
+    await expect(studioPrepareStageDecision({ ...world.rt, db: trace.db }, ADDRESS, {
+      person: APPROVER, stageId: "sources", call: "accept", viewDigest: shown.viewDigest, access: world.access, ownerAgentGrants: noGrants,
+    }, world.options)).rejects.toMatchObject({ code: "view_changed" });
+    expect(trace.writes).toEqual([]);
+    expect((await memberView(world)).call).toMatchObject({ note: "The owner must confirm the price first." });
     await expect(record(world, prepared.challengeId)).rejects.toMatchObject({ code: "price_changed" });
     expect(await readStudioCallBudget(world.db, ADDRESS, studioCallBudgetId("decision", prepared.challengeId))).toBeNull();
     await world.db.transaction(async (tx) => { tx.set(operationClassSettingsPath(ACCOUNT), { schemaVersion: 1, revision: 3, classes: { "shot-still": { maxOperationMicroUsd: 1_000_000 } } }); });
     await expect(confirm(world)).rejects.toMatchObject({ code: "not_eligible" });
     expect(await readStudioDecisionPrice(world.db, ADDRESS, "sources", "accept")).toMatchObject({ ceilingMicros: confirmed.ceilingMicros });
+  });
+
+  test("replacing a confirmed ceiling requires a fresh member page even when both prices say confirmed", async () => {
+    const world = await sourcesWorld();
+    const initial = await confirm(world);
+    const shown = await memberView(world);
+    await world.db.transaction(async (tx) => {
+      tx.set(operationClassSettingsPath(ACCOUNT), {
+        schemaVersion: 1, revision: 2, classes: {
+          "shot-still": { maxOperationMicroUsd: 1_000_000 }, "shot-video": { maxOperationMicroUsd: 10_000 },
+        }
+      });
+    });
+    const replacement = await confirm(world);
+    expect(replacement.ceilingMicros).not.toBe(initial.ceilingMicros);
+    const fresh = await memberView(world);
+    expect(fresh).toEqual({ ...shown, viewDigest: fresh.viewDigest });
+    const trace = observed(world.db);
+    await expect(studioPrepareStageDecision({ ...world.rt, db: trace.db }, ADDRESS, {
+      person: APPROVER, stageId: "sources", call: "accept", viewDigest: shown.viewDigest, access: world.access, ownerAgentGrants: noGrants,
+    }, world.options)).rejects.toMatchObject({ code: "view_changed" });
+    expect(trace.writes).toEqual([]);
+    const prepared = await prepare(world);
+    await record(world, prepared.challengeId);
+    expect(await readStudioCallBudget(world.db, ADDRESS, studioCallBudgetId("decision", prepared.challengeId)))
+      .toMatchObject({ ceilingMicros: replacement.ceilingMicros });
   });
 
   test("a newly pinned shot changes what Send back starts, invalidating the owner's earlier confirmation", async () => {

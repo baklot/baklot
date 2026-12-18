@@ -428,14 +428,14 @@ function memberCall(input: StudioMemberProjectionInput, visible: ReadonlySet<Sta
   return waiting(STUDIO_MEMBER_NOTHING_OPEN);
 }
 
-export interface StudioMemberDigestFence {
-  readonly accountId: string;
-  readonly sourceViewDigest: string;
-  readonly decisionViewDigest: string | null;
-}
-
-/** Covers the member's projection and its source and decision fences without exposing the latter. */
-export function studioMemberViewDigest(view: Omit<StudioMemberStageView, "viewDigest">, fence: StudioMemberDigestFence): string {
+/** Bind the final projection to its invitation and the work it can change, not to the entire roster. */
+export function studioMemberViewDigest(view: Omit<StudioMemberStageView, "viewDigest">,
+  { access, stage, binding }: Pick<StudioMemberProjectionInput, "access" | "stage" | "binding">): string {
+  if (access.authorization.kind !== "member") throw new StudioAccessRefused();
+  // The member can still see an older timeline. A render or unanchored note targets the current version.
+  const player = stage.made.kind === "player" ? stage.made.player : null;
+  // The owner can replace a confirmed ceiling without changing the member's "confirmed" label.
+  const prices = view.call.kind === "decide" && stage.call.kind === "decide" ? stage.call.priceConfirmation : null;
   const noteOf = (note: StudioStageNote) => ({
     ...note, when: "", answer: note.answer === null ? null : { ...note.answer, when: "" },
   });
@@ -466,12 +466,19 @@ export function studioMemberViewDigest(view: Omit<StudioMemberStageView, "viewDi
     };
   });
   return studioDigest({
+    format: "studio-member-view-v1", accountId: access.person.accountId, invitationId: access.authorization.invitationId,
+    subject: {
+      binding: binding.digest, version: stage.version,
+      player: player === null ? null : { stageId: player.stageId, current: player.current },
+      accept: prices?.accept?.state === "confirmed" ? prices.accept : null,
+      sendBack: prices?.sendBack?.state === "confirmed" ? prices.sendBack : null,
+    },
     view: {
       ...view, made, madeWhen: null, notes: view.notes.map(noteOf),
       versions: view.versions.map((version) => ({ ...version, when: "" })), tools, agents,
       status: view.status.word === "Accepted" ? { ...view.status, line: "" } : view.status,
       call: view.call.kind === "made" ? { ...view.call, line: "" } : view.call
-    }, fence
+    }
   });
 }
 
@@ -744,8 +751,8 @@ function memberDelivery(id: "destinations" | "archive"): StudioDeliveryView {
   return { release: { line: "", current: false }, files: [], links: [], owner: false, timeline: null, again: null, exportable: false, note: null, why: STUDIO_DELIVERY_MEMBER_WHY[id] };
 }
 
-/** Rebuilds a member view from named fields. It never copies the owner view wholesale. */
-export function scopeStudioStageView(input: StudioMemberProjectionInput): StudioMemberStageView {
+/** Project named fields only. Consent can still remove versions before the member sees them. */
+export function scopeStudioStageView(input: StudioMemberProjectionInput): Omit<StudioMemberStageView, "viewDigest"> {
   const { access, registry, stage, frame, binding, shown } = input;
   if (stage.productionId !== access.address.productionId || frame.productionId !== access.address.productionId
     || access.person.accountId === access.address.accountId || registry.byId[stage.stage.id] === undefined) throw new StudioAccessRefused();
@@ -799,7 +806,7 @@ export function scopeStudioStageView(input: StudioMemberProjectionInput): Studio
       word: call.kind === "decide" ? "Waiting for you" as const : "Held" as const, line: "", links: [], engine: null
     }
     : memberStatus(input, visible);
-  const result: Omit<StudioMemberStageView, "viewDigest"> = {
+  return {
     viewer: { kind: "member", role: access.viewer.role }, productionId: stage.productionId, productionTitle: stage.productionTitle,
     stage: stage.stage, status,
     version: mediaVersions === null ? stage.version : made.kind === "player" && made.player.stageId === id ? made.player.current : null,
@@ -815,11 +822,6 @@ export function scopeStudioStageView(input: StudioMemberProjectionInput): Studio
     tools: restricted || soundPlan ? [] : stage.tools, agents: restricted || soundPlan ? [] : memberAgentReads(input), empty: stage.empty, detailsNote: stage.detailsNote,
     versions, inputs, feeds: [], cost: [], files: access.viewer.role === "approver" && (id === "package" || id === "release") ? [...(input.deliveryFiles ?? [])] : [], next: nextVisible(registry, id, visible),
     ...(stage.delivery !== null && (id === "destinations" || id === "archive") ? { delivery: memberDelivery(id) } : {}),
-  };
-  return {
-    ...result, viewDigest: studioMemberViewDigest(result, {
-      accountId: access.person.accountId, sourceViewDigest: stage.viewDigest, decisionViewDigest: input.memberDecision?.viewDigest ?? null,
-    })
   };
 }
 
@@ -1140,14 +1142,17 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
   }
   const audioPlanDocuments = scope.medium === "audio" && stageId === "shot-plan" && access.viewer.role === "approver" && memberDecision?.ready === true
     ? studioShownDocuments("plan", await loadStudioArtifacts(rt.db, address)) : shown;
-  const view = scopeStudioStageView({
+  const projected = scopeStudioStageView({
     access, registry, stage, frame, binding, notes, playerSource, shown, patternDocuments, medium: scope.medium, deliveryFiles,
     ...(scope.medium === "audio" && stageId === "shot-plan" && access.viewer.role === "approver"
       ? { audioPlanMade: await studioShownAudioPlanMade(rt, address, binding, audioPlanDocuments) } : {}),
     versionAuthors, callActor, memberDecision, hasPasskey: options.hasPasskey,
     madeAuthor: current?.revision.author ?? null, timeZone: options.timeZone, restrictedStages: restrictedReviewStages(registry, access, review, scope.medium)
   });
-  const consent = await prepareStudioStageDocumentHold(rt, address, view, binding, (await source.productionView()).state, source.source.artifacts);
+  // The hold may return its own digest. Only the final, consent-filtered view identifies a member's page.
+  const consent = await prepareStudioStageDocumentHold(rt, address, { ...projected, viewDigest: "" }, binding,
+    (await source.productionView()).state, source.source.artifacts);
+  const { viewDigest: _holdDigest, ...shownView } = consent.view;
   const reviewHead = studioDigest(review.head);
   const assertCurrent = async (reader: ScopeReader): Promise<void> => {
     if (studioDigest(await reader.get(studioReviewHeadPath(address.accountId, address.productionId))) !== reviewHead) {
@@ -1156,7 +1161,10 @@ async function memberStage(rt: StudioRuntime, access: StudioAccess & { readonly 
     await assertScopedReadCurrent(reader, address, source.source, heads, callHeads, mediaFences);
     await consent.assertCurrent(reader);
   };
-  return { view: consent.view, assertCurrent, handlerDigest: memberDecision?.viewDigest ?? null };
+  return {
+    view: { ...shownView, viewDigest: studioMemberViewDigest(shownView, { access, stage, binding }) },
+    assertCurrent, handlerDigest: memberDecision?.viewDigest ?? null,
+  };
 }
 
 /** Pair this projection with assertStudioAccessCurrent and assertCurrent in the same response transaction. */
@@ -1179,7 +1187,7 @@ export async function readScopedStudioStageView(rt: StudioRuntime, access: Studi
   return readStudioStageView(rt, access.address, access.person, stageId, options, () => checkAccess(rt, access), captureFence);
 }
 
-/** Return the post-consent view and handler digest from the same checked read. */
+/** Match what the member saw, then pass the handler its own current digest from that same checked read. */
 export async function assertStudioMemberDecisionCurrent(rt: StudioRuntime, access: StudioAccess, stageId: StageId,
   presentedDigest: string, options: StudioStageViewOptions, ownerAgentGrants: StudioOwnerAgentGrants): Promise<{ readonly view: StudioMemberStageView; readonly handlerDigest: string }> {
   if (access.viewer.kind !== "member") throw new StudioAccessRefused();

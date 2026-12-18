@@ -6,6 +6,7 @@ import { studioAgentCandidateSchema, studioAgentWorkRecordSchema } from "../../.
 import type { ArtifactRef } from "../../../core/src/studio/common.ts";
 import { studioEditorialRenderId } from "../../../core/src/studio/editorial-render.ts";
 import type { ReviewMediaState, StudioReviewSource } from "../../../core/src/studio/review-media.ts";
+import * as stageViews from "../../src/hosted/studio/stage-view.ts";
 import { prepareStudioStageDocumentHold, readStudioStageCallView, readStudioStageView, type StudioCandidatePreview, type StudioStageView } from "../../src/hosted/studio/stage-view.ts";
 import { publishJsonValue } from "../../src/hosted/state-values.ts";
 import { assembleAgentContext } from "../../src/hosted/studio/agent-context.ts";
@@ -24,7 +25,11 @@ import { studioAudioFirstCut } from "../../src/hosted/studio/editorial/audio-cut
 import { writeMediaFacts } from "../../src/hosted/studio/editorial/facts.ts";
 import { editorialRenderPath } from "../../src/hosted/studio/editorial/render-read.ts";
 import { editorialRenderIndexPath } from "../../src/hosted/studio/editorial/renders.ts";
-import { studioStageCall } from "../../src/hosted/studio/front-door.ts";
+import { studioPinStageNote, studioStageCall } from "../../src/hosted/studio/front-door.ts";
+import { studioAccessOf } from "../../src/hosted/studio/access.ts";
+import { inviteToStudioProduction } from "../../src/hosted/studio/invitations.ts";
+import { readScopedStudioStageView } from "../../src/hosted/studio/scope.ts";
+import { writeIdentity } from "../../../../apps/studio/server/identity.ts";
 import { STUDIO_STAGE_CALL_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { studioPipelineFor } from "../../src/hosted/studio/pipelines.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
@@ -163,6 +168,56 @@ async function scenario() {
   };
   return { ...w, oldTake, editRef, candidate, hold, replace };
 }
+
+test("a delegate's review changes when consent removes an older script but keeps the current one", async () => {
+  const w = await scenario();
+  try {
+    const { rt, db, address, person } = w;
+    const reader = { accountId: "script-delegate", email: "delegate@example.test" };
+    await db.transaction(async (tx) => {
+      tx.set(`studioAccounts/${address.accountId}`, { format: "studio-account-v1", email: "owner@example.test" });
+      writeIdentity(tx, reader.email, reader.accountId, AUDIO_CLOCK());
+    });
+    await inviteToStudioProduction(rt, address, { owner: person, email: reader.email, role: "delegate", mintAccount: async () => reader.accountId });
+    const access = await studioAccessOf(db, reader, address.productionId);
+    const script = await readStudioArtifact(db, { ...address, artifactId: "script" });
+    if (!script?.content) throw new Error("missing starter script");
+    const base = { ...address, artifactId: "script", type: "script" as const, author: person, origin: "human_edit" as const, content: script.content };
+    const old = await writeStudioArtifact(db, {
+      ...base, baseRevision: script.pointer.revision, summary: "From the interview.",
+      lineage: { from: "sources", refs: [w.oldTake] }, inputs: [w.oldTake]
+    }, { clock: AUDIO_CLOCK });
+    const latest = await writeStudioArtifact(db, {
+      ...base, baseRevision: old.revision, summary: "Independent rewrite.",
+      lineage: { from: "human_input" }
+    }, { clock: AUDIO_CLOCK });
+    const options = { reads: { release: STUDIO_GATE_RELEASE(), agentGrants: [] }, hasPasskey: true, timeZone: "UTC" };
+    const noGrants = async () => [];
+    const read = () => readScopedStudioStageView(rt, access, "pages", options, noGrants);
+    const before = await read();
+    expect(before.versions.map((v) => v.version)).toContain(old.revision);
+    // Withdraw between the owner's projection and the member's own consent check.
+    const readOwner = stageViews.readStudioStageView;
+    const change = spyOn(stageViews, "readStudioStageView").mockImplementationOnce(async (...args) => {
+      const page = await readOwner(...args);
+      await w.withdraw();
+      return page;
+    });
+    const during = await read().finally(() => change.mockRestore());
+    // Only history changed mid-read. The next owner projection also adds a transcript warning.
+    const remaining = before.versions.filter((v) => v.version !== old.revision);
+    expect(during).toEqual({ ...before, versions: remaining, viewDigest: during.viewDigest });
+    expect(during.viewDigest).not.toBe(before.viewDigest);
+    const after = await read();
+    expect(after.version).toBe(latest.revision);
+    expect(after.versions).toEqual(remaining);
+    expect(after.viewDigest).not.toBe(during.viewDigest);
+    await expect(studioPinStageNote(rt, address, {
+      person: access.person, access, ownerAgentGrants: noGrants, stageId: "pages", body: "Old review.",
+      viewDigest: before.viewDigest, expectedEpoch: null,
+    }, options)).rejects.toMatchObject({ code: "view_changed" });
+  } finally { await w.close(); }
+}, 60_000);
 
 test("First cut shows a covered replacement candidate, not the held version, and preserves its call digest", async () => {
   const w = await scenario();
