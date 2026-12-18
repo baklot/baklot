@@ -3,6 +3,7 @@ import type { StudioGateRelease } from "../../../../core/src/studio/gate-release
 import type { Json } from "../production-state.ts";
 import { StateValueIntegrityError } from "../state-values.ts";
 import type { StudioMedium } from "../../../../core/src/studio/common.ts";
+import { castVoicePin, validateCast } from "../../../../core/src/studio/documents/cast.ts";
 import {
   STUDIO_AUDIO_COMPILED_CONTRACT_TYPES,
   STUDIO_COMPILED_CONTRACT_TYPES,
@@ -33,6 +34,7 @@ export function buildStudioBindingState(input: {
   /** The series the production's series-state names (L95), with its artifacts. Null when the production holds no episode state. */
   readonly series?: { readonly seriesId: string; readonly artifacts: readonly StudioArtifactSnapshot[] } | null;
   readonly layers?: StudioBindingState["layers"];
+  readonly scratchGenerators?: StudioBindingState["scratchGenerators"];
 }): StudioBindingState {
   const release = input.release ?? null;
   if (release !== null && release.graphSha256 !== STUDIO_DEPENDENCY_GRAPH_SHA256()) {
@@ -105,7 +107,14 @@ export function buildStudioBindingState(input: {
   }
 
   const series = seriesOf(input.series);
-  return { productionId: input.productionId, artifacts, policy: input.policy, release, plan, medium, audioPlan, shotContracts, ...(series === undefined ? {} : { series }), ...(input.layers === undefined ? {} : { layers: input.layers }) };
+  // Inspect the effective cast, including voices inherited from a project.
+  const cast = input.scratchGenerators?.size ? validateCast(artifacts.get("cast")?.content) : null;
+  const pinned = cast?.valid && cast.value.members.some((member) => castVoicePin(member) !== null);
+  return {
+    productionId: input.productionId, artifacts, policy: input.policy, release, plan, medium, audioPlan, shotContracts,
+    ...(series === undefined ? {} : { series }), ...(input.layers === undefined ? {} : { layers: input.layers }),
+    ...(pinned && input.scratchGenerators ? { scratchGenerators: input.scratchGenerators } : {}),
+  };
 }
 
 function findContent(artifacts: readonly StudioArtifactSnapshot[], type: StudioArtifactSnapshot["type"]): Json | null {

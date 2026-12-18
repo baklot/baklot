@@ -31,7 +31,7 @@ import { loadProviderCatalog } from "../provider-catalog.ts";
 import { prepareHistoryAppend, type HistoryHead } from "../state-history.ts";
 import { assertStateMutationBudget, canonicalStateJson, loadJsonValueByDigest, publishJsonValue, verifyPublishedJsonValueByDigest } from "../state-values.ts";
 import type { GatePolicy, UnitView, WorkflowBinding, WorkflowEvidence, WorkflowGraphView, WorkflowStatus } from "../workflow-graph.ts";
-import { loadStudioArtifacts, StudioArtifactConflict, StudioArtifactRefused, writeStudioArtifact } from "./artifact-store.ts";
+import { loadStudioBindingArtifacts, StudioArtifactConflict, StudioArtifactRefused, writeStudioArtifact } from "./artifact-store.ts";
 import { loadStudioSeriesLink } from "./scope-store.ts";
 import { effectiveStudioArtifacts, loadStudioLayers, studioAssetVersionRefs } from "./effective.ts";
 import { readStudioProjects, studioPlacementOf } from "./projects.ts";
@@ -279,11 +279,11 @@ export async function loadStudioBindingState(db: StateDatabase, address: StudioA
   const placement = studioPlacementOf(await readStudioProjects(db, address.accountId), address.productionId);
   if (placement === null) {
    const policy = await readStudioPolicy(db, address);
-   const artifacts = await loadStudioArtifacts(db, address);
+   const { artifacts, scratchGenerators } = await loadStudioBindingArtifacts(db, address);
    const series = await loadStudioSeriesLink(db, address.accountId, artifacts);
    const medium = await productionMedium(db, address);
    if (studioPlacementOf(await readStudioProjects(db, address.accountId), address.productionId) !== null) continue;
-   return buildStudioBindingState({ productionId: address.productionId, artifacts, policy, release, series, medium });
+   return buildStudioBindingState({ productionId: address.productionId, artifacts, scratchGenerators, policy, release, series, medium });
   }
   const observed = new Map<string, string>();
   let moved = false;
@@ -310,14 +310,14 @@ export async function loadStudioBindingState(db: StateDatabase, address: StudioA
   try {
    const policy = await readStudioPolicy(reader, address);
    const medium = await productionMedium(reader, address);
-   const own = await loadStudioArtifacts(reader, address);
+   const { artifacts: own, scratchGenerators } = await loadStudioBindingArtifacts(reader, address);
    const layers = await loadStudioLayers(reader, address);
    const { artifacts, sources } = effectiveStudioArtifacts(own, layers);
    const series = layers.placement === null
     ? await loadStudioSeriesLink(reader, address.accountId, own)
     : layers.series === null ? null : { seriesId: layers.series.seriesId, artifacts: layers.seriesState };
    result = buildStudioBindingState({
-    productionId: address.productionId, artifacts, policy, release, series, medium,
+    productionId: address.productionId, artifacts, scratchGenerators, policy, release, series, medium,
     ...(layers.placement === null ? {} : {
      layers: {
       placement: {

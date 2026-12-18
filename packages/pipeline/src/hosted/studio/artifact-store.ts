@@ -36,6 +36,7 @@ import {
   studioProductionScope,
   type StudioArtifactIndex,
   type StudioArtifactSnapshot,
+  type StudioScratchGenerator,
 } from "./contract.ts";
 import { readStudioBoardIndex } from "./board-index-record.ts";
 import { readStudioAnimaticEvidence, type StudioAnimaticEvidenceRecord } from "./animatic-record.ts";
@@ -621,7 +622,18 @@ export async function readStudioArtifact(db: StateDatabase, address: StudioArtif
 }
 
 /** Current artifacts of the production, with each selected type index verified against its pointers and records. */
-export async function loadStudioArtifacts(db: StateDatabase, address: { readonly accountId: string; readonly productionId: string }, types: readonly ArtifactType[] = artifactTypeSchema.options): Promise<StudioArtifactSnapshot[]> {
+export function loadStudioArtifacts(db: StateDatabase, address: { readonly accountId: string; readonly productionId: string }, types: readonly ArtifactType[] = artifactTypeSchema.options): Promise<StudioArtifactSnapshot[]> {
+  return loadSnapshots(db, address, types);
+}
+
+/** Collect evidence while reading the production's own revisions. Each binding attempt gets a fresh map. */
+export async function loadStudioBindingArtifacts(db: StateDatabase, address: { readonly accountId: string; readonly productionId: string }) {
+  const scratchGenerators = new Map<string, StudioScratchGenerator>();
+  const artifacts = await loadSnapshots(db, address, artifactTypeSchema.options, scratchGenerators);
+  return { artifacts, scratchGenerators };
+}
+
+async function loadSnapshots(db: StateDatabase, address: { readonly accountId: string; readonly productionId: string }, types: readonly ArtifactType[], scratchGenerators?: Map<string, StudioScratchGenerator>): Promise<StudioArtifactSnapshot[]> {
   const { accountId, productionId } = address;
   const valueOf = <T>(result: PromiseSettledResult<T>): T => {
     if (result.status === "rejected") throw result.reason;
@@ -662,14 +674,17 @@ export async function loadStudioArtifacts(db: StateDatabase, address: { readonly
       }
       const animatic = recorded === null ? null : await heldAnimaticEvidence(db, address, recorded);
       const voice = type === "voice-take" ? await voiceFacts(db, address, record) : undefined;
-      const scratchGenerator = type === "scratch-narration" && record.origin === "generation" && record.type === type
-        && record.artifactId === artifactId && record.revision === entry.revision ? record.generator : undefined;
+      if (scratchGenerators && type === "scratch-narration" && record.origin === "generation" && record.generator
+        && record.type === type && record.artifactId === artifactId && record.revision === entry.revision) {
+        scratchGenerators.set(artifactId, {
+          revision: record.revision, digest: record.digest, provider: record.generator.provider, model: record.generator.model,
+        });
+      }
       const joined = type === "take" && record.inputs?.some((input) => input.artifactId.startsWith("voice-take/")) === true ? record.inputs.map((input) => ({ artifactId: input.artifactId, revision: input.revision, digest: input.digest })) : undefined;
       return {
         artifactId, type, revision: entry.revision, digest: entry.digest, content, inputDigest: record.inputDigest ?? null,
         ...(joined === undefined ? {} : { joined }), ...(boardIndex === null ? {} : { boardIndex }),
         ...(animatic === null ? {} : { animatic }), ...(voice === undefined ? {} : { voice }),
-        ...(scratchGenerator === undefined ? {} : { scratchGenerator: { provider: scratchGenerator.provider, model: scratchGenerator.model } }),
       };
     }));
     return artifacts.map((result) => valueOf(result));

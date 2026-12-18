@@ -1035,7 +1035,6 @@ describe("speech evidence", () => {
    const voice = { provider: "elevenLabs", voiceId: "voice-1", settings: null };
    const recorded = await take();
    expect(recorded.voice).toStrictEqual({ ...voice, model: "eleven_v4" });
-   expect(recorded.scratchGenerator).toBeUndefined();
 
    const source = await readStudioArtifact(w.db, { ...w.target, artifactId: queued.payload.result.artifactId });
    const path = hostedOperationPath(w.target.accountId, source!.revision.operationId!);
@@ -1072,8 +1071,11 @@ describe("speech evidence", () => {
    const queued = await w.enqueue("intro", "elevenLabs", "scratch-narration");
    expect(await w.work.stepMedia(w.target, queued.actionId, Date.now() + 10_000)).toBe("finished");
    const first = (await loadStudioArtifacts(w.db, w.target, ["scratch-narration"]))[0]!;
-   expect(first.scratchGenerator).toStrictEqual({ provider: "elevenLabs", model: "eleven_v4" });
-   expect(first.voice).toBeUndefined();
+   // Scratch snapshots are also hashed by existing readers. Their source metadata must not alter that record.
+   expect(first).toStrictEqual({
+    artifactId: "scratch-narration/intro", type: "scratch-narration", revision: 1, digest: first.digest,
+    content: null, inputDigest: first.inputDigest,
+   });
    const inputs = [{ artifactId: first.artifactId, revision: first.revision, digest: first.digest }];
    const transform = {
     ...w.target, origin: "transform" as const, author: { kind: "system" as const, component: "studio.audio" },
@@ -1089,7 +1091,7 @@ describe("speech evidence", () => {
    });
    const replacement = (await loadStudioArtifacts(w.db, w.target, ["scratch-narration"]))[0]!;
    expect(replacement.revision).toBe(first.revision + 1);
-   expect(replacement.scratchGenerator).toBeUndefined();
+   expect(replacement).not.toHaveProperty("voice");
    const [kept] = await loadStudioArtifacts(w.db, w.target, ["voice-take"]);
    expect(kept?.voice).toStrictEqual({ provider: "elevenLabs", voiceId: "voice-1", settings: null, model: "eleven_v4" });
   } finally { await w.close(); }

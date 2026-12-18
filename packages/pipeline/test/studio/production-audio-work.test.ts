@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { type Action } from "../../src/hosted/production-state.ts";
-import { readStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio/artifact-store.ts";
+import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
+import { writeStudioLayerArtifacts } from "../../src/hosted/studio/scope-store.ts";
+import { studioAudioScratchOf, studioAudioUnitsOf } from "../../src/hosted/studio/production-audio-read.ts";
+import { studioAfterChange } from "../../src/hosted/studio/change.ts";
 import { outstandingStudioActions } from "../../src/hosted/studio/controller-core.ts";
 import { STUDIO_GATE_ACTION_KIND } from "../../src/hosted/studio/kind.ts";
 import { STUDIO_KEPT_CUE, STUDIO_KEPT_LINE } from "../../src/hosted/studio/production-audio-work.ts";
@@ -9,7 +13,7 @@ import { studioAudioCallItems } from "../../src/hosted/studio/production-audio-s
 import { advanceStudioMediaJob } from "../../src/hosted/studio/media-jobs.ts";
 import type { StudioMediaRequest } from "../../src/hosted/studio/contract.ts";
 import { mediaRuntime, setCaps } from "./fixtures/l-prod-audio-spend.ts";
-import { ADDRESS } from "./fixtures/produce-flow.ts";
+import { ADDRESS, clock } from "./fixtures/produce-flow.ts";
 import { DEPS, WORK, type World } from "./fixtures/l-prod-world.ts";
 import {
   NARRATOR_SETTINGS, acceptAnyStage, acceptAudioInputs, audioWorld, bytesOf, finishMediaAction, holdMediaAction, mediaPayloadOf, sendBackAudioStage, writeMedia,
@@ -126,6 +130,45 @@ describe("P5: narration, music and sound effects", () => {
       expect(next.opened.includes("kept:line/l1")).toBe(canKeep);
       expect((await classesOf(world, next.enqueued)).includes("final-voice")).toBe(!canKeep);
     }
+  });
+
+  test("only the exact scratch revision counts for a voice inherited from a project", async () => {
+    const world = await audioWorld();
+    const { db, release } = world;
+    const author = { kind: "person" as const, accountId: ADDRESS.accountId };
+    const cast = await readStudioArtifact(db, { ...ADDRESS, artifactId: "cast" });
+    await writeStudioArtifact(db, {
+      lineage: { from: "human_input" }, ...ADDRESS, artifactId: "cast", type: "cast", baseRevision: cast!.pointer.revision,
+      author, origin: "human_edit", summary: "Use the project cast", content: { schemaVersion: 1, members: [] },
+    }, { clock });
+    const narrator = { role: "narrator", id: "narrator", name: "Reader", provider: "elevenLabs", voiceId: "narrator-voice-1", model: "eleven_v4" };
+    await writeStudioLayerArtifacts(db, ADDRESS.accountId, [{
+      lineage: { from: "human_input" }, layer: { kind: "project", projectId: "own" }, artifactId: "cast", type: "cast",
+      baseRevision: null, author, origin: "human_edit", summary: "Project voice", content: { schemaVersion: 1, members: [narrator] },
+    }], { clock });
+    const id = "scratch-narration/l1";
+    const recorded = await writeMedia(world, id, "scratch-narration", bytesOf("the narrator"), true);
+    const state = await loadStudioBindingState(db, ADDRESS, release);
+    const listed = studioAudioUnitsOf(state, "voice");
+    if (listed.kind !== "ready") throw new Error(listed.reason);
+    const line = listed.units[0]!;
+    expect(line.voicePin).toEqual({ provider: narrator.provider, model: narrator.model });
+    const keep = (view: typeof state) => studioAudioScratchOf(view, line, listed.units);
+    expect(keep(state)).toMatchObject(recorded);
+    expect(keep(studioAfterChange(state, []))).toMatchObject(recorded);
+    const original = state.artifacts.get(id)!;
+    for (const update of [{ revision: original.revision + 1 }, { digest: `sha256:${"9".repeat(64)}` }]) {
+      expect(keep(studioAfterChange(state, [{ ...original, ...update }]))).toBeNull();
+    }
+  });
+
+  test("a generated scratch take does not add binding metadata to a cast without a model", async () => {
+    const world = await audioWorld();
+    await writeMedia(world, "scratch-narration/l1", "scratch-narration", bytesOf("original take"), true);
+    const state = await loadStudioBindingState(world.db, ADDRESS, world.release);
+    expect(state).not.toHaveProperty("scratchGenerators");
+    await acceptAudioInputs(world);
+    expect((await step(world)).opened).toContain("kept:line/l1");
   });
 
   test("a kept line that a person sends back is recorded again, never kept again", async () => {

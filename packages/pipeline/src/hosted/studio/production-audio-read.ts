@@ -63,7 +63,11 @@ export function studioAudioScratchOf(state: StudioBindingState, unit: StudioAudi
   const snapshot = id === null ? undefined : state.artifacts.get(id);
   if (snapshot === undefined || snapshot.content !== null) return null;
   // The graph binds the cast and line. A pinned voice also needs the generator that actually made the scratch take.
-  if (unit.voicePin !== undefined && (snapshot.scratchGenerator?.provider !== unit.voicePin.provider || snapshot.scratchGenerator.model !== unit.voicePin.model)) return null;
+  if (unit.voicePin !== undefined) {
+    const generator = state.scratchGenerators?.get(snapshot.artifactId);
+    if (!generator || generator.revision !== snapshot.revision || generator.digest !== snapshot.digest
+      || generator.provider !== unit.voicePin.provider || generator.model !== unit.voicePin.model) return null;
+  }
   const digest = studioArtifactInputDigest(graphStateOf(state), snapshot.artifactId);
   return digest.ok && snapshot.inputDigest === digest.digest ? snapshot : null;
 }
