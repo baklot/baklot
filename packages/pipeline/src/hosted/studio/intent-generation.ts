@@ -216,10 +216,12 @@ export async function planStudioStudies(rt: StudioRuntime, address: StudioAddres
 export async function planProspectiveShotStudies(rt: StudioRuntime, address: StudioAddress, state: StudioBindingState, callId: string): Promise<StudioProspectiveStudyPlan> {
   const plan = await planStudioStudyInputs(rt, address, "storyboard", { prospectiveState: state, assume: { callId, accepts: "shot-plan", sends: [] } });
   if (plan.kind !== "jobs") return plan;
-  return { kind: "jobs", jobs: plan.jobs.map(({ input, workDigest }) => {
-    if (!workDigest) throw new StateConflict("storyboard study has no quote identity");
-    return { input, workDigest };
-  }) };
+  return {
+    kind: "jobs", jobs: plan.jobs.map(({ input, workDigest }) => {
+      if (!workDigest) throw new StateConflict("storyboard study has no quote identity");
+      return { input, workDigest };
+    })
+  };
 }
 
 /**
@@ -275,7 +277,7 @@ export async function planStudioAnimaticSources(rt: StudioRuntime, address: Stud
     if (!binding.ok) return { kind: "waiting", reason: binding.reasons.join("; ") };
     const input: StudioMediaJobInput = {
       operationClass: "scratch-narration", unit: { kind: "narration", id: `line-${studioDigest({ artifactId, binding: binding.digest }).slice(7, 47)}` }, stationId: "animatic", scope: null,
-      draft: draft.draft, technique: null, pin: null, attempt: (current?.revision ?? 0) + 1, plannedInputDigest: binding.digest,
+      draft: draft.draft, technique: null, pin: draft.pin ?? null, attempt: (current?.revision ?? 0) + 1, plannedInputDigest: binding.digest,
       result: { artifactId, type: "scratch-narration", summary: `Scratch narration for ${line.id}`, inputs: [] },
     };
     jobs.push({ input, ...(await studioMediaJobIdentity(rt.db, address, input)) });

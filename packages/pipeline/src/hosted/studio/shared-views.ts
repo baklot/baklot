@@ -218,8 +218,10 @@ export async function readStudioHomeGroups(db: StateDatabase, accountId: string,
   };
  }));
  const placed = new Set(projects.placements.map((item) => item.productionId));
- return { showClients: clients.length > 1, clients, unplaced: rows.filter((item) => owned.has(item.productionId) && !placed.has(item.productionId)).map((item) => item.productionId),
-  sharedWithYou: rows.filter((item) => !owned.has(item.productionId)).map((item) => item.productionId) };
+ return {
+  showClients: clients.length > 1, clients, unplaced: rows.filter((item) => owned.has(item.productionId) && !placed.has(item.productionId)).map((item) => item.productionId),
+  sharedWithYou: rows.filter((item) => !owned.has(item.productionId)).map((item) => item.productionId)
+ };
 }
 
 /** Sum each placed production once, including terminal and archived ones, and freeform fees at owned project layers. */
@@ -310,12 +312,13 @@ function assetSummary(asset: StudioAssetRef, selected: Json, holder: StudioProje
  }
  if (object(selected)) {
   if (asset.type === "cast") {
-   if (selected.role === "narrator") return `One voice: ${text(selected.provider) ? `${text(selected.provider)}, ` : ""}voice ${text(selected.voiceId) ?? "not chosen"}.`;
+   if (selected.role === "narrator") return `One voice: ${text(selected.provider) ? `${text(selected.provider)}, ` : ""}voice ${text(selected.voiceId) ?? "not chosen"}${text(selected.model) ? ` · ${text(selected.model)}` : ""}.`;
    if (selected.role === "known_person" && object(selected.rightsRequired)) {
     const required = [selected.rightsRequired.likeness === true ? "likeness" : "", selected.rightsRequired.voice === true ? "voice" : ""].filter(Boolean);
     return required.length ? `${text(selected.name) ?? asset.key}, with ${required.join(" and ")} rights required.` : `${text(selected.name) ?? asset.key}.`;
    }
-   return text(selected.visualIdentity) ?? `${text(selected.name) ?? asset.key}.`;
+   const description = text(selected.visualIdentity) ?? `${text(selected.name) ?? asset.key}.`;
+   return object(selected.voice) && text(selected.voice.model) ? `${description} · Voice model: ${text(selected.voice.model)}` : description;
   }
   if (asset.type === "direction-book") return text(selected.look) ?? "The look.";
   if (asset.type === "product") return `The client's ${text(selected.name) ?? asset.key}, with its true shape and size.`;
@@ -339,7 +342,7 @@ function summaryOf(project: StudioProjectNode, asset: StudioAssetRef, content: J
  const on = withdrawn && object(content) && typeof content.withdrawnAt === "string" ? studioDayMonth(content.withdrawnAt, "UTC") : "";
  const status: StudioSharedAssetSummary["state"] = pending ? { kind: "waiting", version: version + 1, accepted: version > 0 ? version : null, summary: state.pending!.summary }
   : withdrawn ? { kind: "withdrawn", on } : state.decision?.outcome === "sent_back" ? { kind: "sent_back", version: version + 1, accepted: version > 0 ? version : null }
-  : { kind: "accepted", version };
+   : { kind: "accepted", version };
  const line = pending ? `Version ${version + 1}: ${state.pending!.summary}` : withdrawn ? `Withdrawn on ${on}.` : state.decision?.outcome === "sent_back" ? `Version ${version + 1} · Sent back` : `Version ${version}`;
  return { asset, href: studioAssetPath(asset), name: assetName(asset, content), kind: kindLabel(kindId), kindId, summary: assetSummary(asset, content, project), version, stamp, word, line, state: status, usedBy: null };
 }
@@ -477,9 +480,10 @@ function blocksOf(asset: StudioAssetRef, selected: Json | null): StudioBlock[] {
  };
  if (asset.type === "cast") {
   add("Looks", selected.visualIdentity);
-  if (object(selected.voice)) add("Voice", [selected.voice.provider, selected.voice.voiceId].filter((item): item is string => typeof item === "string").join(", "));
-  else add("Voice", [selected.provider, selected.voiceId].filter((item): item is string => typeof item === "string").join(", "));
-  const settings = object(selected.voice) ? selected.voice.settings : selected.settings;
+  const voice = object(selected.voice) ? selected.voice : selected;
+  add("Voice", [voice.provider, voice.voiceId].filter((item): item is string => typeof item === "string").join(", "));
+  add("Voice model", voice.model);
+  const settings = voice.settings;
   if (object(settings)) add("Settings", Object.entries(settings).map(([key, value]) => `${key} ${typeof value === "string" ? value : JSON.stringify(value)}`).join(", "));
   if (object(selected.rightsRequired)) add("Rights required", [selected.rightsRequired.likeness === true ? "likeness" : "", selected.rightsRequired.voice === true ? "voice" : ""].filter(Boolean).join(" and "));
  } else if (asset.type === "direction-book") {
@@ -781,14 +785,14 @@ export async function readStudioAssetView(rt: StudioRuntime, accountId: string, 
  const rules = asset.type === "canon" && asset.key === "rule";
  const question = rules ? `Should every ${noun} keep these rules?`
   : project.projectId === "own" ? "Should all your work use this version?"
-  : project.kind === "client" ? `Should everything made for ${project.title} use this version?`
-  : project.kind === "series" || project.kind === "campaign" ? `Should every ${noun} use this version?`
-  : `Should everything in ${project.title} use this version?`;
+   : project.kind === "client" ? `Should everything made for ${project.title} use this version?`
+    : project.kind === "series" || project.kind === "campaign" ? `Should every ${noun} use this version?`
+     : `Should everything in ${project.title} use this version?`;
  const sharedFrom = current?.revision.copiedFrom === undefined ? null : await readStudioTitle(rt.db, { accountId, productionId: current.revision.copiedFrom.productionId });
  const callLine = summary.state.kind === "withdrawn" ? `Withdrawn on ${summary.state.on}. ${STUDIO_RIGHTS_HELD_SENTENCE}`
   : summary.state.kind === "sent_back" ? "You sent this back. Nothing was shared."
-  : state.decision?.outcome === "accepted" ? sharedFrom === null ? `You accepted this on ${studioDayMonth(state.decision.at, "UTC")}.` : `You shared this from ${sharedFrom} on ${studioDayMonth(state.decision.at, "UTC")}.`
-  : version > 0 ? `Version ${version} is in use.` : "Nothing has been accepted yet.";
+   : state.decision?.outcome === "accepted" ? sharedFrom === null ? `You accepted this on ${studioDayMonth(state.decision.at, "UTC")}.` : `You shared this from ${sharedFrom} on ${studioDayMonth(state.decision.at, "UTC")}.`
+    : version > 0 ? `Version ${version} is in use.` : "Nothing has been accepted yet.";
  const revision = current?.revision;
  const madeBy = revision?.generator !== undefined ? `Made by ${revision.generator.model} on ${revision.generator.provider}`
   : revision?.origin === "human_edit" && revision.author.kind === "person" && revision.author.accountId === accountId ? "Made by you" : null;
@@ -799,7 +803,8 @@ export async function readStudioAssetView(rt: StudioRuntime, accountId: string, 
   status: { stamp: summary.stamp, word: summary.word, line: summary.line }, assetState: summary.state, version, document, madeBy, blocks: blocksOf(asset, shown),
   pictures: attempted === null ? picturesOf(asset, shown) : [], checkedEmpty: "Nothing to check yet.", compare,
   pending: state.pending === null || call === null ? null : { proposalId: state.pending.proposalId, summary: state.pending.summary, question, accept: { enabled: why === null, why }, ifYouAccept: call.preview.lines, acceptDigest: call.acceptDigest },
-  notes: state.notes.map((item) => ({ id: item.note.id, body: item.note.body, createdAt: item.note.createdAt, state: item.state,
+  notes: state.notes.map((item) => ({
+   id: item.note.id, body: item.note.body, createdAt: item.note.createdAt, state: item.state,
    answer: item.answer === null ? null : { author: item.answer.author.kind === "agent" ? "Agent" : item.answer.author.kind === "person" ? "You" : "Studio", body: item.answer.body, createdAt: item.answer.createdAt },
    mayWithdraw: item.answer === null && item.withdrawal === null && item.note.author.accountId === accountId
   })),

@@ -4,14 +4,14 @@ import type { StudioAgentWorkRecord } from "../../../../../core/src/studio/agent
 import type { ArtifactRef } from "../../../../../core/src/studio/common.ts";
 import type { StudioPointer } from "../../../../../core/src/studio/revision.ts";
 import { validateAudioRelation } from "../../../../../core/src/studio/documents/audio-relation.ts";
-import { validateCast } from "../../../../../core/src/studio/documents/cast.ts";
+import { castVoicePin, validateCast } from "../../../../../core/src/studio/documents/cast.ts";
 import { validateDirections } from "../../../../../core/src/studio/documents/directions.ts";
 import { validateVoiceDirection } from "../../../../../core/src/studio/documents/voice-direction.ts";
 import { mediaRelativePath } from "../../../../../assembly/src/otio/convert.ts";
 import { listeningRoughRequestDigest } from "../../../../../bridge/src/inspection/listening-rough.ts";
 import type { ListeningRoughRequest } from "../../../../../bridge/src/inspection/listening-rough-types.ts";
 import { REVIEW_MEDIA_TIMEOUT_MS } from "../../../../../bridge/src/sandbox-launch.ts";
-import { StateConflict, type StateTransaction } from "../../production-state.ts";
+import { StateConflict, type Json, type StateTransaction } from "../../production-state.ts";
 import { STUDIO_LOUDNESS_STANDARDS, type StudioLoudnessStandard } from "../../../../../core/src/studio/loudness-standards.ts";
 import type { StudioReviewSource } from "../../../../../core/src/studio/review-media.ts";
 import { parseStudioAnimaticEvidence, studioAnimaticEvidencePath, type StudioAnimaticEvidenceRecord } from "../animatic-record.ts";
@@ -235,8 +235,8 @@ export async function makeStudioListeningRough(
     if (!source) continue;
     const job: StudioMediaJobInput = {
       ...studioListeningRoughSourceStep(state, source), stationId: "screening", scope: null,
-      draft: { kind: "speech", text: line.text, voice: { provider: narrator.provider, id: narrator.voiceId }, languageCode: null, settings: null },
-      technique: null, pin: null, plannedInputDigest: source.inputDigest, requiresGreenlight: true,
+      draft: { kind: "speech", text: line.text, voice: { provider: narrator.provider, id: narrator.voiceId }, languageCode: null, settings: narrator.model === undefined ? null : (narrator.settings as Json | undefined) ?? null },
+      technique: null, pin: castVoicePin(narrator), plannedInputDigest: source.inputDigest, requiresGreenlight: true,
       listeningAuthorization: { greenlightDecisionId: options.startedBy.id, stages: acceptedStages },
       result: { artifactId, type: "scratch-narration", summary: `Scratch narration for ${line.id}`, inputs: [planRef] },
     };
@@ -350,7 +350,8 @@ export async function makeStudioListeningRough(
   const written = await writeStudioArtifact(rt.db, {
     ...address, artifactId: "animatic", type: "animatic", baseRevision: existing?.revision ?? null, content: null, digest: outcome.timeline.digest,
     author: { kind: "system", component: "studio-listening-rough" }, origin: "transform", summary: "Listening rough", inputs: refs, inputDigest: inputDigest.digest,
-  lineage: { from: "sources", refs },}, { ...(rt.clock ? { clock: rt.clock } : {}), expectedEpoch: epoch, guard: async (tx) => { await guard(tx); tx.create(studioAnimaticEvidencePath(address, version), evidence); } });
+    lineage: { from: "sources", refs },
+  }, { ...(rt.clock ? { clock: rt.clock } : {}), expectedEpoch: epoch, guard: async (tx) => { await guard(tx); tx.create(studioAnimaticEvidencePath(address, version), evidence); } });
   await requestStudioReviewMedia(rt as Parameters<typeof requestStudioReviewMedia>[0], address, reviewSource, null, undefined, epoch);
   return { kind: "recorded", revision: written.revision };
 }

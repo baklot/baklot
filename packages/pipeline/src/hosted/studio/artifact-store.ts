@@ -11,7 +11,7 @@
 import { routingArtifactId, validateRoutingRecord } from "../../../../core/src/routing-record.ts";
 import type { ChangeRefusal } from "../../../../core/src/studio/change-proposal.ts";
 import type { StudioAssetVersionRef } from "../../../../core/src/studio/asset-ref.ts";
-import { artifactRefSchema, artifactTypeSchema, type ArtifactRef, type ArtifactType, type ChangeOrigin, type Principal, type StudioMedium } from "../../../../core/src/studio/common.ts";
+import { artifactRefSchema, artifactTypeSchema, modelRefSchema, type ArtifactRef, type ArtifactType, type ChangeOrigin, type Principal, type StudioMedium } from "../../../../core/src/studio/common.ts";
 import { studioDocumentValidator, studioStoredDocumentValidator } from "../../../../core/src/studio/documents/index.ts";
 import { studioConsumedSharedAssetSchema, validateStudioPointer, validateStudioRevision, type StudioConsumedSharedAsset, type StudioPointer, type StudioRevision } from "../../../../core/src/studio/revision.ts";
 import { studioProjectChain, validateStudioProjects } from "../../../../core/src/studio/projects.ts";
@@ -97,7 +97,12 @@ async function voiceFacts(reader: Pick<StateTransaction, "get">, address: { read
   if (draft === null || typeof draft !== "object" || Array.isArray(draft) || draft.kind !== "speech" || !Object.hasOwn(draft, "settings") || draft.settings === undefined) return undefined;
   const voice = draft.voice;
   if (voice === null || typeof voice !== "object" || Array.isArray(voice) || typeof voice.provider !== "string" || voice.provider.trim() === "" || typeof voice.id !== "string" || voice.id.trim() === "") return undefined;
-  return { provider: voice.provider, voiceId: voice.id, settings: draft.settings };
+  if (payload.pin === null || payload.pin === undefined) return { provider: voice.provider, voiceId: voice.id, settings: draft.settings };
+  const pin = modelRefSchema.safeParse(payload.pin);
+  if (!pin.success || pin.data.provider.length > 200 || pin.data.model.length > 500
+    || pin.data.provider !== voice.provider || pin.data.provider !== operation.provider || pin.data.model !== operation.model
+    || source.generator?.provider !== operation.provider || source.generator.model !== operation.model) return undefined;
+  return { provider: voice.provider, voiceId: voice.id, settings: draft.settings, model: operation.model };
 }
 
 /** The write was refused by a mirror or a store rule. Nothing was written. */
@@ -657,8 +662,15 @@ export async function loadStudioArtifacts(db: StateDatabase, address: { readonly
       }
       const animatic = recorded === null ? null : await heldAnimaticEvidence(db, address, recorded);
       const voice = type === "voice-take" ? await voiceFacts(db, address, record) : undefined;
+      const scratchGenerator = type === "scratch-narration" && record.origin === "generation" && record.type === type
+        && record.artifactId === artifactId && record.revision === entry.revision ? record.generator : undefined;
       const joined = type === "take" && record.inputs?.some((input) => input.artifactId.startsWith("voice-take/")) === true ? record.inputs.map((input) => ({ artifactId: input.artifactId, revision: input.revision, digest: input.digest })) : undefined;
-      return { artifactId, type, revision: entry.revision, digest: entry.digest, content, inputDigest: record.inputDigest ?? null, ...(joined === undefined ? {} : { joined }), ...(boardIndex === null ? {} : { boardIndex }), ...(animatic === null ? {} : { animatic }), ...(voice === undefined ? {} : { voice }) };
+      return {
+        artifactId, type, revision: entry.revision, digest: entry.digest, content, inputDigest: record.inputDigest ?? null,
+        ...(joined === undefined ? {} : { joined }), ...(boardIndex === null ? {} : { boardIndex }),
+        ...(animatic === null ? {} : { animatic }), ...(voice === undefined ? {} : { voice }),
+        ...(scratchGenerator === undefined ? {} : { scratchGenerator: { provider: scratchGenerator.provider, model: scratchGenerator.model } }),
+      };
     }));
     return artifacts.map((result) => valueOf(result));
   }));

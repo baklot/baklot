@@ -69,7 +69,7 @@ function musicThemeOf(state: StudioBindingState): string | null {
   return null;
 }
 
-type Draft = { readonly kind: "ready"; readonly draft: StudioMediaRequestDraft } | { readonly kind: "held"; readonly reason: StatusReasonCode; readonly detail: string };
+type Draft = { readonly kind: "ready"; readonly draft: StudioMediaRequestDraft; readonly pin?: StudioMediaJobInput["pin"] } | { readonly kind: "held"; readonly reason: StatusReasonCode; readonly detail: string };
 
 /** The request a unit's make sends, from the production's own documents. */
 export function draftOf(state: StudioBindingState, unit: StudioAudioUnit, steering: string | null): Draft {
@@ -81,8 +81,7 @@ export function draftOf(state: StudioBindingState, unit: StudioAudioUnit, steeri
     const cast = castContent === null || castContent === undefined ? null : validateCast(castContent);
     if (line === undefined) return { kind: "held", reason: "binding_unavailable", detail: "The line is not in the shot list." };
     if (cast === null || !cast.valid) return { kind: "held", reason: "rights_missing", detail: "The cast is not on record." };
-    const made = studioProductionSpeechDraft(line, cast.value);
-    return made.kind === "held" ? { kind: "held", reason: made.reason, detail: made.detail } : { kind: "ready", draft: made.draft };
+    return studioProductionSpeechDraft(line, cast.value);
   }
   if (unit.stage === "score") {
     const cues = studioProductionScorePlan(plan, state.policy.animaticSound.music, studioAnimaticHoldTiming(state));
@@ -120,7 +119,7 @@ async function keepTake(ctx: StudioAudioStepContext, unit: StudioAudioUnit, scra
   }
   const current = await readStudioArtifact(rt.db, { ...address, artifactId: unit.nextArtifactId });
   try {
-    const sources = plan === undefined ? [ref(scratch)] : [ref(scratch), ref(plan)];await writeStudioArtifact(rt.db, {
+    const sources = plan === undefined ? [ref(scratch)] : [ref(scratch), ref(plan)]; await writeStudioArtifact(rt.db, {
       ...address, artifactId: unit.nextArtifactId, type: unit.stage === "voice" ? "voice-take" : "score-take", baseRevision: current?.pointer.revision ?? null,
       content: null, digest: scratch.digest, author: SYSTEM, origin: "transform", summary: unit.stage === "voice" ? STUDIO_KEPT_LINE : STUDIO_KEPT_CUE,
       inputs: sources, inputDigest: bound.digest, lineage: { from: "sources", refs: sources },
@@ -280,7 +279,7 @@ export async function stepStudioAudio(ctx: StudioAudioStepContext): Promise<Stud
         }
       }
       const input: StudioMediaJobInput = {
-        operationClass: unit.operationClass, unit: unit.mediaUnit, stationId: stage, scope: null, draft: draft.draft, technique: null, pin: null,
+        operationClass: unit.operationClass, unit: unit.mediaUnit, stationId: stage, scope: null, draft: draft.draft, technique: null, pin: draft.pin ?? null,
         attempt: front.attempt, plannedInputDigest: bound.digest, ...(voiceRights === undefined ? {} : { voiceRights }),
         result: { artifactId: unit.nextArtifactId, type: unit.stage === "voice" ? "voice-take" : unit.stage === "score" ? "score-take" : "sound", summary: jobSummary(unit), inputs: audioPlan === undefined ? [] : [ref(audioPlan)] },
       };

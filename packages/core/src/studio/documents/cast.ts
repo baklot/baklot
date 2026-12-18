@@ -3,7 +3,9 @@ import { digestSchema, localIdSchema, nonEmptyStringSchema } from "../common.ts"
 import { validateWithZod, type StudioValidationResult } from "../validation.ts";
 
 /** The sha256 of contracts/studio/documents/cast.schema.json. The mirror agreement test checks this pin. */
-export const STUDIO_CAST_SCHEMA_SHA256 = "07d467ca04e59ea9b96b723195a392cc74126c212a45e6f13d5e3fb7e3ea1dc4";
+export const STUDIO_CAST_SCHEMA_SHA256 = "93708c25f2e2b19bb1bdd07852195f8dd4710b67a03cf9b9726e02c8fb8abfc9";
+
+const speechModel = nonEmptyStringSchema.max(500);
 
 const characterSchema = z
   .object({
@@ -20,7 +22,7 @@ const characterSchema = z
           seen.add(image.view);
         });
       }).optional(),
-    voice: z.object({ provider: nonEmptyStringSchema, voiceId: nonEmptyStringSchema, settings: z.record(z.string(), z.unknown()) }).strict().optional(),
+    voice: z.object({ provider: nonEmptyStringSchema, model: speechModel.optional(), voiceId: nonEmptyStringSchema, settings: z.record(z.string(), z.unknown()) }).strict().optional(),
   })
   .strict();
 
@@ -31,6 +33,7 @@ const narratorSchema = z
     name: nonEmptyStringSchema,
     voiceId: nonEmptyStringSchema,
     provider: nonEmptyStringSchema.optional(),
+    model: speechModel.optional(),
     settings: z.record(z.string(), z.unknown()).optional(),
   })
   .strict();
@@ -66,6 +69,9 @@ export const castSchema = z
         // Cross-item invariant: member ids are unique across members.
         const seen = new Set<string>();
         members.forEach((member, index) => {
+          if (member.role === "narrator" && member.model !== undefined && member.provider === undefined) {
+            ctx.addIssue({ code: z.ZodIssueCode.custom, path: [index, "provider"], message: "a speech model needs its provider" });
+          }
           if (seen.has(member.id)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: [index, "id"], message: "duplicates an earlier member id" });
           seen.add(member.id);
         });
@@ -74,6 +80,11 @@ export const castSchema = z
   .strict();
 
 export type Cast = z.infer<typeof castSchema>;
+
+export function castVoicePin(member: Cast["members"][number] | undefined): { provider: string; model: string } | null {
+  const voice = member?.role === "narrator" ? member : member?.role === "character" ? member.voice : undefined;
+  return voice?.model !== undefined && voice.provider !== undefined ? { provider: voice.provider, model: voice.model } : null;
+}
 
 export function validateCast(value: unknown): StudioValidationResult<Cast> {
   return validateWithZod(castSchema, value);

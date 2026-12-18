@@ -6,6 +6,7 @@ import type { StudioReader } from "../../src/hosted/studio/controller-core.ts";
 import { studioMediaStep } from "../../src/hosted/studio/media-step.ts";
 import { studioProductionSteered } from "../../src/hosted/studio/production-audio.ts";
 import { readStudioAudioOwed, studioAudioAnchorUnit, studioAudioFrontStep, studioAudioUnitsOf, type StudioAudioUnit } from "../../src/hosted/studio/production-audio-read.ts";
+import { studioAudioCallItems } from "../../src/hosted/studio/production-audio-stage.ts";
 import { readStudioLipSyncNeeds, stepStudioLipSync, type StudioLipSyncNeed } from "../../src/hosted/studio/production-lipsync.ts";
 import { readStudioProductionRead } from "../../src/hosted/studio/production-read.ts";
 import { readStudioTakeAsks, studioAudioReviseUnits, studioPictureReviseShot, studioProductionRevise, studioSteeringLines } from "../../src/hosted/studio/production-revise.ts";
@@ -13,7 +14,7 @@ import { readStudioProductionView } from "../../src/hosted/studio/controller.ts"
 import { studioStageCallPath } from "../../src/hosted/studio/stage-calls.ts";
 import { ACCOUNT, ADDRESS, clock } from "./fixtures/produce-flow.ts";
 import { DEPS, WORK, acceptedWorld, sendBackStage, takesMade } from "./fixtures/l-prod-world.ts";
-import { acceptAudioInputs, audioWorld, finishMediaAction, mediaPayloadOf, sendBackAudioStage } from "./fixtures/l-prod-audio-world.ts";
+import { acceptAudioInputs, audioWorld, bytesOf, finishMediaAction, mediaPayloadOf, sendBackAudioStage, writeMedia } from "./fixtures/l-prod-audio-world.ts";
 import { stepStudioAudio } from "../../src/hosted/studio/production-audio-work.ts";
 import { advanceStudioProduction } from "../../src/hosted/studio/production-work.ts";
 
@@ -121,6 +122,26 @@ describe("the units the production's own plan makes", () => {
     expect(studioAudioUnitsOf({ ...state, plan: { ok: false, failures: [] } }, "voice")).toEqual({ kind: "held", reason: "The shot list does not compile." });
   });
 
+  test("a cast model keeps the line in the price despite current scratch and stays on the retake", async () => {
+    const pin = { provider: "elevenLabs", model: "eleven_v4" };
+    const world = await audioWorld({ voiceModel: pin.model });
+    await writeMedia(world, "scratch-narration/l1", "scratch-narration", bytesOf("the animatic's line"));
+    const ctx = { rt: world.rt, address: ADDRESS, reads: { release: world.release, agentGrants: [] } };
+    expect(await studioAudioCallItems(ctx, "dialogue-voice", "accept")).toEqual([
+      { stageId: "voice", operationClass: "final-voice", subject: "line/l1", quantity: 1, attempts: 1 },
+    ]);
+
+    await acceptAudioInputs(world);
+    const first = await advanceStudioProduction(world.rt, ADDRESS, WORK, DEPS);
+    expect(first.opened).not.toContain("kept:line/l1");
+    expect(await mediaPayloadOf(world, first.enqueued[0]!)).toMatchObject({ operationClass: "final-voice", pin, result: { artifactId: "voice-take/l1/2" } });
+    await finishMediaAction(world, first.enqueued[0]!);
+
+    await sendBackAudioStage(world, "voice", [{ kind: "time", ms: 0, sourceCueId: "l1" }], "Slower.");
+    const retake = await advanceStudioProduction(world.rt, ADDRESS, WORK, DEPS);
+    expect(await mediaPayloadOf(world, retake.enqueued[0]!)).toMatchObject({ operationClass: "final-voice", pin, result: { artifactId: "voice-take/l1/3" } });
+  });
+
   test("a Send back is read back as the units it asks for, and an Accept after it ends the ask", async () => {
     const world = await audioWorld();
     const state = (await readStudioProductionView(world.db, ADDRESS, world.release)).state;
@@ -187,6 +208,7 @@ describe("a request on the production", () => {
     const world = await audioWorld();
     await acceptAudioInputs(world);
     const stepped = await advanceStudioProduction(world.rt, ADDRESS, WORK, DEPS);
+    expect(await mediaPayloadOf(world, stepped.enqueued[0]!)).toMatchObject({ operationClass: "final-voice", pin: null });
     await finishMediaAction(world, stepped.enqueued[0]!);
     const read = await readStudioProductionRead(world.rt, ADDRESS, { release: world.release, agentGrants: [] });
     const asked = { units: new Map([["line/l1", "Warmer."]]), at: Date.now() + 3_600_000 };

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { z } from "zod";
 import { STUDIO_COMMON_DEFS, STUDIO_COMMON_SCHEMA_SHA256, studioCommonDefValidators } from "../../src/studio/common.ts";
 import { STUDIO_COMMISSION_SCHEMA_SHA256, validateStudioCommission } from "../../src/studio/commission.ts";
+import { STUDIO_CAST_SCHEMA_SHA256, validateCast } from "../../src/studio/documents/cast.ts";
 import { STUDIO_POLICY_SCHEMA_SHA256, studioPolicyDefValidators, validateStudioPolicySnapshot } from "../../src/studio/policy.ts";
 import { STUDIO_GATE_RELEASE_SCHEMA_SHA256, validateStudioGateRelease } from "../../src/studio/gate-release.ts";
 import { readJson, schemaIdOf, validatorFor } from "./harness";
@@ -13,6 +14,38 @@ runMirrorAgreement("contracts/studio/common.schema.json", zodMirror(null, studio
 runMirrorAgreement("contracts/studio/policy.schema.json", zodMirror(validateStudioPolicySnapshot, studioPolicyDefValidators), STUDIO_POLICY_SCHEMA_SHA256);
 runMirrorAgreement("contracts/studio/gate-release.schema.json", zodMirror(validateStudioGateRelease), STUDIO_GATE_RELEASE_SCHEMA_SHA256);
 runMirrorAgreement("contracts/studio/commission.schema.json", zodMirror(validateStudioCommission), STUDIO_COMMISSION_SCHEMA_SHA256);
+runMirrorAgreement("contracts/studio/documents/cast.schema.json", zodMirror(validateCast), STUDIO_CAST_SCHEMA_SHA256);
+
+describe("cast speech models", () => {
+  const accepts = validatorFor(schemaIdOf("contracts/studio/documents/cast.schema.json"));
+  const narrator = { role: "narrator", id: "reader", name: "Reader", voiceId: "voice1" };
+  const character = { role: "character", id: "guide", name: "Guide", visualIdentity: "Blue jacket" };
+  const voice = { provider: "speech", voiceId: "voice2", settings: {} };
+
+  test("a model belongs to a provider on either kind of speaker", () => {
+    const cast = {
+      schemaVersion: 1, members: [
+        { ...narrator, provider: "speech", model: "reading/v1" },
+        { ...character, voice: { ...voice, model: "dialogue/v2" } },
+      ]
+    };
+    expect(accepts(cast)).toBe(true);
+    expect(validateCast(cast)).toMatchObject({ valid: true, value: cast });
+  });
+
+  test("rejects a missing provider, a blank model or a model too long for a media job", () => {
+    for (const member of [
+      { ...narrator, model: "reading/v1" },
+      { ...narrator, provider: "speech", model: " " },
+      { ...character, voice: { ...voice, model: "" } },
+      { ...character, voice: { ...voice, model: "x".repeat(501) } },
+    ]) {
+      const cast = { schemaVersion: 1, members: [member] };
+      expect(accepts(cast)).toBe(false);
+      expect(validateCast(cast).valid).toBe(false);
+    }
+  });
+});
 
 interface CommonDefs {
   $defs: Record<string, { enum?: string[] }>;

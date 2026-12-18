@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { StudioPerson } from "../../src/hosted/studio/contract.ts";
 import { loadStudioBindingState } from "../../src/hosted/studio/controller.ts";
 import { studioUnsupportedVoiceSettings } from "../../src/hosted/studio/production-audio.ts";
-import { studioHeardBackWords, studioMinutesSeconds } from "../../src/hosted/studio/production-audio-stage.ts";
+import { studioAudioCallItems, studioHeardBackWords, studioMinutesSeconds } from "../../src/hosted/studio/production-audio-stage.ts";
 import { advanceStudioProduction } from "../../src/hosted/studio/production-work.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import type { StudioBlock } from "../../src/hosted/studio/stage-view.ts";
@@ -47,6 +47,7 @@ describe("P5: the pages of Narration, Music and Sound effects", () => {
   test("a take kept from the animatic says so, and a held job shows its reason", async () => {
     const world = await audioWorld();
     await writeMedia(world, "scratch-narration/l1", "scratch-narration", bytesOf("the animatic's line"));
+    expect(await studioAudioCallItems(await contextOf(world, "voice"), "dialogue-voice", "accept")).toEqual([]);
     await acceptAudioInputs(world);
     await advanceStudioProduction(world.rt, ADDRESS, WORK, DEPS);
     expect((await tableOf(world, "voice")).rows[0]![3]).toBe("Kept from the animatic");
@@ -130,6 +131,12 @@ describe("P5: a voice setting the route does not take is said before it holds a 
     expect(text).not.toContain("use_speaker_boost");
   });
 
+  test("the page warns when the chosen model refuses a setting the default model takes", async () => {
+    const world = await audioWorld({ voiceModel: "eleven_v3", voiceSettings: { clone_strength: 0.4 } });
+    const warning = (await blocksOf(world)).find((block) => block.type === "read" && block.text.includes("will hold the line"));
+    expect(warning?.type === "read" ? warning.text : "").toContain("Line 1: clone_strength)");
+  });
+
   test("a setting the route takes says nothing", async () => {
     const world = await audioWorld();
     expect((await blocksOf(world)).some((block) => block.type === "read" && block.text.includes("not supported by the route"))).toBe(false);
@@ -137,6 +144,7 @@ describe("P5: a voice setting the route does not take is said before it holds a 
 
   test("each route names its own refusals", () => {
     expect(studioUnsupportedVoiceSettings("elevenLabs", { stability: 0.5, use_speaker_boost: true, clone_strength: 0.4 })).toEqual(["stability"]);
+    expect(studioUnsupportedVoiceSettings("elevenLabs", { clone_strength: 0.4 }, "eleven_v3")).toEqual(["clone_strength"]);
     expect(studioUnsupportedVoiceSettings("elevenLabs", { clone_strength: 7 })).toEqual(["clone_strength"]);
     expect(studioUnsupportedVoiceSettings("atlasCloud", { stability: 0.5, apply_text_normalization: "on", style: 1 })).toEqual(["style"]);
     expect(studioUnsupportedVoiceSettings("elevenLabs", null)).toEqual([]);

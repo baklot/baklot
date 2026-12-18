@@ -52,6 +52,7 @@ export interface AudioWorldOptions {
   readonly sound?: boolean;
   /** The narrator's voice names a provider. Without it the line has no voice on record. */
   readonly voice?: boolean;
+  readonly voiceModel?: string;
   /** The narrator's voice settings. Default: one the speech route accepts. */
   readonly voiceSettings?: Readonly<Record<string, Json>>;
   /** Record a grant for the narrator's voice (default). Without one a spoken line holds: a voice is not used on the strength of nothing. */
@@ -76,7 +77,10 @@ export async function audioWorld(options: AudioWorldOptions = {}): Promise<World
   // F3 seeds a narrator with no provider and a voice take made before. Rewriting the cast moves the line's inputs, so that take is stale and the line is due.
   const narrator = options.voice === false
     ? { role: "narrator", id: "narrator", name: "Narrator, second reading", voiceId: "narrator-voice-1" }
-    : { role: "narrator", id: "narrator", name: "Narrator", provider: "elevenLabs", voiceId: "narrator-voice-1", settings: options.voiceSettings ?? NARRATOR_SETTINGS };
+    : {
+      role: "narrator", id: "narrator", name: "Narrator", provider: "elevenLabs", voiceId: "narrator-voice-1",
+      ...(options.voiceModel === undefined ? {} : { model: options.voiceModel }), settings: options.voiceSettings ?? NARRATOR_SETTINGS,
+    };
   await writeStudioArtifact(db, {
     lineage: { from: "human_input" },
     ...ADDRESS, artifactId: "cast", type: "cast", baseRevision: cast?.pointer.revision ?? null, author, origin: "human_edit", summary: "The cast.",
