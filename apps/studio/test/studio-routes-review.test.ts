@@ -571,11 +571,12 @@ describe("review routes", () => {
       }, { clock: () => NOW });
       const ref = (digest: string, kind: "timeline" | "video") => studioMediaRef({ productionId: w.productionId, stageId: "screening", artifactId: id, revision: 2, digest, kind });
       const target = studioReviewTargetUrl(videoDigest, "video/mp4");
+      let current = 2;
       Object.defineProperty(STUDIO_STAGE_MODULES.screening, "made", {
         configurable: true, value: async () => ({
           kind: "player", madeBy: { maker: { kind: "system", label: "Studio" }, at: new Date(NOW).toISOString() },
           player: {
-            stageId: "screening", title: "Screening", emphasize: [], shotDetails: false, pins: [], state: "ready", line: "", records: [], current: 2, focus: "screening", range: null,
+            stageId: "screening", title: "Screening", emphasize: [], shotDetails: false, pins: [], state: current === 2 ? "ready" : "missing", line: "", records: [], current, focus: "screening", range: null,
             timelines: [{ version: 2, label: "Current", otio: ref(timelineDigest, "timeline"), media: { [target]: ref(videoDigest, "video") } }]
           }, blocks: [],
         })
@@ -601,6 +602,22 @@ describe("review routes", () => {
         expect(JSON.parse(response.body)).toEqual({ ids: [id], started: false });
         expect(starts).toEqual([]);
         expect(await w.db.get(`${root}/reviewMediaIndex/screening/versions/${String(1).padStart(20, "0")}`)).toBeNull();
+
+        // A newer owner copy has no review media yet. The member still sees v2, but cannot write from the old page.
+        current = 3;
+        const moved = await readScopedStudioStageView(rt, screener.access, "screening", options, async () => []);
+        expect(moved).toEqual({ ...view, viewDigest: moved.viewDigest });
+        const notes = await readStageNotesHead(w.db, w.address, "screening");
+        await expect(studioPinStageNote(rt, w.address, {
+          person: screener.access.person, access: screener.access, ownerAgentGrants: async () => [],
+          stageId: "screening", viewDigest: view.viewDigest, body: "This cut needs a trim.", expectedEpoch: null,
+        }, options)).rejects.toMatchObject({ code: "view_changed" });
+        expect(await readStageNotesHead(w.db, w.address, "screening")).toEqual(notes);
+        expectError(await request(port, "POST", `${baseOf(w.productionId, "screening")}/review-media`, screener.session,
+          { viewDigest: view.viewDigest }), 409, "view_changed");
+        expect(calls).toEqual([2]);
+        expect(starts).toEqual([]);
+        current = 2;
         for (const path of [baseOf(w.productionId, "screening"), `/api/studio/productions/${w.productionId}/notes-calls`]) {
           const memberResponse = await request(port, "GET", path, screener.session);
           expect(memberResponse.status).toBe(200);

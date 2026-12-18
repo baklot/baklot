@@ -11,6 +11,8 @@ import { readStudioArtifact, writeStudioArtifact } from "../../src/hosted/studio
 import { studioDigest, studioPolicyPath, studioReviewConsumedPath, type StudioAssertionVerifier, type StudioPerson, type StudioRuntime } from "../../src/hosted/studio/contract.ts";
 import { loadStudioBindingState, openStudioIntentReview } from "../../src/hosted/studio/controller.ts";
 import { studioArtifactInputDigest } from "../../src/hosted/studio/graph.ts";
+import { inviteToStudioProduction } from "../../src/hosted/studio/invitations.ts";
+import { writeIdentity } from "../../../../apps/studio/server/identity.ts";
 import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import type { StudioMediaRuntime } from "../../src/hosted/studio/media-ports.ts";
 import { readStudioPolicy } from "../../src/hosted/studio/production.ts";
@@ -326,8 +328,18 @@ describe("the screening decision", () => {
     const checked = await assertStudioMemberDecisionCurrent(viewRuntime, access, "screening", member.viewDigest, options, ownerAgentGrants);
     expect(checked.handlerDigest).toBe(shown.viewDigest);
     expect(checked.view.viewDigest).toBe(member.viewDigest);
+
+    const email = "another@example.test";
+    await f.db.transaction(async (tx) => writeIdentity(tx, email, "screening-another", NOW));
+    await inviteToStudioProduction(f.rt, ADDRESS, { owner: OWNER, email, role: "delegate", mintAccount: async () => "screening-another" });
+    const current = await studioAccessOf(f.db, { accountId: SCREENER.accountId, email: "screener@example.test" }, ADDRESS.productionId);
+    expect(current.authorization).not.toEqual(access.authorization);
+    const refreshed = await assertStudioMemberDecisionCurrent(viewRuntime, current, "screening", member.viewDigest, options, ownerAgentGrants);
+    expect(refreshed.view).toEqual(checked.view);
+    expect(refreshed.handlerDigest).not.toBe(shown.viewDigest);
+    expect(refreshed.handlerDigest).toBe((await handler().view(viewRuntime, ADDRESS, SCREENER, f.reads)).viewDigest);
     await reviseAnimatic(f);
-    await expect(assertStudioMemberDecisionCurrent(viewRuntime, access, "screening", member.viewDigest, options, ownerAgentGrants)).rejects.toMatchObject({ code: "view_changed" });
+    await expect(assertStudioMemberDecisionCurrent(viewRuntime, current, "screening", member.viewDigest, options, ownerAgentGrants)).rejects.toMatchObject({ code: "view_changed" });
   });
 
   test("hands the decisions it records to the front door's write preparation, which delivers the signed call", async () => {

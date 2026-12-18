@@ -16,7 +16,8 @@ import { readStudioStageCallView } from "../../src/hosted/studio/stage-view.ts";
 import { studioPinStageNote, studioPrepareStageDecision } from "../../src/hosted/studio/front-door.ts";
 import { memberFencedDatabase } from "../../src/hosted/studio/member-fence.ts";
 import { prepareStudioGreenlight, readStudioGreenlightView } from "../../src/hosted/studio/greenlight.ts";
-import { planStudioInvitation, studioInvitationIndexPath, studioInviteeIndexPath } from "../../src/hosted/studio/invitations.ts";
+import { inviteToStudioProduction, planStudioInvitation, studioInvitationIndexPath, studioInviteeIndexPath, withdrawStudioInvitation } from "../../src/hosted/studio/invitations.ts";
+import { identityPath } from "../../../../apps/studio/server/identity.ts";
 import { loadStudioReviewState, openStudioReviewVersion, prepareStudioDecision } from "../../src/hosted/studio/review.ts";
 import { readStudioWorkFence, studioResumeHoldPath } from "../../src/hosted/studio/resume-hold.ts";
 import { readScopedStudioStageView } from "../../src/hosted/studio/scope.ts";
@@ -275,6 +276,39 @@ describe("epoch-pinned writes", () => {
     expect(prepared.challengeId).toStartWith("challenge-");
   });
 
+  test("a replacement invitation cannot prepare from the previous invitation's page", async () => {
+    const { db, rt, options, input } = await memberWorld();
+    const original = await readScopedStudioStageView(rt, input.access, "storyboard", options, noGrants);
+    await db.transaction(async (tx) => {
+      tx.create(identityPath(MEMBER_EMAIL), { format: "studio-identity-v1", accountId: MEMBER_ACCOUNT, email: MEMBER_EMAIL, createdAt: NOW });
+    });
+    await withdrawStudioInvitation(rt, address, { by: owner, invitationId: INVITATION });
+    await inviteToStudioProduction({ db, clock: () => NOW + 1 }, address, {
+      owner, email: MEMBER_EMAIL, role: "approver", mintAccount: async () => MEMBER_ACCOUNT,
+    });
+    const access = await studioAccessOf(db, { accountId: MEMBER_ACCOUNT, email: MEMBER_EMAIL }, address.productionId);
+    const fresh = await readScopedStudioStageView(rt, access, "storyboard", options, noGrants);
+    expect(fresh).toEqual({ ...original, viewDigest: fresh.viewDigest });
+    const observed = countingWrites(db);
+    await expect(studioPrepareStageDecision({ ...rt, db: observed.db }, address, { ...input, access }, options))
+      .rejects.toMatchObject({ code: "view_changed" });
+    expect(observed.writes).toEqual([]);
+  });
+
+  test("a review uses the instant of a note, not the reader's local date", async () => {
+    const { rt, options, input } = await memberWorld();
+    const page = await readStudioStageCallView(rt, address, owner, "storyboard", options);
+    await studioPinStageNote(rt, address, { person: owner, stageId: "storyboard", viewDigest: page.viewDigest, body: "Check the ending.", expectedEpoch: null }, options);
+    const utc = await readScopedStudioStageView(rt, input.access, "storyboard", options, noGrants);
+    const localOptions = { ...options, timeZone: "Pacific/Auckland" };
+    const local = await readScopedStudioStageView(rt, input.access, "storyboard", localOptions, noGrants);
+    expect(local.notes[0]!.when).not.toBe(utc.notes[0]!.when);
+    expect(local.viewDigest).toBe(utc.viewDigest);
+    // A change of time zone still reaches the price check. This owner hasn't funded Send back.
+    await expect(studioPrepareStageDecision(rt, address, { ...input, call: "send_back", viewDigest: utc.viewDigest }, localOptions))
+      .rejects.toMatchObject({ code: "price_unconfirmed" });
+  });
+
   test("a member without a passkey cannot prepare either disabled action", async () => {
     const { db, rt, options, input } = await memberWorld();
     const disabled = { ...options, hasPasskey: false };
@@ -321,9 +355,9 @@ describe("epoch-pinned writes", () => {
     expect(observed.writes).toEqual([]);
   });
 
-  test("C2 control: a current member's greenlight prepare is accepted", async () => {
+  test.each(["UTC", "Pacific/Auckland"])("a member can prepare Greenlight in %s from a UTC review", async (timeZone) => {
     const world = await memberWorld();
-    const prepared = await studioPrepareStageDecision(world.rt, address, world.input, world.options);
+    const prepared = await studioPrepareStageDecision(world.rt, address, world.input, { ...world.options, timeZone });
     expect(prepared.challengeId).toStartWith("challenge-");
   });
 

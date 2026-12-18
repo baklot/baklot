@@ -7,7 +7,7 @@ import { studioDigest } from "../../src/hosted/studio/contract.ts";
 import { STUDIO_STAGE_NOTE_HEAD_FORMAT } from "../../src/hosted/studio/kind.ts";
 import { studioMediaRef } from "../../src/hosted/studio/media-store.ts";
 import { STUDIO_GATE_RELEASE } from "../../src/hosted/studio/release-data.ts";
-import { scopeStudioStageView } from "../../src/hosted/studio/scope.ts";
+import { scopeStudioStageView, studioMemberViewDigest } from "../../src/hosted/studio/scope.ts";
 import { answerStageNote, noteStates, readStageBinding, readStageCalls, readStageNoteSends, readStageNotes, recordStageCall, studioStageNotePath, studioStageNotesHeadPath } from "../../src/hosted/studio/stage-calls.ts";
 import { loadStudioStageRegistry } from "../../src/hosted/studio/stage-registry.ts";
 import { readStudioProductionFrame, readStudioStageCallView, readStudioStageView } from "../../src/hosted/studio/stage-view.ts";
@@ -98,7 +98,7 @@ describe("note words in stage projections", () => {
       expect(scoped.notes.find((note) => note.id === "note_line")).toMatchObject({ pointsAtLine: line.pointsAtLine, unansweredLine: line.unansweredLine });
       expect("spend" in scoped).toBe(false);
       const changedLines = scopeStudioStageView({ ...input, stage: { ...second, notes: second.notes.map((note) => note.id === "note_line" ? { ...note, pointsAtLine: "different", unansweredLine: "different" } : note) } });
-      expect(changedLines.viewDigest).not.toBe(scoped.viewDigest);
+      expect(studioMemberViewDigest(changedLines, input)).not.toBe(studioMemberViewDigest(scoped, input));
 
       const lines = content["lines"];
       if (!Array.isArray(lines) || !lines[0] || typeof lines[0] !== "object" || Array.isArray(lines[0])) throw new Error("starter line missing");

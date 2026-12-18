@@ -266,11 +266,39 @@ test("an open note on an unseen timeline blocks both member calls until the owne
   expect((await viewOf(world, member, "sources")).call.kind).toBe("decide");
 }, 300_000);
 
-test("control: a member's round accept still prepares and records", async () => {
+async function inviteAnotherReviewer(world: World) {
+  const invited = await send(world.stack, "POST", `/api/studio/productions/${world.address.productionId}/invitations`, {
+    ...world.owner, json: { email: "another@example.test", role: "delegate" },
+  });
+  expect(invited.status, invited.body).toBe(200);
+}
+
+test("a member can still pin a note after another invitation, but the note changes the review", async () => {
+  const world = await stillRoundWorld();
+  const view = await viewOf(world, world.member, "sources");
+  await inviteAnotherReviewer(world);
+  const pinned = await send(world.stack, "POST", stagePath(world, "sources", "/notes"), {
+    ...world.member, json: { viewDigest: view.viewDigest, body: "Check this still." },
+  });
+  expect(pinned.status, pinned.body).toBe(200);
+  const current = await viewOf(world, world.member, "sources");
+  expect(current.notes).toContainEqual(expect.objectContaining({ id: JSON.parse(pinned.body).noteId, body: "Check this still." }));
+  const before = storeOf(world.db);
+  const refused = await prepare(world, world.member, "sources", { viewDigest: view.viewDigest, call: "accept" });
+  expect(refused.status, refused.body).toBe(409);
+  expect(errorOf(refused)).toBe("view_changed");
+  expect(changedBetween(before, storeOf(world.db))).toEqual([]);
+}, 300_000);
+
+test.each(["unchanged", "another invitation"] as const)("a member's round accept prepares and records with the original page: %s", async (change) => {
   const world = await stillRoundWorld();
   await ownerConfirmsPrice(world, "sources");
   const view = await viewOf(world, world.member, "sources");
   expect(view.call).toMatchObject({ kind: "decide" });
+  if (change === "another invitation") {
+    await inviteAnotherReviewer(world);
+    expect(await viewOf(world, world.member, "sources")).toEqual(view);
+  }
   const prepared = await prepare(world, world.member, "sources", { viewDigest: view.viewDigest, call: "accept" });
   expect(prepared.status).toBe(200);
   const { challengeId, webAuthnChallenge } = JSON.parse(prepared.body) as { challengeId: string; webAuthnChallenge: string };
