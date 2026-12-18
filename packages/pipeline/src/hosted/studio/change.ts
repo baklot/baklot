@@ -970,6 +970,7 @@ export function studioAfterChange(before: StudioBindingState, replacements: read
  artifacts.push(...changed.values());
  const binding = {
   productionId: before.productionId, policy: before.policy, release: before.release,
+  scratchGenerators: before.scratchGenerators,
   // The medium decides which graph inputs apply: a state without it reads as a picture production and drops the sound-only ones.
   ...(before.medium === undefined ? {} : { medium: before.medium }),
   ...(before.series === undefined ? {} : { series: before.series === null ? null : { seriesId: before.series.seriesId, artifacts: [...before.series.artifacts.values()] } }),
@@ -1319,7 +1320,8 @@ export async function acceptStudioProposal(rt: StudioRuntime, address: StudioAdd
   type: current.type, baseRevision: target.baseRevision, content, author: input.person,
   origin: "change_request" as const, proposalId: input.proposalId,
   summary: `Change accepted: ${record.proposal.expectedEffects[0] ?? input.proposalId}`,
- lineage: declared,};
+  lineage: declared,
+ };
  const prepared = await prepareStudioArtifactWrite(fencedDb, write);
  const layerFences = await prepareStudioLayerRefusals(fencedDb, address.accountId, [{
   layer: { kind: "production", productionId: address.productionId }, artifactId: write.artifactId, type: write.type,

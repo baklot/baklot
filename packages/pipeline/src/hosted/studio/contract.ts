@@ -174,9 +174,10 @@ export type StudioArtifactSnapshot = {
   readonly joined?: readonly { readonly artifactId: string; readonly revision: number; readonly digest: string }[];
   /** Speech operation facts from a voice take's lineage. Only a verified pin supplies the model. */
   readonly voice?: { readonly provider: string; readonly voiceId: string; readonly settings: Json; readonly model?: string };
-  /** The generator recorded on a scratch narration revision, for deciding whether to keep it. */
-  readonly scratchGenerator?: { readonly provider: string; readonly model: string };
 };
+
+/** Generator evidence accompanies the exact revision, outside the content-addressed artifact snapshot. */
+export type StudioScratchGenerator = ModelRef & Pick<StudioArtifactSnapshot, "revision" | "digest">;
 
 type StudioBindingLayer = { readonly kind: "project"; readonly projectId: string };
 
@@ -241,6 +242,7 @@ export type StudioAudioPlanResolution =
 export interface StudioBindingState {
   readonly productionId: string;
   readonly artifacts: ReadonlyMap<string, StudioArtifactSnapshot>;
+  readonly scratchGenerators?: ReadonlyMap<string, StudioScratchGenerator>;
   readonly policy: StudioPolicySnapshot;
   /** The gate release the process runs (L20). Null when the process supplies none; then no gate binds. */
   readonly release: StudioGateRelease | null;
