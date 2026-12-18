@@ -21,7 +21,7 @@ import { ACCOUNT, ADDRESS, OPTIONS, clock, opening, person } from "../../../pack
 import { DEPS, acceptStage, acceptedWorld, exhaustedStillWorld, stillRoundOpen, takesMade } from "../../../packages/pipeline/test/studio/fixtures/l-prod-world.ts";
 import { studioRuntimeOf } from "../server/app.ts";
 import { assertionFor } from "./greenlight-support.ts";
-import { send } from "./integration-change-support.ts";
+import { send, signIn, textOf } from "./integration-change-support.ts";
 import {
   changedBetween, closeMemberWorlds, counterOf, errorOf, ownerConfirmsPrice, prepareCall as prepare, recordCall as record,
   serveMemberWorld as serve, stagePath, storeOf, viewOf, type MemberWorld as World,
@@ -271,6 +271,12 @@ async function inviteAnotherReviewer(world: World) {
     ...world.owner, json: { email: "another@example.test", role: "delegate" },
   });
   expect(invited.status, invited.body).toBe(200);
+  return textOf(invited, "invitationId");
+}
+
+async function withdraw(world: World, invitationId: string) {
+  const reply = await send(world.stack, "POST", `/api/studio/productions/${world.address.productionId}/invitations/${invitationId}/withdraw`, { ...world.owner, json: {} });
+  expect(reply.status, reply.body).toBe(200);
 }
 
 test("a member can still pin a note after another invitation, but the note changes the review", async () => {
@@ -290,8 +296,9 @@ test("a member can still pin a note after another invitation, but the note chang
   expect(changedBetween(before, storeOf(world.db))).toEqual([]);
 }, 300_000);
 
-test.each(["unchanged", "another invitation"] as const)("a member's round accept prepares and records with the original page: %s", async (change) => {
+test.each(["unchanged", "another invitation", "invite during approval", "withdraw another during approval"] as const)("a member's round accept prepares and records with the original page: %s", async (change) => {
   const world = await stillRoundWorld();
+  const other = change === "withdraw another during approval" ? await inviteAnotherReviewer(world) : null;
   await ownerConfirmsPrice(world, "sources");
   const view = await viewOf(world, world.member, "sources");
   expect(view.call).toMatchObject({ kind: "decide" });
@@ -302,9 +309,48 @@ test.each(["unchanged", "another invitation"] as const)("a member's round accept
   const prepared = await prepare(world, world.member, "sources", { viewDigest: view.viewDigest, call: "accept" });
   expect(prepared.status).toBe(200);
   const { challengeId, webAuthnChallenge } = JSON.parse(prepared.body) as { challengeId: string; webAuthnChallenge: string };
+  if (change === "invite during approval") await inviteAnotherReviewer(world);
+  if (other !== null) await withdraw(world, other);
   const recorded = await record(world, world.member, "sources", challengeId, assertionFor(world.stack, world.memberAuth, webAuthnChallenge));
-  expect(recorded.status).toBe(200);
+  expect(recorded.status, recorded.body).toBe(200);
   expect(JSON.parse(recorded.body).decisionIds.length).toBeGreaterThan(0);
+  expect(await world.db.get(studioReviewConsumedPath(world.address.accountId, world.address.productionId, challengeId))).not.toBeNull();
+}, 300_000);
+
+test("a withdrawn invitation cannot finish a round, even after a fresh invitation to the same approver", async () => {
+  const world = await stillRoundWorld();
+  const { address, stack, db, member, memberAuth, owner } = world;
+  const path = `/api/studio/productions/${address.productionId}/invitations`;
+  const list = await send(stack, "GET", path, owner);
+  expect(list.status, list.body).toBe(200);
+  const email = "approver@example.test";
+  const grant = JSON.parse(list.body).items.find((item: { email: string }) => item.email === email);
+  expect(grant).toMatchObject({ role: "approver", withdrawn: false });
+  await ownerConfirmsPrice(world, "sources");
+  const view = await viewOf(world, member, "sources");
+  const prepared = await prepare(world, member, "sources", { viewDigest: view.viewDigest, call: "accept" });
+  expect(prepared.status, prepared.body).toBe(200);
+  const challenge = textOf(prepared, "challengeId");
+  const reply = assertionFor(stack, memberAuth, textOf(prepared, "webAuthnChallenge"));
+  const counter = await counterOf(world, member, memberAuth);
+  await withdraw(world, grant.id);
+  const removed = await record(world, member, "sources", challenge, reply);
+  expect(removed.status, removed.body).toBe(401);
+  expect(await db.get(studioReviewConsumedPath(address.accountId, address.productionId, challenge))).toBeNull();
+  expect(await counterOf(world, member, memberAuth)).toBe(counter);
+
+  const invited = await send(stack, "POST", path, { ...owner, json: { email, role: "approver" } });
+  expect(invited.status, invited.body).toBe(200);
+  expect(textOf(invited, "invitationId")).not.toBe(grant.id);
+  const fresh = await signIn(stack, email);
+  expect(fresh.accountId).toBe(member.accountId);
+  expect((await viewOf(world, fresh, "sources")).call.kind).toBe("decide");
+  const before = storeOf(db);
+  const refused = await record(world, fresh, "sources", challenge, reply);
+  expect(refused.status, refused.body).toBe(409);
+  expect(errorOf(refused)).toBe("view_changed");
+  expect(await counterOf(world, fresh, memberAuth)).toBe(counter);
+  expect(changedBetween(before, storeOf(db))).toEqual([]);
 }, 300_000);
 
 test("a legacy Takes-only copy cannot prompt for a decision the member cannot play on Shot review", async () => {

@@ -327,12 +327,18 @@ async function roundSnapshot(rt: StudioRuntime, address: StudioAddress, person: 
     : !mediaReady ? "The review copy is still being prepared."
       : !versionCurrent && !round.opensAtCall ? "Nothing is open for your call here yet." : null;
   const openNoteIds = notes.filter((note) => note.state === "open" || note.state === "sent").map((note) => note.note.id).sort();
+  // The roster can change between prepare and record without changing this invitation.
+  // Each transaction still checks the current policy, eligibility and complete access snapshot.
+  const authorization = access.authorization.kind === "member" && access.viewer.kind === "member"
+    ? { kind: "member", email: access.authorization.email, invitationId: access.authorization.invitationId, role: access.viewer.role }
+    : access.authorization;
   const digest = studioDigest({
-    person, authorization: access.authorization, eligible, version: version?.version ?? null,
+    person, authorization, eligible, version: version?.version ?? null,
     binding: version?.binding ?? null, liveInputs: liveRoundInputs(production, round, record, items),
     shownDocuments: !versionCurrent && round.opensAtCall ? studioShownDocuments(round.humanStage, [...production.state.artifacts.values()]) : version?.workingDocumentsShown ?? [],
     currentItems: items, viewingDigests: version?.viewingDigests ?? [], mediaDigests, media,
-    openNoteIds, current: currentCall, ownDecision, decided, ...(round.binds === undefined ? {} : { binds: round.binds })
+    openNoteIds, current: currentCall, ownDecision, decided: access.viewer.kind === "owner" ? decided : null,
+    ...(round.binds === undefined ? {} : { binds: round.binds })
   });
   const target = studioRoundMediaTarget(round, production.state.medium ?? "picture");
   const artifact = target === null ? undefined : production.state.artifacts.get(target.artifactId);
@@ -428,8 +434,10 @@ export async function openStudioRound(rt: StudioRuntime, address: StudioAddress,
   const mediaRead = await mediaOf(rt.db, address, round, production);
   const viewingDigests = mediaRead.read === null ? [] : studioViewingDigests(mediaRead.read);
   if (mediaRead.required && viewingDigests.length === 0) throw new StudioRoundRefused("not_ready", "The review copy is still being prepared.");
-  const source = { policy: production.state.policy, viewingDigests,
-    documents: studioShownDocuments(round.humanStage, [...production.state.artifacts.values()]) };
+  const source = {
+    policy: production.state.policy, viewingDigests,
+    documents: studioShownDocuments(round.humanStage, [...production.state.artifacts.values()])
+  };
   const eligibleReviewersByRole = reviewersOf(round, source.policy, production.review, address.accountId);
   // The version commits with its notice record, one entry per person it names other than the owner. A silent opening writes none, so nothing is owed for the sweep to send.
   const notifies = options.notify !== false;
